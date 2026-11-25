@@ -19,6 +19,10 @@
 #include "video_frame_wrapper.h"
 
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+#include "cvpixelbuffer_scaler.h"
+#endif
 #if USE_CUDA
 #pragma message("Warning: CUDA is ignored on macOS.")
 #endif
@@ -182,6 +186,12 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   task_queue_cc_ = std::make_shared<TaskQueue>("congest control");
   task_queue_pacer_ = std::make_shared<TaskQueue>("pacer");
   task_queue_encode_ = std::make_shared<TaskQueueLockFree>("encode");
+#if defined(__APPLE__) && TARGET_OS_OSX
+  // Create before encode tasks start: encode workers are concurrent, so lazy
+  // creation inside the encode lambda would race on this shared_ptr. The
+  // scaler itself allocates nothing until the first scaled frame.
+  cv_pixel_buffer_scaler_ = CreateCVPixelBufferScaler();
+#endif
   task_queue_decode_ = std::make_shared<TaskQueueLockFree>("decode");
   task_queue_trans_fb_ =
       std::make_shared<TaskQueueLockFree>("transport feedback adapter");
@@ -917,16 +927,35 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     // shared_ptr while holding stream_senders_mutex_ (the same mutex every
     // codec assignment is made under), and FramesInFlight() itself is a
     // lock-free atomic read, so this is safe on the capture thread.
+    //
+    // The in-flight limit is a latency budget, not a frame count. Scaling it
+    // up for high frame rates was evaluated after VideoToolbox pipeline
+    // latency proved resolution-dependent: when the hardware pipeline is the
+    // throughput limit, a deeper admission window cannot deliver more frames —
+    // the backpressure simply migrates into the blocking submit call inside
+    // the encoder — and the extra pipeline depth inflates delivery latency of
+    // the frames that do arrive (a measured 25-50 ms regression at 144 fps
+    // for zero throughput gain). The fixed two-frame budget keeps the queue
+    // latest-frame-wins.
     constexpr int kMaxEncodeFramesInFlight = 2;
     int frames_in_flight = 0;
     if (context->codec) {
       std::shared_ptr<MediaCodec> codec = context->codec;
       frames_in_flight = codec->FramesInFlight();
     }
-    if (task_queue_encode_->PendingTasks() > 0 ||
-        frames_in_flight >= kMaxEncodeFramesInFlight) {
+    const bool encode_queue_pending = task_queue_encode_->PendingTasks() > 0;
+    const bool encoder_in_flight_full =
+        frames_in_flight >= kMaxEncodeFramesInFlight;
+    if (encode_queue_pending || encoder_in_flight_full) {
       context->encode_queue_dropped_frame_total.fetch_add(
           1, std::memory_order_relaxed);
+      if (encode_queue_pending) {
+        context->encode_queue_dropped_pending_tasks_total.fetch_add(
+            1, std::memory_order_relaxed);
+      } else {
+        context->encode_queue_dropped_in_flight_total.fetch_add(
+            1, std::memory_order_relaxed);
+      }
       return 0;
     }
 
@@ -974,6 +1003,11 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       context->keyframe_failure_ms = 0;
       context->keyframe_same_resolution_retry = false;
       context->keyframe_resolution_recovery.reset();
+      // A new source geometry forms a different strict-aspect ladder, so the
+      // throughput learned on the previous one no longer applies.
+      context->encoder_throughput_limited_width = 0;
+      context->encoder_throughput_limited_height = 0;
+      context->encoder_throughput_limited_fps = 0;
       context->ResetPendingBandwidthMapping();
       context->ResetResolutionUpgradeProbe();
       context->ResetEncodedFrameRateTracking();
@@ -1090,9 +1124,25 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
           target_width > 0 && target_height > 0 &&
           (target_width < frame.Width() || target_height < frame.Height());
       if (needs_scaling && frame.NativeFrame() &&
-          context->codec->SupportsNativeFrameInput(frame.NativeFrame()->type) &&
-          frame.TryScaleNativeFrame(target_width, target_height)) {
-        needs_scaling = false;
+          context->codec->SupportsNativeFrameInput(frame.NativeFrame()->type)) {
+#if defined(__APPLE__) && TARGET_OS_OSX
+        // Scale IOSurface-backed capture frames on the GPU into a pooled
+        // CVPixelBuffer that the encoder consumes without a CPU round trip.
+        // TryScale returns false for non-CVPixelBuffer payloads and for any
+        // transfer failure, so the materialize+CPU-scale fallback below keeps
+        // covering every other input.
+        if (frame.NativeFrame()->type == MiniRtcNativeVideoFrameCVPixelBuffer &&
+            self->cv_pixel_buffer_scaler_ &&
+            self->cv_pixel_buffer_scaler_->TryScale(
+                frame, static_cast<uint32_t>(target_width),
+                static_cast<uint32_t>(target_height))) {
+          needs_scaling = false;
+        }
+#endif
+        if (needs_scaling &&
+            frame.TryScaleNativeFrame(target_width, target_height)) {
+          needs_scaling = false;
+        }
       }
       if (const auto* native_frame = frame.NativeFrame();
           native_frame &&
@@ -1883,6 +1933,18 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
           rollback_width, rollback_height, backoff_ms);
       context->target_width = rollback_width;
       context->target_height = rollback_height;
+      // A probe that fails because the encoder cannot produce the configured
+      // frame rate at the trial size has measured a hardware throughput
+      // ceiling, not a network condition. Remember it for the session so the
+      // same trial is not repeated on every backoff expiry; repeating it
+      // oscillates the output between the sustainable size and seconds of
+      // degraded frame rate at the unreachable one.
+      if ((probe_frame_rate_too_low || probe_backlogged) &&
+          !insufficient_capture) {
+        context->encoder_throughput_limited_width = failed_width;
+        context->encoder_throughput_limited_height = failed_height;
+        context->encoder_throughput_limited_fps = probe_frame_rate;
+      }
       context->last_resolution_change_ms = now_ms;
       context->encode_exceed_count = 0;
       context->encode_below_threshold_count = 0;
@@ -2058,6 +2120,16 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     if (nw * nh <= bw * bh) {
       return;
     }
+    // The encoder has already demonstrated it cannot sustain the configured
+    // frame rate at or above the remembered size. Higher network bandwidth
+    // does not change that hardware ceiling, so the trial is never repeated;
+    // the bound clears when the source or encoder configuration changes.
+    if (context->encoder_throughput_limited_width > 0 &&
+        static_cast<int64_t>(nw) * nh >=
+            static_cast<int64_t>(context->encoder_throughput_limited_width) *
+                context->encoder_throughput_limited_height) {
+      return;
+    }
     if (!context->encoded_frame_rate_ready ||
         context->measured_encoded_frame_rate < minimum_upgrade_frame_rate ||
         context->encoded_frame_rate_healthy_since_ms == 0 ||
@@ -2153,8 +2225,21 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       context->last_encoder_quality_stats.qp, downgrade_steps, bw, bh, nw, nh);
   context->target_width = nw;
   context->target_height = nh;
+  // A downgrade driven by encoder saturation — sustained encode backlog or
+  // admission drops from full in-flight slots — proves the encoder cannot
+  // sustain the configured frame rate at the size being left. Remember it as
+  // a hardware ceiling so network recovery alone cannot probe straight back
+  // into the same overload. Capture- or network-limited downgrades carry no
+  // such evidence and leave the ceiling unset.
+  if ((sustained_encode_backlog || startup_critical_encode_backlog ||
+       sustained_high_encode_queue_drop) &&
+      !capture_limited) {
+    context->encoder_throughput_limited_width = bw;
+    context->encoder_throughput_limited_height = bh;
+    context->encoder_throughput_limited_fps =
+        context->measured_encoded_frame_rate;
+  }
   context->last_resolution_change_ms = now_ms;
-  context->encode_exceed_count = 0;
   // A smaller output does not establish that the failed larger size works.
   context->ClearResolutionUpgradeProbe();
   context->ResetEncodedFrameRateTracking();
@@ -3034,9 +3119,17 @@ int IceTransportController::UpdateVideoBitrateLimit(int max_bitrate_bps) {
     if (!self || !self->is_running_.load()) return;
     if (self->video_bitrate_limit_bps_ == max_bitrate_bps) return;
     self->video_bitrate_limit_bps_ = max_bitrate_bps;
-    if (self->controller_)
+    if (self->controller_) {
       self->controller_->SetMaxTotalAllocatedBitrate(
           DataRate::BitsPerSec(max_bitrate_bps));
+      // The congestion-control target is otherwise clamped to the 20 Mbps
+      // compile-time default, so an application budget above that could never
+      // be reached even on a perfect LAN. Let the estimate ramp toward the
+      // configured budget; values at or below the default keep the safer
+      // compile-time ceiling.
+      self->controller_->SetMaxTargetBitrate(DataRate::BitsPerSec(
+          std::max(max_bitrate_bps, kDefaultMaxNetworkBitrateBps)));
+    }
     if (self->paced_sender_)
       self->paced_sender_->SetProbeBitrateLimit(max_bitrate_bps);
     self->UpdateFecProtection();
@@ -3261,6 +3354,12 @@ int IceTransportController::UpdateVideoSettings(
       context->source_resolution_initialized_ms = self->clock_->CurrentTimeMs();
       context->last_resolution_change_ms = self->clock_->CurrentTimeMs();
       context->keyframe_resolution_recovery.reset();
+      // A new encoder instance and frame-rate target re-open the throughput
+      // question: sizes the previous configuration could not sustain may now
+      // be feasible (or the reverse).
+      context->encoder_throughput_limited_width = 0;
+      context->encoder_throughput_limited_height = 0;
+      context->encoder_throughput_limited_fps = 0;
       context->keyframe_limited_upgrade = false;
       context->keyframe_failed_pixels = 0;
       context->keyframe_failed_bytes = 0;
@@ -3306,12 +3405,46 @@ void IceTransportController::PopulateVideoCodecStats(
   // Copy ownership before asking a backend for its name. Some backends query
   // their worker thread, so never hold a stream lock while doing that work.
   std::vector<std::shared_ptr<MediaCodec>> encoders, decoders;
+  uint64_t capture_input_frames = 0;
+  uint64_t rate_dropped_frames = 0;
+  uint64_t cwnd_dropped_frames = 0;
+  uint64_t pacer_rejected_frames = 0;
+  uint64_t encode_queue_dropped_frames = 0;
+  uint64_t encode_queue_dropped_pending_tasks = 0;
+  uint64_t encode_queue_dropped_in_flight = 0;
   {
     std::shared_lock lock(stream_senders_mutex_);
-    for (const auto& [_, context] : stream_senders_)
-      if (context && context->type == StreamType::kVideo && context->codec)
-        encoders.push_back(context->codec);
+    for (const auto& [_, context] : stream_senders_) {
+      if (!context || context->type != StreamType::kVideo) continue;
+      if (context->codec) encoders.push_back(context->codec);
+      capture_input_frames +=
+          context->capture_input_frame_total.load(std::memory_order_relaxed);
+      pacer_rejected_frames +=
+          context->pacer_rejected_frame_total.load(std::memory_order_relaxed);
+      encode_queue_dropped_frames +=
+          context->encode_queue_dropped_frame_total.load(
+              std::memory_order_relaxed);
+      encode_queue_dropped_pending_tasks +=
+          context->encode_queue_dropped_pending_tasks_total.load(
+              std::memory_order_relaxed);
+      encode_queue_dropped_in_flight +=
+          context->encode_queue_dropped_in_flight_total.load(
+              std::memory_order_relaxed);
+      // The rate-control counters are plain counters mutated under the
+      // stream-senders lock; the shared lock publishes them with the same
+      // ordering the admission and encoder-output paths already rely on.
+      rate_dropped_frames += context->video_rate_control.rate_dropped_frames();
+      cwnd_dropped_frames += context->video_rate_control.cwnd_dropped_frames();
+    }
   }
+  stats.video_capture_input_frames = capture_input_frames;
+  stats.video_rate_dropped_frames = rate_dropped_frames;
+  stats.video_cwnd_dropped_frames = cwnd_dropped_frames;
+  stats.video_pacer_rejected_frames = pacer_rejected_frames;
+  stats.video_encode_queue_dropped_frames = encode_queue_dropped_frames;
+  stats.video_encode_queue_dropped_pending_tasks =
+      encode_queue_dropped_pending_tasks;
+  stats.video_encode_queue_dropped_in_flight = encode_queue_dropped_in_flight;
   {
     std::shared_lock lock(stream_receivers_mutex_);
     for (const auto& [_, context] : stream_receivers_)

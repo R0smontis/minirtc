@@ -56,6 +56,7 @@ typedef void (*OnReceiveData)(const char*, size_t, const char*, const size_t,
 
 namespace minirtc {
 class ResolutionAdapter;
+class CVPixelBufferScaler;
 
 class IceTransportController
     : public std::enable_shared_from_this<IceTransportController>,
@@ -328,6 +329,16 @@ class IceTransportController
     uint64_t resolution_upgrade_probe_capture_start = 0;
     int resolution_upgrade_probe_failure_count = 0;
     int64_t next_resolution_upgrade_probe_ms = 0;
+    // Encoder-throughput ceiling learned by operating at a resolution. A
+    // failed upgrade probe or an encode-path downgrade at (width,height)
+    // proves the encoder cannot sustain the configured frame rate there.
+    // Unlike network conditions this is a hardware property that does not
+    // recover on its own, so the bound persists for the session and blocks
+    // later upgrade probes at the same or a larger size; it resets when the
+    // source geometry or encoder configuration changes.
+    int encoder_throughput_limited_width = 0;
+    int encoder_throughput_limited_height = 0;
+    int encoder_throughput_limited_fps = 0;
     int64_t encoded_frame_rate_window_started_ms = 0;
     int encoded_frame_rate_window_frame_count = 0;
     int measured_encoded_frame_rate = 0;
@@ -343,6 +354,11 @@ class IceTransportController
     std::atomic<uint64_t> pacer_rejected_oldest_wait_only_total{0};
     std::atomic<uint64_t> pacer_rejected_both_total{0};
     std::atomic<uint64_t> encode_queue_dropped_frame_total{0};
+    // Breakdown of encode_queue_dropped_frame_total by which admission gate
+    // fired: the encode worker queue still had an undispatched task, or the
+    // asynchronous encoder already held the maximum frames in flight.
+    std::atomic<uint64_t> encode_queue_dropped_pending_tasks_total{0};
+    std::atomic<uint64_t> encode_queue_dropped_in_flight_total{0};
     int64_t frame_admission_window_started_ms = 0;
     uint64_t frame_admission_window_capture_start = 0;
     uint64_t frame_admission_window_pacer_rejected_start = 0;
@@ -641,6 +657,10 @@ class IceTransportController
 
  private:
   std::unique_ptr<ResolutionAdapter> resolution_adapter_;
+  // macOS GPU scaler for CVPixelBuffer capture frames. Null on other
+  // platforms; internal serialization makes it safe to share across encode
+  // queue tasks. Recreated per target resolution inside the scaler itself.
+  std::shared_ptr<CVPixelBufferScaler> cv_pixel_buffer_scaler_;
   std::atomic<bool> b_force_i_frame_;
   std::mutex force_i_frame_streams_mutex_;
   std::unordered_set<std::string> force_i_frame_streams_;
