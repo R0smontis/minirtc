@@ -129,11 +129,6 @@ int RtpAudioReceiver::TargetDelayMsForTesting() {
   return jitter_buffer_.TargetDelayMs();
 }
 
-void RtpAudioReceiver::ResetJitterBufferForTesting() {
-  std::lock_guard lock(playout_control_->mutex);
-  jitter_buffer_.Reset();
-}
-
 void RtpAudioReceiver::PumpLocked() {
   if (!on_receive_data_ || !clock_) return;
   const int64_t now_ms = clock_->CurrentTimeMs();

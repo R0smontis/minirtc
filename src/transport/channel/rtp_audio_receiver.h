@@ -56,7 +56,6 @@ class RtpAudioReceiver {
   // before the owning IceAgent's context is destroyed.
   void ShutdownPlayout();
   int TargetDelayMsForTesting();
-  void ResetJitterBufferForTesting();
 
   void SetSendDataFunc(std::function<int(const char*, size_t)> data_send_func);
 
