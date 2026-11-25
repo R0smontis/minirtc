@@ -291,6 +291,7 @@ IceTransport::IceTransport(
       on_ice_status_change_(on_ice_status_change),
       user_data_(user_data) {
   receiver_rtt_ssrc_ = GenerateUniqueSsrc();
+  stage_transport_created_ms_ = clock_ ? clock_->CurrentTimeMs() : 0;
 }
 
 IceTransport::~IceTransport() {
@@ -424,7 +425,12 @@ void IceTransport::OnIceStateChange(NiceAgent* agent, guint stream_id,
     const IcePathAvailabilityChange availability_change =
         component_state_tracker_.Update(state);
 
+    if (state == NICE_COMPONENT_STATE_CONNECTED) {
+      MarkIceConnected();
+    }
+
     if (state == NICE_COMPONENT_STATE_READY) {
+      MarkIceReady();
       ice_agent_->StartDtls(offer_peer_);
     }
 
@@ -511,6 +517,7 @@ void IceTransport::OnGatheringDone(NiceAgent* agent, guint stream_id,
                     reinterpret_cast<GDestroyNotify>(nice_candidate_free));
   LOG_INFO("ICE gathering done: host={} srflx={} relay={}", host_count,
            srflx_count, relay_count);
+  MarkGatheringDone();
 
   if (use_trickle_ice_) {
     std::lock_guard<std::mutex> lock(local_candidate_mutex_);
@@ -624,6 +631,7 @@ void IceTransport::ReportNetworkStats(MiniRtcNetTrafficStats& stats) {
 void IceTransport::OnDtlsHandshakeDone(gpointer user_ptr) {
   if (enable_srtp_) {
     LOG_INFO("DTLS handshake done");
+    MarkDtlsDone();
     if (ice_transport_controller_) {
       const int error =
           ice_transport_controller_->OnDtlsHandshakeDone(user_ptr);
@@ -969,6 +977,7 @@ int IceTransport::JoinTransmission() {
 }
 
 int IceTransport::GatherCandidates() {
+  MarkGatheringStart();
   int ret = ice_agent_->GatherCandidates();
   if (ret < 0) {
     LOG_ERROR("Gather candidates failed");
@@ -1014,6 +1023,7 @@ int IceTransport::SetRemoteSdp(const std::string& remote_sdp) {
   // LOG_INFO("[{}] set remote sdp", user_id_);
 
   remote_ice_username_ = remote_ufrag;
+  MarkRemoteSdpSet();
 
   auto pending_candidates = std::move(pending_remote_candidates_);
   pending_remote_candidates_.clear();
@@ -1120,6 +1130,7 @@ int IceTransport::SendOffer() {
     ice_ws_transport_->Send(message.dump());
     LOG_INFO("Sending offer");
   }
+  MarkOfferSent();
   return 0;
 }
 
@@ -1148,6 +1159,7 @@ int IceTransport::SendAnswer() {
     ice_ws_transport_->Send(message.dump());
     LOG_INFO("Sending answer");
   }
+  MarkAnswerSent();
 
   return 0;
 }
@@ -2025,4 +2037,73 @@ uint8_t IceTransport::CheckIsDataPacket(const char* buffer, size_t size) {
     return 0;
   }
 }
+
+void IceTransport::MarkGatheringStart() {
+  if (!stage_gathering_start_ms_ && clock_)
+    stage_gathering_start_ms_ = clock_->CurrentTimeMs();
+}
+
+void IceTransport::MarkGatheringDone() {
+  if (!stage_gathering_done_ms_ && clock_)
+    stage_gathering_done_ms_ = clock_->CurrentTimeMs();
+}
+
+void IceTransport::MarkOfferSent() {
+  if (!stage_offer_sent_ms_ && clock_)
+    stage_offer_sent_ms_ = clock_->CurrentTimeMs();
+}
+
+void IceTransport::MarkAnswerSent() {
+  if (!stage_answer_sent_ms_ && clock_)
+    stage_answer_sent_ms_ = clock_->CurrentTimeMs();
+}
+
+void IceTransport::MarkRemoteSdpSet() {
+  if (!stage_remote_sdp_set_ms_ && clock_)
+    stage_remote_sdp_set_ms_ = clock_->CurrentTimeMs();
+}
+
+void IceTransport::MarkIceConnected() {
+  if (!stage_ice_connected_ms_ && clock_)
+    stage_ice_connected_ms_ = clock_->CurrentTimeMs();
+}
+
+void IceTransport::MarkIceReady() {
+  if (!stage_ice_ready_ms_ && clock_)
+    stage_ice_ready_ms_ = clock_->CurrentTimeMs();
+}
+
+void IceTransport::MarkDtlsDone() {
+  if (!clock_ || stage_summary_logged_) return;
+  stage_dtls_done_ms_ = clock_->CurrentTimeMs();
+  LogConnectionStageSummary();
+}
+
+void IceTransport::LogConnectionStageSummary() {
+  if (stage_summary_logged_ || !clock_ || !stage_transport_created_ms_) return;
+  stage_summary_logged_ = true;
+
+  const auto delta = [this](int64_t from, int64_t to) -> int64_t {
+    return (from && to && to >= from) ? to - from : -1;
+  };
+  // One summary line per connection with every stage duration in ms. -1
+  // marks a stage that never fired (e.g. answerer side never sends an
+  // offer), keeping the line parseable regardless of role.
+  LOG_INFO(
+      "Connection stage timing [{}->{}] role={} "
+      "create_to_gather_start={}ms gather={}ms sdp_send={}ms "
+      "sdp_exchange={}ms ice_connect={}ms ice_ready={}ms dtls={}ms "
+      "total_create_to_secure={}ms",
+      user_id_, remote_user_id_, offer_peer_ ? "offerer" : "answerer",
+      delta(stage_transport_created_ms_, stage_gathering_start_ms_),
+      delta(stage_gathering_start_ms_, stage_gathering_done_ms_),
+      offer_peer_ ? delta(stage_transport_created_ms_, stage_offer_sent_ms_)
+                  : delta(stage_transport_created_ms_, stage_answer_sent_ms_),
+      delta(stage_transport_created_ms_, stage_remote_sdp_set_ms_),
+      delta(stage_remote_sdp_set_ms_, stage_ice_connected_ms_),
+      delta(stage_ice_connected_ms_, stage_ice_ready_ms_),
+      delta(stage_ice_ready_ms_, stage_dtls_done_ms_),
+      delta(stage_transport_created_ms_, stage_dtls_done_ms_));
+}
+
 }  // namespace minirtc

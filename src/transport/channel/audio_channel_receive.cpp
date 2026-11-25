@@ -25,6 +25,9 @@ AudioChannelReceive::~AudioChannelReceive() {}
 void AudioChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
   rtp_audio_receiver_ = std::make_unique<RtpAudioReceiver>(
       ssrc_, clock_, ice_io_statistics_);
+  if (ice_agent_) {
+    rtp_audio_receiver_->SetPlayoutContext(ice_agent_->MainContext());
+  }
   rtp_audio_receiver_->SetOnReceiveData([this](const char* data, size_t size,
                                                uint16_t sequence,
                                                uint32_t timestamp) -> void {
@@ -52,7 +55,14 @@ void AudioChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
   });
 }
 
-void AudioChannelReceive::Destroy() {}
+void AudioChannelReceive::Destroy() {
+  // Stop the playout timer and reset the jitter buffer before the receive
+  // path is dismantled; a packet or tick arriving afterwards must find no
+  // work to do.
+  if (rtp_audio_receiver_) {
+    rtp_audio_receiver_->ShutdownPlayout();
+  }
+}
 
 int AudioChannelReceive::OnReceiveRtpPacket(const char* data, size_t size) {
   if (ice_io_statistics_) {

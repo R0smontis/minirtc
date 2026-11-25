@@ -9,8 +9,12 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
+#include <mutex>
 
+#include "audio_jitter_buffer.h"
 #include "clock/system_clock.h"
+#include "glib.h"
 #include "io_statistics.h"
 #include "receiver_report.h"
 #include "rtp_packet.h"
@@ -29,6 +33,21 @@ class RtpAudioReceiver {
  public:
   void InsertRtpPacket(RtpPacket& rtp_packet);
 
+  // Provide the main context of the owning IceAgent's receive thread. The
+  // playout wake timer is attached there, so timer ticks and packet inserts
+  // are serialized on the same thread in production.
+  void SetPlayoutContext(GMainContext* context);
+
+  // Emit every frame whose playout deadline has passed. Production runs this
+  // on the receive thread via the wake timer.
+  void PumpDueFrames();
+  // Tear down the playout timer and reset the jitter buffer. Must be called
+  // before destruction whenever SetPlayoutContext() was used, and always
+  // before the owning IceAgent's context is destroyed.
+  void ShutdownPlayout();
+  int TargetDelayMsForTesting();
+  void ResetJitterBufferForTesting();
+
   void SetSendDataFunc(std::function<int(const char*, size_t)> data_send_func);
 
   void SetOnReceiveData(
@@ -44,6 +63,31 @@ class RtpAudioReceiver {
  private:
   bool CheckIsTimeSendRR();
   int SendRtcpRR(ReceiverReport& rtcp_rr);
+  void PumpLocked();
+  void UpdatePlayoutTimerLocked();
+  static gboolean PlayoutTimerTick(gpointer data);
+  static void DestroyPlayoutTimerContext(gpointer data);
+
+  // Control block shared with in-flight GSource callbacks. The receiver
+  // holds a strong reference; the GLib callback context holds another, so
+  // the block outlives the receiver itself whenever a source is still
+  // attached. All fields are guarded by mutex.
+  struct PlayoutControl {
+    std::mutex mutex;
+    // Cleared by ShutdownPlayout(); initialized to the owning receiver in
+    // its constructor, so timer ticks never fire for a dying object.
+    RtpAudioReceiver* receiver = nullptr;
+    GMainContext* context = nullptr;  // not owned
+    GSource* source = nullptr;        // non-null while attached
+  };
+
+ private:
+  // Jitter buffer operations are serialized by playout_control_->mutex (see
+  // InsertRtpPacket/PumpDueFrames); the buffer itself is never touched
+  // outside that lock.
+  AudioJitterBuffer jitter_buffer_;
+  std::shared_ptr<PlayoutControl> playout_control_ =
+      std::make_shared<PlayoutControl>();
 
  private:
   std::function<void(const char*, size_t, uint16_t, uint32_t)>

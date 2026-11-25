@@ -91,4 +91,28 @@ int AudioDecoder::DecodePacket(const uint8_t* data, size_t size,
   last_samples_ = samples;
   return 0;
 }
+
+int AudioDecoder::DecodeNormal(
+    const uint8_t* data, size_t size,
+    std::function<void(uint8_t*, int)> on_frame) {
+  if (!opus_decoder_ || !data || !size || !on_frame || size > 1275) return -1;
+  const int samples = opus_packet_get_nb_samples(
+      data, static_cast<opus_int32>(size), sample_rate_);
+  if (samples <= 0 || samples > sample_rate_ * 120 / 1000) return -1;
+  return DecodeFrame(data, size, samples, false, on_frame);
+}
+
+int AudioDecoder::DecodeLoss(
+    bool fec, const uint8_t* fec_payload, size_t fec_payload_size,
+    int frame_samples, std::function<void(uint8_t*, int)> on_frame) {
+  if (!opus_decoder_ || !on_frame || frame_samples <= 0) return -1;
+  if (fec) {
+    if (!fec_payload || !fec_payload_size || fec_payload_size > 1275) return -1;
+    ++recovery_stats_.fec_attempts;
+    return DecodeFrame(fec_payload, fec_payload_size, frame_samples, true,
+                       on_frame);
+  }
+  ++recovery_stats_.plc_frames;
+  return DecodeFrame(nullptr, 0, frame_samples, false, on_frame);
+}
 }  // namespace minirtc

@@ -319,6 +319,35 @@ class IceTransport {
   std::optional<uint8_t> video_abs_recv_time_ext_id_;
   std::optional<uint8_t> audio_abs_send_time_ext_id_;
   std::optional<uint8_t> audio_abs_recv_time_ext_id_;
+
+ private:
+  // Connection-establishment stage timing (audio-line instrumentation). All
+  // values are SystemClock milliseconds; zero means the stage has not fired
+  // yet. Written from the ICE thread/callbacks, read only for the summary
+  // log line, so plain members suffice — the callbacks are serialized on
+  // the agent's own context.
+  int64_t stage_transport_created_ms_ = 0;
+  int64_t stage_gathering_start_ms_ = 0;
+  int64_t stage_gathering_done_ms_ = 0;
+  int64_t stage_offer_sent_ms_ = 0;
+  int64_t stage_answer_sent_ms_ = 0;
+  int64_t stage_remote_sdp_set_ms_ = 0;
+  int64_t stage_ice_connected_ms_ = 0;
+  int64_t stage_ice_ready_ms_ = 0;
+  int64_t stage_dtls_done_ms_ = 0;
+  bool stage_summary_logged_ = false;
+
+  void RecordStageTimings(int64_t created_ms);
+  void MarkGatheringStart();
+  void MarkGatheringDone();
+  void MarkOfferSent();
+  void MarkAnswerSent();
+  void MarkRemoteSdpSet();
+  void MarkIceConnected();
+  void MarkIceReady();
+  void MarkDtlsDone();
+  // Emits the single per-connection summary line once secure media is up.
+  void LogConnectionStageSummary();
 };
 }  // namespace minirtc
 

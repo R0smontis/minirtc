@@ -370,11 +370,13 @@ target("media")
     end
     add_files("src/media/audio/encode/*.cpp",
         "src/media/audio/decode/*.cpp",
+        "src/media/audio/jitter/*.cpp",
         "src/media/resolution_adapter/*.cpp",
         "src/media/video/assemble_frame/*.cpp")
     add_includedirs("src/media/resolution_adapter")
     add_includedirs("src/media/audio/encode",
         "src/media/audio/decode",
+        "src/media/audio/jitter",
         "src/media/video/assemble_frame",
         "src/api", "src/media", {public = true})
 

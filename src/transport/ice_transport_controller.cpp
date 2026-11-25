@@ -653,6 +653,7 @@ uint32_t IceTransportController::AddVideoReceiveChannel(
     context->type = StreamType::kVideo;
     context->direction = StreamDirection::kReceive;
     context->ssrc = ssrc;
+    context->controller_clock = clock_;
     if (rtx_ssrc != 0 && rtx_ssrc != ssrc) {
       context->rtx_ssrc = rtx_ssrc;
     }
@@ -709,6 +710,7 @@ uint32_t IceTransportController::AddAudioReceiveChannel(
     context->type = StreamType::kAudio;
     context->direction = StreamDirection::kReceive;
     context->ssrc = ssrc;
+    context->controller_clock = clock_;
     ssrc_to_name_[ssrc] = channel_name;
   }
 
@@ -2822,6 +2824,27 @@ void IceTransportController::OnReceiveCompleteFrame(
           on_receive_video(&minirtc_video_frame, remote_user_id.data(),
                            remote_user_id.size(), channel_name.data(),
                            channel_name.size(), user_data);
+          // First-frame timing instrumentation (audio-line): one INFO line per
+          // stream. capture-to-decode-complete uses the sender's clock
+          // corrected capture timestamp when available, so on LAN it
+          // approximates glass-to-decoder latency.
+          if (!stream_context->first_video_frame_logged.exchange(
+                  true, std::memory_order_relaxed)) {
+            const int64_t now_us =
+                stream_context->controller_clock
+                    ? stream_context->controller_clock->CurrentTimeUs()
+                    : 0;
+            const int64_t capture_to_decode_us =
+                (decoded_frame->CapturedTimestamp() && now_us &&
+                 now_us >= (int64_t)decoded_frame->CapturedTimestamp())
+                    ? now_us - (int64_t)decoded_frame->CapturedTimestamp()
+                    : -1;
+            LOG_INFO(
+                "First video frame on stream [{}]: decode_complete "
+                "capture_to_decode={}us size={}x{}",
+                channel_name, capture_to_decode_us,
+                decoded_frame->DecodedWidth(), decoded_frame->DecodedHeight());
+          }
         });
     if (num_frame_returned < 0 && transceiver) {
       LOG_WARN("Decoder failed for stream [{}], requesting key frame",
@@ -2868,15 +2891,36 @@ void IceTransportController::OnReceiveCompleteAudio(
     return;
   } else {
     auto decoder = std::static_pointer_cast<AudioDecoder>(context->codec);
-    int num_frame_returned = decoder->DecodePacket(
-        (const uint8_t*)data, size, sequence, timestamp,
-        [this, channel_name](uint8_t* data, int size) {
-          if (on_receive_audio_) {
-            on_receive_audio_((const char*)data, size, remote_user_id_.data(),
-                              remote_user_id_.size(), channel_name.data(),
-                              channel_name.size(), user_data_);
-          }
-        });
+    const auto forward = [this, channel_name](uint8_t* pcm, int pcm_size) {
+      if (on_receive_audio_) {
+        on_receive_audio_((const char*)pcm, pcm_size, remote_user_id_.data(),
+                          remote_user_id_.size(), channel_name.data(),
+                          channel_name.size(), user_data_);
+      }
+    };
+    // The receive jitter buffer emits three kinds of frames, distinguished
+    // on the internal size word (bit 30 can never be a real Opus length):
+    //   nullptr/0   - conceal one position with PLC
+    //   size|bit30  - recover the missing position through the *following*
+    //                 packet's in-band FEC
+    //   anything else - a real packet, decode normally
+    // sequence/timestamp always describe the grid position being emitted,
+    // never the carrier packet, so consumers observe a continuous cadence.
+    constexpr size_t kAudioFrameFecMarkerBit = size_t{1} << 30;
+    if (!data || size == 0) {
+      // 10 ms frames at 48 kHz; the grid matches the sender's fixed frame
+      // duration. The decoder's own PLC state determines the exact output.
+      decoder->DecodeLoss(false, nullptr, 0, 480, forward);
+      return;
+    }
+    if (size & kAudioFrameFecMarkerBit) {
+      const size_t payload_size = size & ~kAudioFrameFecMarkerBit;
+      decoder->DecodeLoss(true, reinterpret_cast<const uint8_t*>(data),
+                          payload_size, 480, forward);
+      return;
+    }
+    decoder->DecodeNormal(reinterpret_cast<const uint8_t*>(data), size,
+                          forward);
   }
 }
 

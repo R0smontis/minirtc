@@ -38,6 +38,18 @@ class AudioDecoder : public MediaCodec {
   int DecodePacket(const uint8_t* data, size_t size, uint16_t sequence,
                    uint32_t timestamp,
                    std::function<void(uint8_t*, int)> on_frame);
+
+  // Loss-aware decode entry points driven by the receive jitter buffer.
+  // DecodeNormal decodes one in-order packet. DecodeLoss conceals exactly one
+  // missing frame: with fec_payload != nullptr the decoder reads the in-band
+  // FEC of the *following* packet (decode_fec), otherwise it performs PLC
+  // (decode with null data). frame_samples is the expected output size in
+  // samples per channel.
+  int DecodeNormal(const uint8_t* data, size_t size,
+                   std::function<void(uint8_t*, int)> on_frame);
+  int DecodeLoss(bool fec, const uint8_t* fec_payload, size_t fec_payload_size,
+                 int frame_samples,
+                 std::function<void(uint8_t*, int)> on_frame);
   struct RecoveryStats {
     uint64_t fec_attempts = 0;  // Opus may internally fall back to PLC.
     uint64_t plc_frames = 0;

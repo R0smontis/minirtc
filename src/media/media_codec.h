@@ -73,6 +73,17 @@ class MediaCodecConfig {
   }
 
   bool desktop_realtime_rate_control = true;
+  // Opus in-band FEC. Every MiniRTC SDP (offer and answer alike) already
+  // declares useinbandfec=1 unconditionally — ice_transport.cpp:1243,1293 —
+  // and the encoder side only activates when the remote section also carries
+  // it (SetFecEnabled(video, audio) at ice_transport.cpp:1601-1606 via
+  // SupportsOpusFec), which makes the negotiation symmetric and correct per
+  // RFC 7587. Decoders need no opt-in: opus_decode(..., decode_fec=1) simply
+  // exploits LBRR data when present and transparently falls back to PLC when
+  // absent, so a stock peer decoding our FEC-carrying stream is unaffected.
+  // The default stays false: enabling it doubles the encoder bitrate to the
+  // fixed 32 kbps of audio_encoder.cpp and the loss-recovery benefit only
+  // materializes when the remote end is a jitter-buffered MiniRTC peer.
   bool audio_fec_enabled = false;
   int init_width;
   int init_height;

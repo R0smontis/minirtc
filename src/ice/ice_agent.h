@@ -105,6 +105,11 @@ class IceAgent {
 
   int Send(const char* data, size_t size);
 
+  // The agent's private main context, owned by the nice thread. Callers may
+  // attach their own GSources to it; they must destroy those sources before
+  // the agent is destroyed.
+  GMainContext* MainContext() const { return gcontext_.load(); }
+
   int StartDtls(bool is_client);
 
   bool IsDtlsHandshakeDone() const { return dtls_handshake_done_; }
