@@ -416,8 +416,12 @@ std::pair<int, int> ResolutionAdapter::GetNextLowerResolution(int current_w,
   int next_w = -1;
   int next_h = -1;
   // Always use the original source resolution for aspect ratio.
+  // Strictly-lower rungs only. Even-k quantization can otherwise round the
+  // 0.88x area step back onto the current rung for coarse aspect families
+  // (for 3024x1964 the only valid strict rungs are k=4 native and k=2 half),
+  // which made every ladder step a no-op and blocked encode-time adaptation.
   const int max_area = static_cast<int>(
-      std::min<int64_t>(current_area, static_cast<int64_t>(source_area)));
+      std::min<int64_t>(current_area - 1, static_cast<int64_t>(source_area)));
   if (!BuildStrictAspectResolution(source_w, source_h, target_area, min_area,
                                    max_area, &next_w, &next_h)) {
     return {-1, -1};
@@ -453,12 +457,14 @@ std::pair<int, int> ResolutionAdapter::GetNextHigherResolution(int current_w,
   int next_w = -1;
   int next_h = -1;
   // Always use the original source resolution for aspect ratio.
+  // Strictly-higher rungs only. Even-k quantization can otherwise round the
+  // 1/0.88x area step back onto the current rung for coarse aspect families
+  // (for 3024x1964 the only valid strict rungs are k=4 native and k=2 half),
+  // which made recovery probes impossible no matter how much headroom the
+  // encoder and network had.
   if (!BuildStrictAspectResolution(source_w, source_h, target_area,
-                                   static_cast<int>(current_area), max_area,
-                                   &next_w, &next_h)) {
-    return {-1, -1};
-  }
-  if (next_w <= current_w || next_h <= current_h) {
+                                   static_cast<int>(current_area + 1),
+                                   max_area, &next_w, &next_h)) {
     return {-1, -1};
   }
   return {next_w, next_h};

@@ -265,6 +265,17 @@ void CongestionControl::OnVideoSendPaused(bool paused, Timestamp /*at_time*/) {
   if (paused) pending_relay_probe_.reset();
 }
 
+void CongestionControl::SetMaxTargetBitrate(DataRate bitrate) {
+  if (!bitrate.IsFinite() || bitrate <= DataRate::Zero() ||
+      bitrate == max_data_rate_) {
+    return;
+  }
+  max_data_rate_ = bitrate;
+  ClampConstraints();
+  bandwidth_estimation_->SetMinMaxBitrate(min_data_rate_, max_data_rate_);
+  probe_controller_->SetMaxBitrate(max_data_rate_);
+}
+
 void CongestionControl::SetMaxTotalAllocatedBitrate(DataRate bitrate) {
   probe_controller_->SetMaxTotalAllocatedBitrate(bitrate);
 }

@@ -80,6 +80,10 @@ class ProbeController {
   // Zero removes the application limit. This is demand configured by the
   // application, never throughput measured while the application is idle.
   void SetMaxTotalAllocatedBitrate(DataRate bitrate);
+  // Cap on probe target rates independent of the allocated-bitrate limit.
+  // Defaults to the session constraints; raised when the application budget
+  // exceeds the compile-time default so LAN paths can be measured honestly.
+  void SetMaxBitrate(DataRate bitrate);
   void SetRelayPath(bool relay_path);
   void OnVideoPacketSent();
   void OnVideoSendPaused(bool paused);
