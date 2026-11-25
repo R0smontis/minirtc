@@ -763,21 +763,23 @@ void VideoToolboxEncoder::Impl::NoteDroppedOutputFrame(uint64_t generation,
     return;
   }
   const int consecutive = consecutive_dropped_outputs_.fetch_add(1) + 1;
-  // A handful of drops can accompany a bitrate/resolution transition on a
-  // working pipeline. Only when drops clearly dominate (a sustained run with
-  // no successful output) is the encoder genuinely unable to service this
-  // configuration. At that point streaming black frames silently is worse than
-  // failing the session: the rebuild path re-runs adaptation and bitrate
-  // recovery, which is the only mechanism that can lower the load.
-  constexpr int kDroppedOutputFailureThreshold = 8;
-  if (consecutive == kDroppedOutputFailureThreshold) {
-    LOG_ERROR("VideoToolbox encoder dropped {} consecutive output frames "
-              "(generation={}): hardware cannot service this resolution/frame "
-              "rate; failing session to trigger recovery",
-              consecutive, generation);
-    RecordSessionFailure(kVTVideoEncoderMalfunctionErr, generation);
+  // Log a sustained run of hardware drops, but never fail the session over it.
+  // An earlier version called RecordSessionFailure here so the rebuild path
+  // would re-run adaptation, but the rebuild recreates the identical
+  // resolution/frame rate, so it cannot lower the load: the encoder just
+  // re-dropped every frame after each costly invalidate/recreate cycle. That
+  // turned a degraded-but-working pipeline (e.g. 4K HEVC at high fps still
+  // delivering partial output) into one that produced nothing at all. Hardware
+  // drops are a load signal for the adaptation layer, not a session fault.
+  if (consecutive == 8) {
+    LOG_WARN("VideoToolbox encoder dropped {} consecutive output frames "
+             "(generation={}): encoder cannot sustain this resolution/frame "
+             "rate at the current bitrate; relying on adaptation to lower load",
+             consecutive, generation);
   }
+  (void)generation;
 }
+
 
 void VideoToolboxEncoder::Impl::NoteProducedOutputFrame() {
   consecutive_dropped_outputs_.store(0);
