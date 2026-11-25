@@ -206,6 +206,49 @@ public:
            now_ms >= last_resolution_change_ms &&
            now_ms - last_resolution_change_ms >= kBandwidthResolutionCooldownMs;
   }
+
+  // Encoder-throughput ceiling re-probe decisions. The ceiling is a learned
+  // hardware property, but a transient overload can produce the same evidence,
+  // so the transport re-examines it with an exponential backoff instead of
+  // treating it as permanent for the session. Keep the three pure decisions
+  // here so the backoff/gating contract can be unit tested without an ICE
+  // transport.
+
+  // An upgrade-probe target is blocked by the ceiling when its area reaches
+  // or exceeds the remembered size.
+  static bool IsBlockedByEncoderThroughputCeiling(int64_t target_area,
+                                                  int ceiling_width,
+                                                  int ceiling_height) {
+    return ceiling_width > 0 &&
+           target_area >=
+               static_cast<int64_t>(ceiling_width) * ceiling_height;
+  }
+
+  // A blocked target may still launch as a re-probe once the backoff deadline
+  // has passed.
+  static bool IsEncoderThroughputReprobeDue(int64_t now_ms,
+                                            int64_t reprobe_ms) {
+    return reprobe_ms > 0 && now_ms >= reprobe_ms;
+  }
+
+  // Re-probing into a still-saturated encoder re-measures the overload it
+  // already lives in and costs a second of degraded frame rate for nothing.
+  // Saturation defers the deadline rather than advancing the ladder, because
+  // a probe that never ran is not evidence about capacity.
+  static bool IsEncoderSaturated(bool sustained_encode_backlog,
+                                 bool sustained_severe_encode_backlog,
+                                 bool sustained_critical_encode_backlog,
+                                 bool startup_critical_encode_backlog,
+                                 bool sustained_high_encode_queue_drop,
+                                 bool encoded_frame_rate_ready,
+                                 int measured_encoded_frame_rate,
+                                 int minimum_upgrade_frame_rate) {
+    return sustained_encode_backlog || sustained_severe_encode_backlog ||
+           sustained_critical_encode_backlog ||
+           startup_critical_encode_backlog || sustained_high_encode_queue_drop ||
+           (encoded_frame_rate_ready &&
+            measured_encoded_frame_rate < minimum_upgrade_frame_rate);
+  }
 };
 
 } // namespace minirtc

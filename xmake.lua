@@ -260,7 +260,10 @@ target("transport")
     "src/transport/channel/*.cpp",
     "src/transport/paced_sender/*.cpp",
     "src/qos/web/web_media_handler.cpp")
-    add_includedirs("src/media/resolution_adapter")
+    -- ice_transport_controller.h includes encoder_throughput_ceiling.h; the
+    -- pc target consumes the controller header through ice_transport.h, so
+    -- this root must be public for the library's own object chain.
+    add_includedirs("src/media/resolution_adapter", {public = true})
     add_includedirs("src/media/video/scale")
     add_includedirs("src/transport",
     "src/transport/channel",
