@@ -35,9 +35,6 @@ class AudioDecoder : public MediaCodec {
       const uint8_t* data, size_t size,
       std::function<void(uint8_t*, int)> on_receive_decoded_frame) override;
 
-  int DecodePacket(const uint8_t* data, size_t size, uint16_t sequence,
-                   uint32_t timestamp,
-                   std::function<void(uint8_t*, int)> on_frame);
 
   // Loss-aware decode entry points driven by the receive jitter buffer.
   // DecodeNormal decodes one in-order packet. DecodeLoss conceals exactly one
@@ -64,10 +61,6 @@ class AudioDecoder : public MediaCodec {
   int DecodeFrame(const uint8_t* data, size_t size, int samples, bool fec,
                   const std::function<void(uint8_t*, int)>& on_frame);
   std::vector<opus_int16> pcm_;
-  bool have_sequence_ = false;
-  uint16_t last_sequence_ = 0;
-  uint32_t last_timestamp_ = 0;
-  int last_samples_ = 0;
   RecoveryStats recovery_stats_;
   OpusDecoder* opus_decoder_ = nullptr;
   int sample_rate_ = 48000;

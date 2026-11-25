@@ -1,3 +1,10 @@
+/*
+ * @Author: Farlink contributors
+ * @Date: 2026-11-25
+ * Copyright (c) 2026 by Farlink contributors, All Rights Reserved.
+ * SPDX-License-Identifier: LGPL-3.0-only
+ */
+
 #include "audio_jitter_buffer.h"
 
 #include <limits>
@@ -17,6 +24,7 @@ void AudioJitterBuffer::Reset() {
   for (auto& slot : slots_) {
     slot.present = false;
     slot.reordered = false;
+    slot.tardy = false;
   }
   started_ = false;
   playout_sequence_ = 0;
@@ -26,6 +34,8 @@ void AudioJitterBuffer::Reset() {
   emission_timestamp_ = 0;
   plc_run_ = 0;
   target_ms_ = config_.base_target_ms;
+  pending_grow_frames_ = 0;
+  pending_shrink_frames_ = 0;
   late_in_window_ = 0;
   frames_in_window_ = 0;
   last_grow_ms_ = 0;
@@ -62,6 +72,7 @@ bool AudioJitterBuffer::Insert(uint16_t sequence, uint32_t timestamp,
     slot.samples = frame_samples;
     slot.present = true;
     slot.reordered = false;
+    slot.tardy = false;  // anchoring packet defines the schedule itself
     return true;
   }
 
@@ -118,6 +129,15 @@ bool AudioJitterBuffer::Insert(uint16_t sequence, uint32_t timestamp,
   slot.samples = frame_samples;
   slot.present = true;
   slot.reordered = behind_max < 0;
+  // Tardiness accounting for adaptation: the deadline of this position is
+  // the running schedule (playout head deadline advanced by `ahead` frames).
+  // A packet arriving after its position's deadline would have been
+  // concealed without reorder repair — it is the operational definition of
+  // jitter the current target failed to absorb, even though reorder repair
+  // still plays it in place. Counted exactly like a concealment below.
+  const int64_t position_deadline_ms =
+      playout_deadline_ms_ + frame_ms_ * ahead;
+  slot.tardy = now_ms > position_deadline_ms;
 
   return true;
 }

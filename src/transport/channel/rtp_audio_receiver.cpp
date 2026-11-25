@@ -5,11 +5,8 @@
 // Frame-size bit signalling in-band FEC on the internal receiver->decoder
 // path. Opus packets are at most 1275 bytes, so bit 30 of the size word is
 // free for in-process signalling; nothing of it ever reaches the wire.
-static constexpr size_t kAudioFrameFecMarkerBit = size_t{1} << 30;
 
 namespace minirtc {
-
-RtpAudioReceiver::RtpAudioReceiver() { playout_control_->receiver = this; }
 
 RtpAudioReceiver::RtpAudioReceiver(
     uint32_t remote_ssrc, std::shared_ptr<SystemClock> clock,
@@ -123,20 +120,23 @@ void RtpAudioReceiver::PumpLocked() {
   if (!on_receive_data_ || !clock_) return;
   const int64_t now_ms = clock_->CurrentTimeMs();
   jitter_buffer_.Pump(now_ms, [this](const AudioJitterBuffer::Frame& frame) {
-    if (frame.kind == AudioJitterBuffer::FrameKind::kPlc) {
-      // Zero-size frames are produced only by the jitter buffer and instruct
-      // the decoder to conceal exactly one grid position.
-      on_receive_data_(nullptr, 0, frame.sequence, frame.timestamp);
-      return;
-    }
-    if (frame.kind == AudioJitterBuffer::FrameKind::kFec) {
-      on_receive_data_(reinterpret_cast<const char*>(frame.payload),
-                       frame.payload_size | kAudioFrameFecMarkerBit,
-                       frame.sequence, frame.timestamp);
-      return;
+    AudioPlayoutKind kind = AudioPlayoutKind::kNormal;
+    switch (frame.kind) {
+      case AudioJitterBuffer::FrameKind::kPlc:
+        kind = AudioPlayoutKind::kPlc;
+        break;
+      case AudioJitterBuffer::FrameKind::kFec:
+        kind = AudioPlayoutKind::kFec;
+        break;
+      case AudioJitterBuffer::FrameKind::kReordered:
+        kind = AudioPlayoutKind::kReordered;
+        break;
+      case AudioJitterBuffer::FrameKind::kNormal:
+        break;
     }
     on_receive_data_(reinterpret_cast<const char*>(frame.payload),
-                     frame.payload_size, frame.sequence, frame.timestamp);
+                     frame.payload_size, frame.sequence, frame.timestamp,
+                     kind);
   });
   UpdatePlayoutTimerLocked();
 }
