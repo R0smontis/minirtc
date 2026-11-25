@@ -110,6 +110,9 @@ class AudioJitterBuffer {
     uint64_t emitted_plc = 0;
     uint64_t grow_events = 0;
     uint64_t shrink_events = 0;
+    // Positions dropped by arrival-slack convergence: the schedule had drifted
+    // loose (a late anchoring packet) and was pulled back toward target.
+    uint64_t converge_drops = 0;
   };
 
  public:
@@ -181,6 +184,19 @@ class AudioJitterBuffer {
   static constexpr int kAdaptGrowLate = 6;    // grow when >= this many tardy
   static constexpr int kAdaptShrinkLate = 1;  // shrink when <= this many tardy
   static constexpr int kAdaptGrowCooldownMs = 500;
+  // Arrival-slack convergence. The schedule is anchored once on the first
+  // packet's arrival; if that packet (or a re-anchor packet after a stall) is
+  // late, every later packet sits target+L in the buffer and nothing in the
+  // tardy/grow path ever pulls the schedule back down. Convergence watches
+  // the minimum arrival slack over a sliding window: if even the tightest
+  // packet of the window waited more than one frame beyond the target, the
+  // whole schedule is loose by at least a frame and is pulled forward by
+  // dropping one head position. The window is ~1 s of arrivals so a single
+  // lucky early packet cannot trigger a step; one step per cooldown so
+  // convergence from a large offset is gradual and never oscillates.
+  static constexpr int kConvergeWindowPackets = 100;  // ~1 s at 10 ms frames
+  static constexpr int kConvergeCooldownMs = 300;
+
 
   // Emit exactly one frame for the current head position, applying at most
   // one pending target-adaptation step. The grow and shrink steps are exact
@@ -206,6 +222,29 @@ class AudioJitterBuffer {
       }
       ++stats_.dropped_shrink;
       ++stats_.shrink_events;
+      playout_sequence_ = uint16_t(playout_sequence_ + 1);
+    }
+
+    // --- convergence step: drop exactly one head position to pull a loose
+    // schedule back toward target. Mechanically identical to shrink (advance
+    // only the sequence; the deadline is NOT advanced, so the next position
+    // becomes due at the time the dropped one would have been, removing one
+    // frame of latency), but triggered by windowed arrival slack rather than
+    // target adaptation and accounted separately. When the head position is
+    // empty it would have been concealed anyway, so the drop is free; when it
+    // holds a real packet that frame is sacrificed — the price of healing a
+    // schedule that was anchored on a late packet. ---
+    if (pending_converge_frames_ > 0) {
+      --pending_converge_frames_;
+      Slot& head = slots_[playout_sequence_ % kCapacity];
+      if (head.present && head.sequence == playout_sequence_) {
+        head.present = false;
+        // Count only real packets sacrificed. Advancing past an empty head
+        // position compacts the schedule identically but loses nothing (that
+        // position would have been concealed), so it is invisible to packet
+        // conservation and not counted.
+        ++stats_.converge_drops;
+      }
       playout_sequence_ = uint16_t(playout_sequence_ + 1);
     }
 
@@ -384,6 +423,13 @@ class AudioJitterBuffer {
     // applying them to the fresh anchor would corrupt the new latency.
     pending_grow_frames_ = 0;
     pending_shrink_frames_ = 0;
+    // Convergence state likewise belongs to the abandoned schedule. Reset the
+    // slack window so the fresh anchor is re-measured: if the re-anchoring
+    // packet itself arrived late, convergence will pull this schedule back
+    // down over the next windows exactly as it does a late first anchor.
+    pending_converge_frames_ = 0;
+    min_slack_in_window_ms = -1;
+    slack_window_count_ = 0;
   }
 
   // Target adaptation over windows of kAdaptWindow emitted frames. Enough
@@ -415,6 +461,46 @@ class AudioJitterBuffer {
     late_in_window_ = 0;
   }
 
+  // Arrival-slack convergence: pull a loose schedule back toward the target.
+  //
+  // Trigger: the windowed minimum arrival slack exceeds target_ms_ + one
+  // frame. Because the filter is a MINIMUM over the window, this means even
+  // the packet that arrived latest relative to its schedule still waited a
+  // full frame longer than the target requires — so dropping one head
+  // position (pulling every later deadline one frame earlier) cannot starve
+  // any packet in the window. The minimum is what makes this safe: a mean
+  // would let one lucky early packet trigger a step that underruns the late
+  // tail.
+  //
+  // Hysteresis / no-oscillation contract with AdaptTarget: the two mechanisms
+  // act on different quantities in opposite directions and converge on the
+  // SAME value, so they cannot flap. Grow acts on target_ms_ (raises the
+  // latency goal when jitter exceeds the buffer). Convergence acts on the
+  // schedule's offset and pulls residence only toward the CURRENT target_ms_
+  // — never below it. If jitter has grown target_ms_ to 50 ms, convergence
+  // is satisfied once residence reaches 50 ms and does not push lower; if
+  // jitter then clears and target shrinks back toward base, convergence
+  // follows it down. They are consistent by construction, never in tension.
+  //
+  // The step itself is consumed one per emission boundary in EmitOne (see
+  // pending_converge_frames_), coherent with the playout grid.
+  void MaybeConverge(int64_t now_ms) {
+    if (slack_window_count_ < kConvergeWindowPackets) return;
+    // Evaluate the completed window, then always reset it whether or not a
+    // step is taken — each window is an independent measurement.
+    const int64_t min_slack = min_slack_in_window_ms;
+    min_slack_in_window_ms = -1;
+    slack_window_count_ = 0;
+
+    if (min_slack < 0) return;  // no in-order samples this window
+    if (now_ms - last_converge_ms_ < kConvergeCooldownMs) return;
+    // Loose by at least one frame relative to the current target?
+    if (min_slack >= target_ms_ + frame_ms_) {
+      ++pending_converge_frames_;
+      last_converge_ms_ = now_ms;
+    }
+  }
+
   static int32_t SeqDiff(uint16_t a, uint16_t b) {
     const uint16_t d = static_cast<uint16_t>(a - b);
     return d < 0x8000 ? static_cast<int32_t>(d)
@@ -442,6 +528,14 @@ class AudioJitterBuffer {
   int late_in_window_ = 0;
   int frames_in_window_ = 0;
   int64_t last_grow_ms_ = 0;
+  // Arrival-slack convergence state. min_slack_in_window_ms is the smallest
+  // (position_deadline - arrival) seen over the current window of accepted
+  // in-order packets: the tightest-possible playout bound. When it exceeds
+  // target + one frame the schedule is provably loose by at least a frame.
+  int64_t min_slack_in_window_ms = -1;  // -1 = no sample yet this window
+  int slack_window_count_ = 0;
+  int64_t last_converge_ms_ = 0;
+  int pending_converge_frames_ = 0;
 
   Stats stats_;
 };

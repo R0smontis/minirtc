@@ -38,6 +38,9 @@ void AudioJitterBuffer::Reset() {
   late_in_window_ = 0;
   frames_in_window_ = 0;
   last_grow_ms_ = 0;
+  min_slack_in_window_ms = -1;
+  slack_window_count_ = 0;
+  pending_converge_frames_ = 0;
   // Stats are cumulative across resets; they describe the stream lifetime.
 }
 
@@ -133,6 +136,19 @@ bool AudioJitterBuffer::Insert(uint16_t sequence, const uint8_t* payload,
   const int64_t position_deadline_ms =
       playout_deadline_ms_ + frame_ms_ * ahead;
   slot.tardy = now_ms > position_deadline_ms;
+
+  // Arrival-slack convergence tracking. slack is how long this packet will
+  // wait in the buffer before its position is due. If the schedule is loose
+  // (a late anchoring packet shifted every deadline forward), even the
+  // tightest packet of a window waits longer than the target needs — the
+  // signal that the schedule can be pulled forward without starving anyone.
+  // Tracked over a min-filtered window and consumed by MaybeConverge().
+  const int64_t slack_ms = position_deadline_ms - now_ms;
+  if (min_slack_in_window_ms < 0 || slack_ms < min_slack_in_window_ms) {
+    min_slack_in_window_ms = slack_ms;
+  }
+  ++slack_window_count_;
+  MaybeConverge(now_ms);
 
   return true;
 }
