@@ -905,27 +905,30 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     // copying frames that are known to be dropped can consume hundreds of MB/s
     // and slow the capture callback itself below its configured frame rate.
     //
-    // The encoder is asynchronous: Encode() returns right after submitting to
-    // the hardware and the output callback fires later on a separate thread.
-    // The generic task queue depth therefore does not reflect frames still
-    // inside the hardware pipeline, so PendingTasks() alone cannot bound the
-    // capture-to-output latency. Gate on the explicit in-flight count instead:
-    // only admit a frame when the encoder has almost drained the previous one.
-    // This is what makes the queue latest-frame-wins — a fresher frame is never
-    // stuck behind a stale one inside the hardware encoder.
+    // The hardware encoder is asynchronous: Encode() returns right after
+    // submission and the output callback fires later on another thread, so the
+    // generic task-queue depth never reflects frames still inside the hardware
+    // pipeline. Gate admission on the encoder's own in-flight count: only admit
+    // a frame once the encoder has almost drained the previous one, which is
+    // what makes the queue latest-frame-wins — a fresher frame is never stuck
+    // behind a stale one inside the hardware. Synchronous encoders report zero
+    // in-flight by contract, so this gate never triggers for them and their
+    // behaviour is unchanged. The encoder object is kept alive by copying the
+    // shared_ptr while holding stream_senders_mutex_ (the same mutex every
+    // codec assignment is made under), and FramesInFlight() itself is a
+    // lock-free atomic read, so this is safe on the capture thread.
     constexpr int kMaxEncodeFramesInFlight = 2;
+    int frames_in_flight = 0;
+    if (context->codec) {
+      std::shared_ptr<MediaCodec> codec = context->codec;
+      frames_in_flight = codec->FramesInFlight();
+    }
     if (task_queue_encode_->PendingTasks() > 0 ||
-        context->encode_frames_in_flight.load(std::memory_order_acquire) >=
-            kMaxEncodeFramesInFlight) {
+        frames_in_flight >= kMaxEncodeFramesInFlight) {
       context->encode_queue_dropped_frame_total.fetch_add(
           1, std::memory_order_relaxed);
       return 0;
     }
-    // Reserve the in-flight slot before copying so two capture callbacks cannot
-    // both pass the gate. The encode task releases it on every path that does
-    // not reach a submitted frame, and the output callback releases it once the
-    // hardware produces (or drops) the frame.
-    context->encode_frames_in_flight.fetch_add(1, std::memory_order_acq_rel);
 
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
     using StageClock = std::chrono::steady_clock;
@@ -1067,24 +1070,6 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         return;
       }
 
-      // Admission reserved one in-flight encode slot for this frame. Every
-      // path below either releases it here (the frame never reaches the
-      // hardware) or transfers it to the encode output callback, which frees
-      // it once the hardware resolves the frame. The guard guarantees the
-      // count cannot leak on an early return, which would permanently stall
-      // the stream by making the admission gate forever reject new frames.
-      struct InFlightRelease {
-        std::shared_ptr<StreamContext> context;
-        bool armed = true;
-        ~InFlightRelease() {
-          if (armed && context) {
-            context->encode_frames_in_flight.fetch_sub(
-                1, std::memory_order_acq_rel);
-          }
-        }
-        void Disarm() { armed = false; }
-      } in_flight_release{context};
-
       {
         std::shared_lock lock(self->stream_senders_mutex_);
         if (self->video_send_paused_ ||
@@ -1175,23 +1160,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
               const EncodedFrame& encoded_frame) mutable -> int {
             auto self = weak_self.lock();
             auto context = weak_context.lock();
-            // This callback fires exactly once per submitted frame — on success
-            // with the bitstream, or on a hardware drop with an empty frame.
-            // Either way the encoder has resolved the frame, so release the
-            // in-flight slot admission reserved. Doing it here (not in the
-            // encode task) is what bounds how deep frames can pile inside the
-            // asynchronous hardware pipeline.
-            if (context) {
-              context->encode_frames_in_flight.fetch_sub(
-                  1, std::memory_order_acq_rel);
-            }
             if (!self || !context || !self->is_running_.load()) {
               return -1;
-            }
-            // An empty frame is the hardware-drop completion signal: the slot
-            // is released above and there is nothing to send.
-            if (encoded_frame.Size() == 0) {
-              return 0;
             }
 
             {
@@ -1205,12 +1175,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
                 channel_name, context, static_cast<int>(queue_delay_ms),
                 measure_encode_delay, encoded_frame, settings_generation);
           });
-      if (encode_result == 0) {
-        // Submission succeeded; ownership of the in-flight slot moves to the
-        // output callback above. If submission failed the slot was never
-        // consumed by the hardware, so the guard releases it on scope exit.
-        in_flight_release.Disarm();
-      }
+
       if (encode_result < 0 && force_i_frame) self->FullIntraRequest(channel_name);
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
       if (!sample_timings) return;

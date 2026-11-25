@@ -36,6 +36,15 @@ class VideoToolboxEncoder::Impl {
   }
   int SetPrioritizeEncodingSpeedOverQuality(bool prioritize_speed);
   int GetResolution(int* width, int* height);
+  // Number of frames submitted to VideoToolbox whose output callback has not
+  // fired yet. This is exactly the size of the pending-callback map: a frame
+  // is registered just before submission and removed exactly once, either when
+  // its output callback runs or when teardown cancels it. Lock-free readers
+  // (the capture thread) use this to bound how deep frames may pile inside the
+  // asynchronous hardware pipeline.
+  int FramesInFlight() const {
+    return frames_in_flight_.load(std::memory_order_acquire);
+  }
   std::string GetEncoderName() const {
     return hevc_ ? "VideoToolbox (H.265)" : "VideoToolbox (H.264)";
   }
@@ -113,6 +122,12 @@ class VideoToolboxEncoder::Impl {
   mutex callback_lock_;
   condition_variable callback_cv_;
   unordered_map<uintptr_t, FrameCallbackContext> pending_frame_callbacks_;
+  // Tracks pending_frame_callbacks_.size() but readable without callback_lock_.
+  // Incremented when a frame callback is registered, decremented when that
+  // registration is consumed (output callback, cancel, or teardown). Because
+  // every registration is consumed exactly once, this never leaks regardless of
+  // how the frame resolves.
+  atomic<int> frames_in_flight_{0};
   uintptr_t next_frame_callback_token_ = 1;
   size_t active_callbacks_ = 0;
   bool shutting_down_ = false;
@@ -669,6 +684,7 @@ void* VideoToolboxEncoder::Impl::RegisterFrameCallback(
            pending_frame_callbacks_.find(token) !=
                pending_frame_callbacks_.end());
   pending_frame_callbacks_.emplace(token, std::move(context));
+  frames_in_flight_.fetch_add(1, std::memory_order_acq_rel);
   return reinterpret_cast<void*>(token);
 }
 
@@ -687,6 +703,7 @@ bool VideoToolboxEncoder::Impl::TakeFrameCallback(
 
   *context = std::move(it->second);
   pending_frame_callbacks_.erase(it);
+  frames_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
   if (shutting_down_) {
     return false;
   }
@@ -700,30 +717,20 @@ void VideoToolboxEncoder::Impl::CancelFrameCallback(void* context) {
   }
   lock_guard<mutex> guard(callback_lock_);
   const uintptr_t token = reinterpret_cast<uintptr_t>(context);
-  pending_frame_callbacks_.erase(token);
+  if (pending_frame_callbacks_.erase(token) != 0) {
+    frames_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+  }
 }
 
 void VideoToolboxEncoder::Impl::CancelPendingFrameCallbacks() {
+  lock_guard<mutex> guard(callback_lock_);
   // Frames still pending here were submitted but will never produce output:
-  // the session is being torn down. Each one holds an in-flight encode slot in
-  // the transport. Complete them with an empty frame so the slot is released
-  // exactly once; otherwise a resolution change or failure recovery leaks the
-  // slots and the admission gate eventually rejects every new frame.
-  std::vector<function<int(const EncodedFrame&)>> callbacks;
-  {
-    lock_guard<mutex> guard(callback_lock_);
-    callbacks.reserve(pending_frame_callbacks_.size());
-    for (auto& [_, frame_context] : pending_frame_callbacks_) {
-      if (frame_context.callback) {
-        callbacks.push_back(std::move(frame_context.callback));
-      }
-    }
-    pending_frame_callbacks_.clear();
-  }
-  for (auto& callback : callbacks) {
-    EncodedFrame cancelled_frame;
-    callback(cancelled_frame);
-  }
+  // the session is being torn down. Each one is a consumed in-flight
+  // registration, so the count drops by however many were outstanding.
+  const size_t pending_count = pending_frame_callbacks_.size();
+  pending_frame_callbacks_.clear();
+  frames_in_flight_.fetch_sub(static_cast<int>(pending_count),
+                              std::memory_order_acq_rel);
 }
 
 void VideoToolboxEncoder::Impl::FinishActiveCallback() {
@@ -875,16 +882,6 @@ void VideoToolboxEncoder::Impl::CompressionOutputCallback(void* outputCallbackRe
       !CMSampleBufferDataIsReady(sampleBuffer)) {
     encoder->NoteDroppedOutputFrame(context.generation,
                                     (infoFlags & kVTEncodeInfo_FrameDropped) != 0);
-    // A dropped frame is still a completed encode: the submission slot it
-    // occupied in the hardware pipeline is now free. The transport bounds
-    // in-flight frames and must learn about every completion, including ones
-    // that produced no bitstream, or the pipeline stalls after the first drop.
-    // Invoke the callback with an empty frame as the completion signal; the
-    // transport treats an empty frame as "resolved, nothing to send".
-    if ((infoFlags & kVTEncodeInfo_FrameDropped) != 0 && context.callback) {
-      EncodedFrame dropped_frame;
-      context.callback(dropped_frame);
-    }
     return;
   }
   encoder->NoteProducedOutputFrame();
@@ -1059,6 +1056,8 @@ int VideoToolboxEncoder::SetPrioritizeEncodingSpeedOverQuality(
 int VideoToolboxEncoder::GetResolution(int* width, int* height) const {
   return impl_->GetResolution(width, height);
 }
+
+int VideoToolboxEncoder::FramesInFlight() const { return impl_->FramesInFlight(); }
 
 std::string VideoToolboxEncoder::GetEncoderName() const { return impl_->GetEncoderName(); }
 }  // namespace minirtc

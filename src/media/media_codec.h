@@ -197,6 +197,17 @@ class MediaCodec {
     return false;
   }
 
+  // Frames submitted to an asynchronous encoder whose output callback has not
+  // fired yet. Only encoders that complete frames on a thread other than the
+  // Encode() caller can have work in flight; the transport uses this to bound
+  // how deep frames may pile inside the hardware pipeline so capture latency
+  // stays bounded. The default of zero is correct for every synchronous
+  // encoder: Encode() there invokes the output callback (or drops the frame)
+  // before returning, so nothing is ever in flight and admission is never
+  // gated — identical behaviour to before this hook existed. Must be safe to
+  // call from the capture thread while Encode() runs on the encode queue.
+  virtual int FramesInFlight() const { return 0; }
+
   // Hardware encoders that can separate their internal stages report how long
   // the last Encode() spent copying the frame into device memory and in the
   // encoder call itself. Everything else returns false, which keeps the caller
