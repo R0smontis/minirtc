@@ -104,6 +104,18 @@ class IceTransportController
   // DTLS readiness is published only after the SRTP sessions are installed.
   bool IsSrtpActive() const { return dtls_ready_.load(); }
   void PopulateVideoCodecStats(MiniRtcNetTrafficStats& stats);
+  // Cumulative per-connection frame milestones and counters for the
+  // time-to-first-frame metric. Read at session teardown for the summary log.
+  struct SessionFrameStats {
+    uint64_t frames_encoded = 0;
+    uint64_t frames_sent = 0;
+    uint64_t frames_decoded = 0;
+    int64_t creation_time_us = 0;
+    int64_t media_ready_time_us = 0;
+    VideoCodecType codec_type = VideoCodecType::H264;
+    int max_frame_rate = 0;
+  };
+  SessionFrameStats GetSessionFrameStats() const;
 
   uint32_t AddVideoSendChannel(const std::string& channel_name);
   uint32_t GetVideoRtxSsrc(const std::string& channel_name);
@@ -607,6 +619,25 @@ class IceTransportController
   std::atomic<bool> ice_ready_{false};
   std::atomic<bool> dtls_ready_{false};
   std::atomic<bool> media_transport_ready_{false};
+  // Monotonic microseconds at which media transport first became ready; 0
+  // while it never has. Written on the false->true transition only.
+  std::atomic<int64_t> media_ready_time_us_{0};
+  // Wall-monotonic anchor from controller construction, the fallback origin
+  // for sessions that never reach media readiness.
+  int64_t creation_time_us_ = 0;
+  // Once-per-connection first-frame milestones, shared across every display
+  // stream so multi-display sessions still log exactly once.
+  std::atomic<bool> first_encode_logged_{false};
+  std::atomic<bool> first_encoded_output_logged_{false};
+  std::atomic<bool> first_frame_sent_logged_{false};
+  std::atomic<bool> first_frame_decoded_logged_{false};
+  // Monotonic microseconds of the first frame handoff to the encoder; feeds
+  // the encode-to-wire latency in the first-frame-sent log.
+  std::atomic<int64_t> first_encode_time_us_{0};
+  std::atomic<uint64_t> frames_encoded_total_{0};
+  std::atomic<uint64_t> frames_sent_total_{0};
+  std::atomic<uint64_t> frames_decoded_total_{0};
+  int64_t MediaReadyElapsedMs() const;
   // -1 means ICE has not selected a pair yet, 0 direct, 1 relay.
   std::atomic<int> relay_path_state_{-1};
   uint64_t cc_route_id_ = 0;      // Accessed only on task_queue_cc_.

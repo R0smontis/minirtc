@@ -945,6 +945,30 @@ int IceTransport::DestroyIceTransmission() {
   }
 
   if (ice_transport_controller_) {
+    const auto stats = ice_transport_controller_->GetSessionFrameStats();
+    const int64_t now_us = clock_ ? clock_->CurrentTimeUs() : 0;
+    const int64_t duration_ms =
+        stats.creation_time_us != 0 ? (now_us - stats.creation_time_us) / 1000
+                                    : 0;
+    const int64_t since_ready_ms_final =
+        stats.media_ready_time_us != 0
+            ? (now_us - stats.media_ready_time_us) / 1000
+            : -1;
+    const bool sender_role = stats.frames_encoded > 0;
+    const uint64_t role_frames =
+        sender_role ? stats.frames_encoded : stats.frames_decoded;
+    const double avg_fps = duration_ms > 0
+                               ? static_cast<double>(role_frames) * 1000.0 /
+                                     static_cast<double>(duration_ms)
+                               : 0.0;
+    LOG_INFO(
+        "Session summary: remote={} role={} duration_ms={} encoded={} "
+        "sent={} decoded={} codec={} fps_tier={} since_ready_ms_final={} "
+        "avg_fps={:.1f}",
+        remote_user_id_, sender_role ? "sender" : "receiver", duration_ms,
+        stats.frames_encoded, stats.frames_sent, stats.frames_decoded,
+        VideoCodecTypeName(stats.codec_type), stats.max_frame_rate,
+        since_ready_ms_final, avg_fps);
     ice_transport_controller_->Destroy();
   }
 
