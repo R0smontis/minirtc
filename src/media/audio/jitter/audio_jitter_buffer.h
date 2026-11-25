@@ -307,11 +307,14 @@ class AudioJitterBuffer {
       }
     }
 
-    // A frame counts as on-time only if it is a normal in-order emission of
-    // a packet that arrived before its position's deadline. Reordered frames
-    // and concealments represent jitter the target failed to absorb — those
-    // are exactly what adaptation must react to.
-    const bool on_time = frame.kind == FrameKind::kNormal && !head_tardy;
+    // A frame counts as on-time if its packet arrived before its position's
+    // deadline — regardless of whether it arrived in order. Reorder repair is
+    // the mechanism that absorbs reordering: a reordered packet that still
+    // reaches its slot before the deadline is a successful absorb, not a
+    // failure, and must not drive the target up. Only a packet that arrived
+    // after its deadline (head_tardy), or a concealment, represents jitter the
+    // current target genuinely failed to absorb.
+    const bool on_time = frame.kind != FrameKind::kPlc && !head_tardy;
     AdaptTarget(on_time, now_ms);
 
     // Advance the grid. For a normal/consumed emission both sequence and
