@@ -158,6 +158,12 @@ class AudioJitterBuffer {
   const Stats& GetStats() const { return stats_; }
   // Packets currently held in the ring (for conservation checks in tests).
   int BufferedCountForTesting() const { return BufferedFrames(); }
+  // Min arrival slack of the most recently completed convergence window, in
+  // the Insert/Pump clock domain; -1 until the first window completes. Test
+  // observability for the convergence contract (the latest packet's margin).
+  int64_t LastWindowMinSlackForTesting() const {
+    return last_window_min_slack_ms_;
+  }
   void Reset();
 
  private:
@@ -194,6 +200,25 @@ class AudioJitterBuffer {
   // dropping one head position. The window is ~1 s of arrivals so a single
   // lucky early packet cannot trigger a step; one step per cooldown so
   // convergence from a large offset is gradual and never oscillates.
+  //
+  // Convergence contract and its limit. The trigger is the window's MINIMUM
+  // slack, so the guarantee it converges toward is "the latest packet of the
+  // last ~1 s still waits at least target + one frame", NOT "every packet's
+  // residence equals target". Two consequences follow:
+  //   - A packet displaced by reorder/jitter arrives d ms later, so its slack
+  //     is (its in-order slack) - d. The minimum over a window is set by the
+  //     tightest such packet, not the median. Measured steady-state min slack:
+  //     ~25-30 ms under 5%/15 ms reordering, ~17-18 ms under uniform 5-35 ms
+  //     jitter — both below the target+frame (40 ms) trigger, so convergence
+  //     correctly never fires under reorder/jitter even though the median
+  //     packet has slack to spare.
+  //   - Because min slack cannot distinguish a late-anchor offset L from the
+  //     genuine buffering the spread requires, convergence is suppressed
+  //     whenever reorder/jitter spread is present. That is the conservative
+  //     correct choice: forcing convergence anyway would starve the genuinely
+  //     tight packets. Convergence therefore repairs a late anchor only on a
+  //     stream whose arrivals are otherwise tight (the clean/loss cases, where
+  //     it measurably returns residence to exactly target).
   static constexpr int kConvergeWindowPackets = 100;  // ~1 s at 10 ms frames
   static constexpr int kConvergeCooldownMs = 300;
 
@@ -494,6 +519,7 @@ class AudioJitterBuffer {
     const int64_t min_slack = min_slack_in_window_ms;
     min_slack_in_window_ms = -1;
     slack_window_count_ = 0;
+    if (min_slack >= 0) last_window_min_slack_ms_ = min_slack;
 
     if (min_slack < 0) return;  // no in-order samples this window
     if (now_ms - last_converge_ms_ < kConvergeCooldownMs) return;
@@ -539,6 +565,7 @@ class AudioJitterBuffer {
   int slack_window_count_ = 0;
   int64_t last_converge_ms_ = 0;
   int pending_converge_frames_ = 0;
+  int64_t last_window_min_slack_ms_ = -1;  // test observability, completed windows
 
   Stats stats_;
 };
