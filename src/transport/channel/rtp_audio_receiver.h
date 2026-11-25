@@ -107,6 +107,7 @@ class RtpAudioReceiver {
     uint64_t dropped_too_late = 0;
     uint64_t dropped_drain = 0;
     uint64_t dropped_shrink = 0;
+    uint64_t converge_drops = 0;
     uint64_t duplicates = 0;
     uint64_t received = 0;
     uint64_t buffered = 0;
@@ -118,6 +119,7 @@ class RtpAudioReceiver {
     d.dropped_too_late = s.dropped_too_late;
     d.dropped_drain = s.dropped_drain;
     d.dropped_shrink = s.dropped_shrink;
+    d.converge_drops = s.converge_drops;
     d.duplicates = s.duplicates;
     d.received = s.received;
     d.buffered = uint64_t(jitter_buffer_.BufferedCountForTesting());
