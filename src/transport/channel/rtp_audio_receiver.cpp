@@ -84,14 +84,13 @@ void RtpAudioReceiver::InsertRtpPacket(RtpPacket& rtp_packet) {
       // Upstream behaviour: decode every packet the instant it arrives.
       if (on_receive_data_) {
         on_receive_data_(reinterpret_cast<const char*>(rtp_packet.Payload()),
-                         rtp_packet.PayloadSize(), rtp_packet.SequenceNumber(),
-                         rtp_packet.Timestamp(), AudioPlayoutKind::kNormal);
+                         rtp_packet.PayloadSize(), AudioPlayoutKind::kNormal);
         ++emission_stats_for_testing_.emitted_normal;
       }
       return;
     }
-    jitter_buffer_.Insert(rtp_packet.SequenceNumber(), rtp_packet.Timestamp(),
-                          rtp_packet.Payload(), rtp_packet.PayloadSize(),
+    jitter_buffer_.Insert(rtp_packet.SequenceNumber(), rtp_packet.Payload(),
+                          rtp_packet.PayloadSize(),
                           clock_ ? clock_->CurrentTimeMs() : 0);
     pump_from_packet_ = true;
     PumpLocked();
@@ -144,9 +143,6 @@ void RtpAudioReceiver::PumpLocked() {
       case AudioJitterBuffer::FrameKind::kPlc:
         kind = AudioPlayoutKind::kPlc;
         break;
-      case AudioJitterBuffer::FrameKind::kFec:
-        kind = AudioPlayoutKind::kFec;
-        break;
       case AudioJitterBuffer::FrameKind::kReordered:
         kind = AudioPlayoutKind::kReordered;
         break;
@@ -156,9 +152,6 @@ void RtpAudioReceiver::PumpLocked() {
     switch (kind) {
       case AudioPlayoutKind::kPlc:
         ++emission_stats_for_testing_.emitted_plc;
-        break;
-      case AudioPlayoutKind::kFec:
-        ++emission_stats_for_testing_.emitted_fec;
         break;
       case AudioPlayoutKind::kReordered:
         ++emission_stats_for_testing_.emitted_reordered;
@@ -171,8 +164,7 @@ void RtpAudioReceiver::PumpLocked() {
       ++emission_stats_for_testing_.timer_emitted_frames;
     }
     on_receive_data_(reinterpret_cast<const char*>(frame.payload),
-                     frame.payload_size, frame.sequence, frame.timestamp,
-                     kind);
+                     frame.payload_size, kind);
   });
   UpdatePlayoutTimerLocked();
 }

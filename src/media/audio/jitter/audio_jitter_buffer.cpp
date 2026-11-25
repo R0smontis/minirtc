@@ -1,7 +1,7 @@
 /*
  * @Author: Farlink contributors
  * @Date: 2026-11-25
- * Copyright (c) 2026 by Farlink contributors, All Rights Reserved.
+ * Copyright (c) 2026 by Farlink contributors.
  * SPDX-License-Identifier: LGPL-3.0-only
  */
 
@@ -31,7 +31,6 @@ void AudioJitterBuffer::Reset() {
   max_sequence_inserted_ = 0;
   have_max_sequence_ = false;
   playout_deadline_ms_ = 0;
-  emission_timestamp_ = 0;
   plc_run_ = 0;
   target_ms_ = config_.base_target_ms;
   pending_grow_frames_ = 0;
@@ -42,9 +41,8 @@ void AudioJitterBuffer::Reset() {
   // Stats are cumulative across resets; they describe the stream lifetime.
 }
 
-bool AudioJitterBuffer::Insert(uint16_t sequence, uint32_t timestamp,
-                               const uint8_t* payload, size_t payload_size,
-                               int64_t now_ms) {
+bool AudioJitterBuffer::Insert(uint16_t sequence, const uint8_t* payload,
+                               size_t payload_size, int64_t now_ms) {
   if (!payload || payload_size == 0 ||
       payload_size > static_cast<size_t>(std::numeric_limits<opus_int32>::max())) {
     return false;
@@ -63,12 +61,10 @@ bool AudioJitterBuffer::Insert(uint16_t sequence, uint32_t timestamp,
     max_sequence_inserted_ = sequence;
     have_max_sequence_ = true;
     playout_deadline_ms_ = now_ms + target_ms_;
-    emission_timestamp_ = timestamp;
     plc_run_ = 0;
     Slot& slot = slots_[sequence % kCapacity];
     slot.payload.assign(payload, payload + payload_size);
     slot.sequence = sequence;
-    slot.timestamp = timestamp;
     slot.samples = frame_samples;
     slot.present = true;
     slot.reordered = false;
@@ -125,7 +121,6 @@ bool AudioJitterBuffer::Insert(uint16_t sequence, uint32_t timestamp,
   // away) is simply overwritten.
   slot.payload.assign(payload, payload + payload_size);
   slot.sequence = sequence;
-  slot.timestamp = timestamp;
   slot.samples = frame_samples;
   slot.present = true;
   slot.reordered = behind_max < 0;

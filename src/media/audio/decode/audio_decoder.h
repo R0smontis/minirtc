@@ -38,17 +38,16 @@ class AudioDecoder : public MediaCodec {
 
   // Loss-aware decode entry points driven by the receive jitter buffer.
   // DecodeNormal decodes one in-order packet. DecodeLoss conceals exactly one
-  // missing frame: with fec_payload != nullptr the decoder reads the in-band
-  // FEC of the *following* packet (decode_fec), otherwise it performs PLC
-  // (decode with null data). frame_samples is the expected output size in
-  // samples per channel.
+  // missing frame using Opus PLC (decode with null data); frame_samples is
+  // the expected output size in samples per channel. In-band FEC is not used:
+  // the production sender is OPUS_APPLICATION_VOIP with 10 ms frames, which
+  // produces super-wideband CELT-dominant packets that overwhelmingly carry
+  // no LBRR redundancy, so there is nothing useful to recover with fec=1.
   int DecodeNormal(const uint8_t* data, size_t size,
                    std::function<void(uint8_t*, int)> on_frame);
-  int DecodeLoss(bool fec, const uint8_t* fec_payload, size_t fec_payload_size,
-                 int frame_samples,
+  int DecodeLoss(int frame_samples,
                  std::function<void(uint8_t*, int)> on_frame);
   struct RecoveryStats {
-    uint64_t fec_attempts = 0;  // Opus may internally fall back to PLC.
     uint64_t plc_frames = 0;
     uint64_t late_or_duplicate_packets = 0;
     uint64_t discontinuities = 0;
@@ -58,7 +57,7 @@ class AudioDecoder : public MediaCodec {
   std::string GetDecoderName() const override { return "Opus"; }
 
  private:
-  int DecodeFrame(const uint8_t* data, size_t size, int samples, bool fec,
+  int DecodeFrame(const uint8_t* data, size_t size, int samples,
                   const std::function<void(uint8_t*, int)>& on_frame);
   std::vector<opus_int16> pcm_;
   RecoveryStats recovery_stats_;

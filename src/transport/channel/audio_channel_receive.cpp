@@ -11,9 +11,7 @@ AudioChannelReceive::AudioChannelReceive(
     const std::string& channel_name, uint32_t ssrc,
     std::shared_ptr<SystemClock> clock, std::shared_ptr<IceAgent> ice_agent,
     std::shared_ptr<IOStatistics> ice_io_statistics,
-    std::function<void(const char*, size_t, uint16_t, uint32_t,
-                       AudioPlayoutKind)>
-        on_receive_audio)
+    std::function<void(const char*, size_t, AudioPlayoutKind)> on_receive_audio)
     : channel_name_(channel_name),
       ssrc_(ssrc),
       clock_(clock),
@@ -30,11 +28,9 @@ void AudioChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
     rtp_audio_receiver_->SetPlayoutContext(ice_agent_->MainContext());
   }
   rtp_audio_receiver_->SetOnReceiveData([this](const char* data, size_t size,
-                                               uint16_t sequence,
-                                               uint32_t timestamp,
                                                AudioPlayoutKind kind) -> void {
     if (on_receive_audio_) {
-      on_receive_audio_(data, size, sequence, timestamp, kind);
+      on_receive_audio_(data, size, kind);
     }
   });
 

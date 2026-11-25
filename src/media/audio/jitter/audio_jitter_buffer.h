@@ -1,7 +1,7 @@
 /*
  * @Author: Farlink contributors
  * @Date: 2026-11-25
- * Copyright (c) 2026 by Farlink contributors, All Rights Reserved.
+ * Copyright (c) 2026 by Farlink contributors.
  * SPDX-License-Identifier: LGPL-3.0-only
  *
  * Bounded frame-level Opus jitter buffer for the audio receive path.
@@ -10,7 +10,6 @@
 #ifndef _AUDIO_JITTER_BUFFER_H_
 #define _AUDIO_JITTER_BUFFER_H_
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -38,21 +37,30 @@ namespace minirtc {
 //                         unboundedly after a stall.
 //
 // Frame-grid coherence: every frame occupies exactly one 10 ms grid position,
-// so the target delay only ever changes in whole frame steps. Growing the
-// target delays the schedule by one frame (the position is concealed once,
-// its packet preserved for the next slot, so downstream never sees a hole
-// beyond that single concealment). Shrinking the target drops exactly one
-// head frame without emitting it — the only mechanism that truly reduces
-// latency, since emitting earlier without dropping would merely move the
-// delay into the playback device's queue.
+// so the target delay only ever changes in whole frame steps. The two
+// adaptation steps are exact duals:
 //
-// Reordering is repaired whenever the delayed packet arrives before its slot
-// falls due; the effective reorder horizon is bounded in practice by the
-// target delay. A single lost packet is preferentially recovered through
-// Opus in-band FEC using the following packet when that packet carries LBRR;
-// longer loss runs fall back to Opus PLC, and after 4 consecutive concealed
-// frames the stream re-anchors on the next arriving packet instead of
-// playing stale audio late.
+//   grow   - insert exactly one concealment frame at the head WITHOUT
+//            consuming its packet, and advance ONLY the deadline (not the
+//            playout sequence). The head packet is then emitted one grid
+//            position later than it would have been, so latency rises by
+//            exactly one frame. Downstream sees one extra concealment frame
+//            in an otherwise unbroken cadence. No packet is lost.
+//   shrink - drop exactly one head frame without emitting it, advancing ONLY
+//            the playout sequence (not the deadline). Latency falls by
+//            exactly one frame. Emitting earlier without dropping would not
+//            reduce latency at all — it would merely move the delay into the
+//            playback device's queue.
+//
+// Loss concealment uses Opus PLC. In-band FEC is not used: the production
+// sender is OPUS_APPLICATION_VOIP with 10 ms frames, which produces
+// super-wideband CELT-dominant packets that overwhelmingly carry no LBRR
+// redundancy (measured: the redundant frames are a minority even with
+// INBAND_FEC forced on, and the negotiation only enables it when both sides
+// opt in). PLC is the correct universal concealment here.
+//
+// After 4 consecutive concealed frames the stream re-anchors on the next
+// arriving packet instead of playing stale audio late.
 //
 // Single-threaded contract, matching the existing audio receive threading:
 // Insert()/Pump()/Reset() all run on the owner's thread (in production, the
@@ -71,24 +79,21 @@ class AudioJitterBuffer {
   enum class FrameKind {
     kNormal,     // arrived in time for its slot
     kReordered,  // arrived after a higher sequence number, but in time
-    kFec,        // single loss recovered via in-band FEC of the next packet
-    kPlc,        // packet missing; decoder performs concealment
+    kPlc,        // packet missing or deliberately concealed; decoder
+                 // performs packet-loss concealment
   };
 
+  // One frame handed to the decode pipeline during Pump(). No RTP sequence
+  // or timestamp is carried: the decode pipeline (AudioDecoder::DecodeNormal/
+  // DecodeLoss) keys only on payload bytes and frame size, and the
+  // application callback never receives them, so maintaining extrapolated
+  // grid positions here would be dead state.
   struct Frame {
     FrameKind kind = FrameKind::kNormal;
-    // Valid only during the Pump() callback. For kFec this is the *next*
-    // packet's payload and must be decoded with fec=1; for kPlc it is null.
+    // Valid only during the Pump() callback. Null for kPlc.
     const uint8_t* payload = nullptr;
     size_t payload_size = 0;
     int samples = 0;  // samples per channel the decoder must produce
-    // Grid position this frame is emitted for. For normal/reordered frames
-    // these are the packet's own header values; for kFec/kPlc they are the
-    // missing position's, extrapolated from the stream anchor at frame-grid
-    // spacing (480 ticks per 10 ms at 48 kHz). Consumers that key their
-    // decode pipeline on sequence/timestamp observe an uninterrupted cadence.
-    uint16_t sequence = 0;
-    uint32_t timestamp = 0;
   };
 
   struct Stats {
@@ -99,7 +104,6 @@ class AudioJitterBuffer {
     uint64_t dropped_shrink = 0;
     uint64_t emitted_normal = 0;
     uint64_t emitted_reordered = 0;
-    uint64_t emitted_fec = 0;
     uint64_t emitted_plc = 0;
     uint64_t grow_events = 0;
     uint64_t shrink_events = 0;
@@ -113,9 +117,12 @@ class AudioJitterBuffer {
   AudioJitterBuffer& operator=(const AudioJitterBuffer&) = delete;
 
   // Feed one received packet; payload bytes are copied into internal storage.
-  // Returns false for duplicates or packets too late to ever be played.
-  bool Insert(uint16_t sequence, uint32_t timestamp, const uint8_t* payload,
-              size_t payload_size, int64_t now_ms);
+  // The RTP timestamp is not part of the interface: the decode pipeline keys
+  // only on payload bytes and frame size, never on RTP timestamps, so the
+  // buffer does not need it. Returns false for duplicates or packets too
+  // late to ever be played.
+  bool Insert(uint16_t sequence, const uint8_t* payload, size_t payload_size,
+              int64_t now_ms);
 
   // Emit every frame whose playout deadline has passed, in playout order.
   // Called once per incoming packet and once per scheduled timer wakeup.
@@ -143,13 +150,14 @@ class AudioJitterBuffer {
 
   int TargetDelayMs() const { return target_ms_; }
   const Stats& GetStats() const { return stats_; }
+  // Packets currently held in the ring (for conservation checks in tests).
+  int BufferedCountForTesting() const { return BufferedFrames(); }
   void Reset();
 
  private:
   struct Slot {
     std::vector<uint8_t> payload;
     uint16_t sequence = 0;
-    uint32_t timestamp = 0;
     int samples = 0;  // per channel, parsed once at insert time
     bool present = false;
     bool reordered = false;
@@ -172,18 +180,21 @@ class AudioJitterBuffer {
   static constexpr int kAdaptGrowCooldownMs = 500;
 
   // Emit exactly one frame for the current head position, applying at most
-  // one pending target-adaptation step. Adaptation is frame-grid coherent:
+  // one pending target-adaptation step. The grow and shrink steps are exact
+  // duals on the frame grid (see the class comment):
   //
-  //   shrink (applied first) - drop the head frame without emission: latency
-  //     falls by exactly one frame. The emission for this position then
-  //     proceeds as normal for the *new* head inside the same pump cycle.
-  //   grow - conceal the current head position WITHOUT consuming its packet:
-  //     the packet shifts one slot later on the schedule, downstream sees
-  //     exactly one concealment frame, latency rises by exactly one frame.
+  //   shrink (applied first) advances ONLY the playout sequence, dropping one
+  //     head frame without emission — latency falls by exactly one frame.
+  //   grow advances ONLY the deadline, emitting one concealment frame while
+  //     leaving the head packet in place to be emitted at the next boundary —
+  //     latency rises by exactly one frame, and no packet is lost.
   template <typename F>
   void EmitOne(int64_t now_ms, F& on_frame) {
     bool head_tardy = false;
-    // --- shrink step: drop exactly one head frame before emitting ---
+    // --- shrink step: drop exactly one head frame before emitting. The
+    // deadline is deliberately NOT advanced: the next position becomes due
+    // at the time the dropped one would have been, removing one frame of
+    // latency. ---
     if (pending_shrink_frames_ > 0) {
       --pending_shrink_frames_;
       Slot& head = slots_[playout_sequence_ % kCapacity];
@@ -192,8 +203,6 @@ class AudioJitterBuffer {
       }
       ++stats_.dropped_shrink;
       ++stats_.shrink_events;
-      // Skipped positions never reach the deadline schedule: sequence moves
-      // on, the schedule stays — exactly one frame of latency is removed.
       playout_sequence_ = uint16_t(playout_sequence_ + 1);
     }
 
@@ -201,16 +210,24 @@ class AudioJitterBuffer {
     const bool head_valid =
         head.present && head.sequence == playout_sequence_;
 
-    // --- grow step: conceal this position without consuming the packet ---
-    const bool grow_conceal = pending_grow_frames_ > 0;
+    // --- grow step: conceal this position WITHOUT consuming the packet, and
+    // advance ONLY the deadline. The sequence is NOT advanced, so the head
+    // packet is still the head at the next emission boundary — emitted one
+    // frame later than it would have been. This is what actually inserts
+    // latency; no packet is lost. ---
+    const bool grow_conceal = pending_grow_frames_ > 0 && head_valid;
     if (grow_conceal) {
       --pending_grow_frames_;
       ++stats_.grow_events;
+    } else if (pending_grow_frames_ > 0) {
+      // A grow step requires a real head packet to delay. If the head is
+      // already empty (a genuine loss), concealing it is the normal loss
+      // path, not an adaptation step — consuming the pending grow here would
+      // silently drop latency that was never inserted, so keep it pending
+      // for the next boundary that has a real packet.
     }
 
     Frame frame;
-    frame.sequence = playout_sequence_;
-    frame.timestamp = emission_timestamp_;
 
     if (head_valid && !grow_conceal) {
       frame.kind =
@@ -218,10 +235,6 @@ class AudioJitterBuffer {
       frame.payload = head.payload.data();
       frame.payload_size = head.payload.size();
       frame.samples = head.samples;
-      frame.timestamp = head.timestamp;
-      // Re-sync the extrapolation anchor on every real packet so sender
-      // timestamp jumps cannot accumulate error.
-      emission_timestamp_ = head.timestamp + rtp_ticks_per_frame_;
       if (head.reordered) {
         ++stats_.emitted_reordered;
       } else {
@@ -234,37 +247,20 @@ class AudioJitterBuffer {
       plc_run_ = 0;
     } else {
       // Concealment: either a genuinely missing packet, or a grow step
-      // deliberately skipping the packet's consumption. In-band FEC applies
-      // only to genuine single loss — for a grow step the decoder would
-      // consume FEC state that belongs to a different position, so PLC is
-      // correct there.
-      emission_timestamp_ += rtp_ticks_per_frame_;
-      const uint16_t next_seq = uint16_t(playout_sequence_ + 1);
-      Slot& next = slots_[next_seq % kCapacity];
-      const bool fec_available =
-          !grow_conceal && next.present && next.sequence == next_seq &&
-          !next.payload.empty() &&
-          opus_packet_has_lbrr(
-              next.payload.data(),
-              static_cast<opus_int32>(next.payload.size())) == 1;
-      if (fec_available) {
-        frame.kind = FrameKind::kFec;
-        frame.payload = next.payload.data();
-        frame.payload_size = next.payload.size();
-        frame.samples = frame_samples_;
-        ++stats_.emitted_fec;
-      } else {
-        frame.kind = FrameKind::kPlc;
-        frame.payload = nullptr;
-        frame.payload_size = 0;
-        frame.samples = frame_samples_;
-        ++stats_.emitted_plc;
-      }
+      // deliberately inserting one concealment frame ahead of the head
+      // packet. Both are PLC — the decode pipeline treats them identically.
+      frame.kind = FrameKind::kPlc;
+      frame.payload = nullptr;
+      frame.payload_size = 0;
+      frame.samples = frame_samples_;
+      ++stats_.emitted_plc;
       plc_run_ = plc_run_ + 1;
-      // A grow concealment leaves the head packet in place: do not clear it.
+      // A grow concealment leaves the head packet in place for the next
+      // boundary; a genuine loss consumes the (empty) position normally.
       if (!grow_conceal) {
         head.present = false;
         head.reordered = false;
+        head.tardy = false;
       }
     }
 
@@ -275,7 +271,16 @@ class AudioJitterBuffer {
     const bool on_time = frame.kind == FrameKind::kNormal && !head_tardy;
     AdaptTarget(on_time, now_ms);
 
-    AdvanceOnePosition();
+    // Advance the grid. For a normal/consumed emission both sequence and
+    // deadline step forward one frame. For a grow step the sequence must NOT
+    // advance (the head packet is retained); only the deadline does, which
+    // is exactly the one frame of inserted latency.
+    if (grow_conceal) {
+      playout_deadline_ms_ += frame_ms_;
+    } else {
+      playout_sequence_ = uint16_t(playout_sequence_ + 1);
+      playout_deadline_ms_ += frame_ms_;
+    }
 
     // After a long outage (loss burst or sender pause) everything still
     // queued is stale. Concealing a short run is fine; beyond it, drop the
@@ -290,15 +295,6 @@ class AudioJitterBuffer {
     }
 
     on_frame(frame);
-  }
-
-  // Advance the playout grid by exactly one position. The deadline schedule
-  // is not advanced for positions skipped without emission (shrink drops,
-  // drain drops): the next frame is due at the time the skipped one would
-  // have been, which is exactly the compaction that reduces latency.
-  void AdvanceOnePosition() {
-    playout_sequence_ = uint16_t(playout_sequence_ + 1);
-    playout_deadline_ms_ += frame_ms_;
   }
 
   // Frames of real media currently held at or ahead of the playout head.
@@ -359,6 +355,8 @@ class AudioJitterBuffer {
       // next arriving packet through the normal !started_ path.
       started_ = false;
       plc_run_ = 0;
+      pending_grow_frames_ = 0;
+      pending_shrink_frames_ = 0;
       return;
     }
 
@@ -374,24 +372,22 @@ class AudioJitterBuffer {
     }
     // Restart the grid on the newest packet: the positions in between are
     // abandoned as one continuous hole rather than trickled out as stale
-    // audio or a long PLC run. Its emission timestamp re-anchors on the
-    // packet's own RTP timestamp, keeping the downstream cadence continuous
-    // from the sender's point of view.
-    Slot& newest = slots_[newest_seq % kCapacity];
+    // audio or a long PLC run.
     playout_sequence_ = newest_seq;
-    emission_timestamp_ = newest.timestamp;
     playout_deadline_ms_ = now_ms + target_ms_;
     plc_run_ = 0;
+    // Adaptation steps pending against the abandoned schedule are void:
+    // applying them to the fresh anchor would corrupt the new latency.
+    pending_grow_frames_ = 0;
+    pending_shrink_frames_ = 0;
   }
 
-  // Target adaptation over windows of kAdaptWindow emitted frames. The
-  // target is tracked in whole-frame units internally: enough tardy frames
-  // (concealed or late) mean the network jitter exceeds the buffer, so the
-  // target grows one frame step at a time, rate-limited to avoid oscillation;
-  // sustained clean windows shrink it back towards the floor. The steps are
-  // not applied here but queued as pending_grow/shrink_frames_ and consumed
-  // one per emission boundary — see EmitOne for why this is the only
-  // grid-coherent way to change the effective delay.
+  // Target adaptation over windows of kAdaptWindow emitted frames. Enough
+  // tardy frames (concealed or late) mean the network jitter exceeds the
+  // buffer, so the target grows one frame step at a time, rate-limited to
+  // avoid oscillation; sustained clean windows shrink it back towards the
+  // floor. The steps are queued as pending_grow/shrink_frames_ and consumed
+  // one per emission boundary — see EmitOne for the grid-coherent mechanics.
   void AdaptTarget(bool on_time, int64_t now_ms) {
     ++frames_in_window_;
     if (!on_time) ++late_in_window_;
@@ -434,11 +430,6 @@ class AudioJitterBuffer {
   // frames (OPUS_SET_EXPERT_FRAME_DURATION in audio_encoder.cpp).
   int frame_ms_ = 10;
   int frame_samples_ = 480;  // samples per channel per grid frame
-  // RTP timestamp of the next emitted grid position, extrapolated at 480
-  // ticks per 10 ms frame and re-anchored by every real packet so sender
-  // timestamp jumps cannot accumulate error.
-  uint32_t emission_timestamp_ = 0;
-  static constexpr uint32_t rtp_ticks_per_frame_ = 480;  // 10 ms @ 48 kHz
   int plc_run_ = 0;
 
   int target_ms_ = 0;

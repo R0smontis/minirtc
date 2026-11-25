@@ -25,13 +25,12 @@ namespace minirtc {
 
 // How one emitted audio frame reached the decoder. Passed explicitly through
 // the receiver-to-decoder callback; never encoded in the payload or size
-// words.
+// words. No RTP sequence/timestamp accompanies the frame: the decode pipeline
+// keys only on payload bytes and frame size, and the application callback
+// never sees them, so they are not part of this interface.
 enum class AudioPlayoutKind {
   kNormal,     // packet arrived in time for its slot
   kReordered,  // arrived after a higher sequence, but in time
-  kFec,        // payload is the NEXT packet's bytes; decode with in-band FEC
-               // for the missing position whose sequence/timestamp accompany
-               // it
   kPlc,        // no payload; decoder performs packet-loss concealment
 };
 
@@ -62,8 +61,7 @@ class RtpAudioReceiver {
   void SetSendDataFunc(std::function<int(const char*, size_t)> data_send_func);
 
   void SetOnReceiveData(
-      std::function<void(const char*, size_t, uint16_t, uint32_t,
-                         AudioPlayoutKind)>
+      std::function<void(const char*, size_t, AudioPlayoutKind)>
           on_receive_data) {
     on_receive_data_ = on_receive_data;
   }
@@ -84,7 +82,6 @@ class RtpAudioReceiver {
   struct EmissionStats {
     uint64_t emitted_normal = 0;
     uint64_t emitted_reordered = 0;
-    uint64_t emitted_fec = 0;
     uint64_t emitted_plc = 0;
     uint64_t timer_emitted_frames = 0;  // frames emitted with no packet arrival
     uint64_t insert_count = 0;
@@ -151,9 +148,8 @@ class RtpAudioReceiver {
       std::make_shared<PlayoutControl>();
 
  private:
-  std::function<void(const char*, size_t, uint16_t, uint32_t,
-                         AudioPlayoutKind)>
-      on_receive_data_ = nullptr;
+  std::function<void(const char*, size_t, AudioPlayoutKind)> on_receive_data_ =
+      nullptr;
   uint32_t last_complete_frame_ts_ = 0;
   std::function<bool(uint16_t)> packet_filter_for_testing_ = nullptr;
   std::atomic<bool> bypass_jitter_for_testing_{false};

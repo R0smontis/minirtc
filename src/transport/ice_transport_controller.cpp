@@ -719,11 +719,9 @@ uint32_t IceTransportController::AddAudioReceiveChannel(
     context->transceiver = std::make_shared<AudioChannelReceive>(
         channel_name, ssrc, clock_, ice_agent_, ice_io_statistics_,
         [this, weak_self, channel_name](const char* data, size_t size,
-                                        uint16_t sequence, uint32_t timestamp,
                                         AudioPlayoutKind kind) {
           if (auto self = weak_self.lock()) {
-            OnReceiveCompleteAudio(data, size, channel_name, sequence,
-                                   timestamp, kind);
+            OnReceiveCompleteAudio(data, size, channel_name, kind);
           }
         });
     if (!context->transceiver) {
@@ -2880,7 +2878,7 @@ void IceTransportController::OnReceiveCompleteFrame(
 
 void IceTransportController::OnReceiveCompleteAudio(
     const char* data, size_t size, const std::string& channel_name,
-    uint16_t sequence, uint32_t timestamp, AudioPlayoutKind kind) {
+    AudioPlayoutKind kind) {
   std::shared_lock lock(stream_receivers_mutex_);
   auto it = stream_receivers_.find(channel_name);
   if (it == stream_receivers_.end() || !it->second) {
@@ -2899,27 +2897,19 @@ void IceTransportController::OnReceiveCompleteAudio(
                           channel_name.size(), user_data_);
       }
     };
-    // The receive jitter buffer emits frames with an explicit playout
-    // kind. sequence/timestamp always describe the grid position being
-    // emitted, never the carrier packet, so consumers observe a continuous
-    // cadence:
+    // The receive jitter buffer emits frames with an explicit playout kind:
     //   kNormal/kReordered - decode the payload as-is
-    //   kFec               - payload is the NEXT packet's bytes; recover the
-    //                        missing position through in-band FEC
     //   kPlc               - no payload; conceal exactly one grid position
-    switch (kind) {
-      case AudioPlayoutKind::kPlc:
-        // 10 ms frames at 48 kHz; the grid matches the sender's fixed frame
-        // duration. The decoder's own PLC state determines the output.
-        decoder->DecodeLoss(false, nullptr, 0, 480, forward);
-        return;
-      case AudioPlayoutKind::kFec:
-        decoder->DecodeLoss(true, reinterpret_cast<const uint8_t*>(data),
-                            size, 480, forward);
-        return;
-      case AudioPlayoutKind::kNormal:
-      case AudioPlayoutKind::kReordered:
-        break;
+    // Concealment is PLC-only: the production sender is OPUS_APPLICATION_VOIP
+    // with 10 ms frames, which produces super-wideband CELT-dominant packets
+    // that overwhelmingly carry no LBRR redundancy (opus_packet_has_lbrr is
+    // false for the large majority even when INBAND_FEC is forced on), so
+    // in-band FEC is not a usable recovery path for this content.
+    if (kind == AudioPlayoutKind::kPlc) {
+      // 10 ms frames at 48 kHz; the grid matches the sender's fixed frame
+      // duration. The decoder's own PLC state determines the output.
+      decoder->DecodeLoss(480, forward);
+      return;
     }
     decoder->DecodeNormal(reinterpret_cast<const uint8_t*>(data), size,
                           forward);

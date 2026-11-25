@@ -157,7 +157,7 @@ class IceTransportController
 
   void OnReceiveCompleteAudio(const char* data, size_t size,
                               const std::string& channel_name,
-                              uint16_t sequence, uint32_t timestamp, AudioPlayoutKind kind);
+                              AudioPlayoutKind kind);
   void OnReceiveCompleteData(const char* data, size_t size,
                              const std::string& channel_name);
 

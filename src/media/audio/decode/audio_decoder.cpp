@@ -20,15 +20,18 @@ int AudioDecoder::Init() {
   return 0;
 }
 int AudioDecoder::DecodeFrame(
-    const uint8_t* data, size_t size, int samples, bool fec,
+    const uint8_t* data, size_t size, int samples,
     const std::function<void(uint8_t*, int)>& on_frame) {
   if (!opus_decoder_ || !on_frame ||
       size > std::numeric_limits<opus_int32>::max() || samples <= 0 ||
       size_t(samples) * channel_num_ > pcm_.size())
     return -1;
+  // decode_fec is always 0: in-band FEC is not used for this content (see
+  // the header). PLC is invoked by passing data == nullptr, which opus_decode
+  // treats as loss regardless of the fec flag.
   const int decoded =
       opus_decode(opus_decoder_, data, static_cast<opus_int32>(size),
-                  pcm_.data(), samples, fec ? 1 : 0);
+                  pcm_.data(), samples, 0);
   if (decoded < 0) return -1;
   on_frame(reinterpret_cast<uint8_t*>(pcm_.data()),
            decoded * channel_num_ * sizeof(opus_int16));
@@ -37,7 +40,7 @@ int AudioDecoder::DecodeFrame(
 int AudioDecoder::Decode(const uint8_t* data, size_t size,
                          std::function<void(uint8_t*, int)> on_frame) {
   if (!data || !size) return -1;
-  return DecodeFrame(data, size, sample_rate_ * 120 / 1000, false, on_frame);
+  return DecodeFrame(data, size, sample_rate_ * 120 / 1000, on_frame);
 }
 int AudioDecoder::DecodeNormal(
     const uint8_t* data, size_t size,
@@ -46,20 +49,13 @@ int AudioDecoder::DecodeNormal(
   const int samples = opus_packet_get_nb_samples(
       data, static_cast<opus_int32>(size), sample_rate_);
   if (samples <= 0 || samples > sample_rate_ * 120 / 1000) return -1;
-  return DecodeFrame(data, size, samples, false, on_frame);
+  return DecodeFrame(data, size, samples, on_frame);
 }
 
-int AudioDecoder::DecodeLoss(
-    bool fec, const uint8_t* fec_payload, size_t fec_payload_size,
-    int frame_samples, std::function<void(uint8_t*, int)> on_frame) {
+int AudioDecoder::DecodeLoss(int frame_samples,
+                             std::function<void(uint8_t*, int)> on_frame) {
   if (!opus_decoder_ || !on_frame || frame_samples <= 0) return -1;
-  if (fec) {
-    if (!fec_payload || !fec_payload_size || fec_payload_size > 1275) return -1;
-    ++recovery_stats_.fec_attempts;
-    return DecodeFrame(fec_payload, fec_payload_size, frame_samples, true,
-                       on_frame);
-  }
   ++recovery_stats_.plc_frames;
-  return DecodeFrame(nullptr, 0, frame_samples, false, on_frame);
+  return DecodeFrame(nullptr, 0, frame_samples, on_frame);
 }
 }  // namespace minirtc
