@@ -41,14 +41,21 @@ void IOStatistics::Process() {
     cond_var_.wait_for(lock, std::chrono::milliseconds(interval_),
                        [this] { return !running_; });
 
-    video_inbound_bitrate_ = video_inbound_bytes_.load() * 1000 * 8 / interval_;
-    video_outbound_bitrate_ =
-        video_outbound_bytes_.load() * 1000 * 8 / interval_;
-    audio_inbound_bitrate_ = audio_inbound_bytes_.load() * 1000 * 8 / interval_;
-    audio_outbound_bitrate_ =
-        audio_outbound_bytes_.load() * 1000 * 8 / interval_;
-    data_inbound_bitrate_ = data_inbound_bytes_.load() * 1000 * 8 / interval_;
-    data_outbound_bitrate_ = data_outbound_bytes_.load() * 1000 * 8 / interval_;
+    // Compute in 64-bit: the byte counters are uint32 and bytes * 1000 * 8
+    // overflows 32 bits for any stream above ~4.3 Mbps, which corrupted every
+    // video bitrate report into a small wrapped value.
+    video_inbound_bitrate_ = static_cast<uint32_t>(
+        static_cast<uint64_t>(video_inbound_bytes_.load()) * 1000 * 8 / interval_);
+    video_outbound_bitrate_ = static_cast<uint32_t>(
+        static_cast<uint64_t>(video_outbound_bytes_.load()) * 1000 * 8 / interval_);
+    audio_inbound_bitrate_ = static_cast<uint32_t>(
+        static_cast<uint64_t>(audio_inbound_bytes_.load()) * 1000 * 8 / interval_);
+    audio_outbound_bitrate_ = static_cast<uint32_t>(
+        static_cast<uint64_t>(audio_outbound_bytes_.load()) * 1000 * 8 / interval_);
+    data_inbound_bitrate_ = static_cast<uint32_t>(
+        static_cast<uint64_t>(data_inbound_bytes_.load()) * 1000 * 8 / interval_);
+    data_outbound_bitrate_ = static_cast<uint32_t>(
+        static_cast<uint64_t>(data_outbound_bytes_.load()) * 1000 * 8 / interval_);
     total_inbound_bitrate_ =
         video_inbound_bitrate_ + audio_inbound_bitrate_ + data_inbound_bitrate_;
     total_outbound_bitrate_ = video_outbound_bitrate_ +
