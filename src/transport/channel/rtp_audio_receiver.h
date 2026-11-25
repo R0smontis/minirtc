@@ -67,6 +67,32 @@ class RtpAudioReceiver {
           on_receive_data) {
     on_receive_data_ = on_receive_data;
   }
+
+  // ---- Test hooks (harness/instrumentation only; never used in production)
+  // A packet filter invoked at the top of InsertRtpPacket, on the receive
+  // thread. Return false to drop the packet (simulates loss). Reordering and
+  // stalls are produced by the harness holding and re-injecting packets.
+  void SetPacketFilterForTesting(std::function<bool(uint16_t)> filter) {
+    packet_filter_for_testing_ = std::move(filter);
+  }
+  // When true, incoming packets bypass the jitter buffer and are emitted
+  // immediately, reproducing upstream pre-jitter-buffer behaviour. Used by
+  // the measurement harness to quantify the buffer's value.
+  void SetBypassJitterBufferForTesting(bool bypass) {
+    bypass_jitter_for_testing_.store(bypass);
+  }
+  struct EmissionStats {
+    uint64_t emitted_normal = 0;
+    uint64_t emitted_reordered = 0;
+    uint64_t emitted_fec = 0;
+    uint64_t emitted_plc = 0;
+    uint64_t timer_emitted_frames = 0;  // frames emitted with no packet arrival
+    uint64_t insert_count = 0;
+  };
+  EmissionStats GetEmissionStatsForTesting() {
+    std::lock_guard lock(playout_control_->mutex);
+    return emission_stats_for_testing_;
+  }
   uint32_t GetSsrc() { return ssrc_; }
   uint32_t GetRemoteSsrc() { return remote_ssrc_; }
 
@@ -129,6 +155,12 @@ class RtpAudioReceiver {
                          AudioPlayoutKind)>
       on_receive_data_ = nullptr;
   uint32_t last_complete_frame_ts_ = 0;
+  std::function<bool(uint16_t)> packet_filter_for_testing_ = nullptr;
+  std::atomic<bool> bypass_jitter_for_testing_{false};
+  EmissionStats emission_stats_for_testing_{};
+  // True while inside the packet-arrival pump; timer ticks that emit frames
+  // with this false prove the GSource path is doing real work.
+  bool pump_from_packet_ = false;
 
  private:
   std::shared_ptr<IOStatistics> io_statistics_ = nullptr;

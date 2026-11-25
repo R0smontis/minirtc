@@ -70,13 +70,32 @@ void RtpAudioReceiver::InsertRtpPacket(RtpPacket& rtp_packet) {
   //   // SendRtcpRR(rtcp_rr);
   // }
 
+  // Test hook: deterministic impairment injection at the receive seam.
+  if (packet_filter_for_testing_ &&
+      !packet_filter_for_testing_(rtp_packet.SequenceNumber())) {
+    return;  // simulated loss
+  }
+
   {
     std::lock_guard lock(playout_control_->mutex);
     if (!playout_control_->receiver) return;  // shutting down
+    ++emission_stats_for_testing_.insert_count;
+    if (bypass_jitter_for_testing_.load()) {
+      // Upstream behaviour: decode every packet the instant it arrives.
+      if (on_receive_data_) {
+        on_receive_data_(reinterpret_cast<const char*>(rtp_packet.Payload()),
+                         rtp_packet.PayloadSize(), rtp_packet.SequenceNumber(),
+                         rtp_packet.Timestamp(), AudioPlayoutKind::kNormal);
+        ++emission_stats_for_testing_.emitted_normal;
+      }
+      return;
+    }
     jitter_buffer_.Insert(rtp_packet.SequenceNumber(), rtp_packet.Timestamp(),
                           rtp_packet.Payload(), rtp_packet.PayloadSize(),
                           clock_ ? clock_->CurrentTimeMs() : 0);
+    pump_from_packet_ = true;
     PumpLocked();
+    pump_from_packet_ = false;
   }
 }
 
@@ -133,6 +152,23 @@ void RtpAudioReceiver::PumpLocked() {
         break;
       case AudioJitterBuffer::FrameKind::kNormal:
         break;
+    }
+    switch (kind) {
+      case AudioPlayoutKind::kPlc:
+        ++emission_stats_for_testing_.emitted_plc;
+        break;
+      case AudioPlayoutKind::kFec:
+        ++emission_stats_for_testing_.emitted_fec;
+        break;
+      case AudioPlayoutKind::kReordered:
+        ++emission_stats_for_testing_.emitted_reordered;
+        break;
+      case AudioPlayoutKind::kNormal:
+        ++emission_stats_for_testing_.emitted_normal;
+        break;
+    }
+    if (!pump_from_packet_) {
+      ++emission_stats_for_testing_.timer_emitted_frames;
     }
     on_receive_data_(reinterpret_cast<const char*>(frame.payload),
                      frame.payload_size, frame.sequence, frame.timestamp,
