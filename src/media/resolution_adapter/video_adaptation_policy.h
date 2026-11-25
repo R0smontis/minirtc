@@ -57,8 +57,11 @@ public:
 
   static int MinimumFrameRate(int configured_frame_rate,
                               bool balanced = false) {
-    return balanced ? kBalancedFrameRate
-                    : (configured_frame_rate <= 30 ? 25 : 45);
+    if (balanced) return kBalancedFrameRate;
+    // The downgrade floor is 25 fps at a 30 fps configuration and 45 fps at
+    // 60 fps (75%). Scale the same ratio for higher configured rates instead
+    // of pinning every stream to the 60 fps thresholds.
+    return configured_frame_rate <= 30 ? 25 : (configured_frame_rate * 3) / 4;
   }
 
   static int UpgradeFrameRate(int configured_frame_rate,
@@ -67,10 +70,11 @@ public:
     // the same 30 fps floor before and during a resolution upgrade.
     if (balanced) return kBalancedFrameRate;
     // Keep substantially more headroom than the downgrade floor before
-    // probing a higher spatial rung. A 60 fps stream that only just reaches
-    // 45 fps at the lower resolution is very likely to fall below the floor
-    // immediately after an upgrade.
-    return configured_frame_rate <= 30 ? 28 : 55;
+    // probing a higher spatial rung. A stream that only just reaches the
+    // downgrade floor at the lower resolution is very likely to fall below
+    // the floor immediately after an upgrade. 28/30 at 30 fps and 55/60 at
+    // 60 fps are both about 92%; scale that ratio for higher rates.
+    return configured_frame_rate <= 30 ? 28 : (configured_frame_rate * 11) / 12;
   }
 
   static bool IsUpgradeFrameRateHealthy(int configured_frame_rate,

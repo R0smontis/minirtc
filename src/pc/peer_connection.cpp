@@ -70,7 +70,7 @@ bool IsValidTurnMode(MiniRtcTurnMode mode) {
 }
 
 int NormalizeVideoFrameRate(int frame_rate) {
-  return frame_rate == 30 ? 30 : 60;
+  return NormalizeVideoFrameRateTier(frame_rate);
 }
 
 MiniRtcVideoContentType ParseVideoContentType(const std::string& value) {
