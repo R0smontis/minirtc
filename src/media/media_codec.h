@@ -37,7 +37,7 @@
 #define MINIRTC_MIN_BITRATE 1'000'000
 #define MINIRTC_AVERAGE_BITRATE 2'500'000
 #define MINIRTC_MIN_FRAME_RATE 15
-#define MINIRTC_MAX_FRAME_RATE 60
+#define MINIRTC_MAX_FRAME_RATE 144
 #define MINIRTC_KEY_FRAME_INTERVAL 3000
 #define MINIRTC_MAX_PAYLOAD_SIZE 1150
 
@@ -48,6 +48,43 @@ using EncodedAudioCallback =
                       uint32_t samples_per_channel)>;
 
 using VideoCodecType = MiniRtcVideoCodec;
+
+// Supported capture/encode frame-rate tiers, in ascending order. Wire settings
+// and encoder configuration normalize to one of these values; 30/60 remain the
+// only tiers a legacy peer understands.
+inline constexpr int kVideoFrameRateTiers[] = {30, 60, 90, 120, 144};
+inline constexpr int kVideoFrameRateTierCount =
+    sizeof(kVideoFrameRateTiers) / sizeof(kVideoFrameRateTiers[0]);
+
+// Map an arbitrary requested frame rate to the nearest supported tier within
+// [30, MINIRTC_MAX_FRAME_RATE]; values below 30 clamp to 30. This replaces the
+// legacy binary normalization (30 or 60): the wire only ever carries exact
+// tiers, so the low-end clamp only affects out-of-range configuration input.
+inline int NormalizeVideoFrameRateTier(int frame_rate) {
+  if (frame_rate <= 30) return 30;
+  int best = kVideoFrameRateTiers[1];
+  int best_distance = frame_rate - best;
+  for (int index = 2; index < kVideoFrameRateTierCount; ++index) {
+    const int tier = kVideoFrameRateTiers[index];
+    const int distance =
+        frame_rate >= tier ? frame_rate - tier : tier - frame_rate;
+    // Prefer the higher tier on an exact midpoint; high-frame-rate requests
+    // should not silently fall back to a slower cadence.
+    if (distance < best_distance ||
+        (distance == best_distance && tier > best)) {
+      best = tier;
+      best_distance = distance;
+    }
+  }
+  return best;
+}
+
+// True when the frame rate is one of the supported tiers.
+inline bool IsValidVideoFrameRate(int frame_rate) {
+  for (int index = 0; index < kVideoFrameRateTierCount; ++index)
+    if (kVideoFrameRateTiers[index] == frame_rate) return true;
+  return false;
+}
 
 class MediaCodecConfig {
  public:
@@ -170,6 +207,17 @@ class MediaCodec {
     (void)frame_type;
     return false;
   }
+
+  // Frames submitted to an asynchronous encoder whose output callback has not
+  // fired yet. Only encoders that complete frames on a thread other than the
+  // Encode() caller can have work in flight; the transport uses this to bound
+  // how deep frames may pile inside the hardware pipeline so capture latency
+  // stays bounded. The default of zero is correct for every synchronous
+  // encoder: Encode() there invokes the output callback (or drops the frame)
+  // before returning, so nothing is ever in flight and admission is never
+  // gated — identical behaviour to before this hook existed. Must be safe to
+  // call from the capture thread while Encode() runs on the encode queue.
+  virtual int FramesInFlight() const { return 0; }
 
   // Hardware encoders that can separate their internal stages report how long
   // the last Encode() spent copying the frame into device memory and in the

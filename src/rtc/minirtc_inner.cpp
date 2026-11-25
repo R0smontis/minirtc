@@ -5,6 +5,7 @@
 
 #include "ice_agent.h"
 #include "log.h"
+#include "media_codec.h"
 #include "minirtc.h"
 #include "native_video_frame.h"
 #include "ws_client.h"
@@ -270,7 +271,7 @@ int MiniRtcUpdateVideoSettings(MiniRtcPeerPtr* peer_ptr, const char* remote_id,
   if (!peer_ptr || !peer_ptr->peer_connection || !remote_id ||
       !remote_id_size || quality < MiniRtcVideoQualityLow ||
       quality > MiniRtcVideoQualityHigh ||
-      (frame_rate != 30 && frame_rate != 60) ||
+      !minirtc::IsValidVideoFrameRate(frame_rate) ||
       preference > MiniRtcVideoDegradationPreference::Balanced)
     return -1;
   return peer_ptr->peer_connection->UpdateVideoSettings(

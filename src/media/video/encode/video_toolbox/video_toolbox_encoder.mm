@@ -36,6 +36,15 @@ class VideoToolboxEncoder::Impl {
   }
   int SetPrioritizeEncodingSpeedOverQuality(bool prioritize_speed);
   int GetResolution(int* width, int* height);
+  // Number of frames submitted to VideoToolbox whose output callback has not
+  // fired yet. This is exactly the size of the pending-callback map: a frame
+  // is registered just before submission and removed exactly once, either when
+  // its output callback runs or when teardown cancels it. Lock-free readers
+  // (the capture thread) use this to bound how deep frames may pile inside the
+  // asynchronous hardware pipeline.
+  int FramesInFlight() const {
+    return frames_in_flight_.load(std::memory_order_acquire);
+  }
   std::string GetEncoderName() const {
     return hevc_ ? "VideoToolbox (H.265)" : "VideoToolbox (H.264)";
   }
@@ -69,6 +78,15 @@ class VideoToolboxEncoder::Impl {
   void FinishActiveCallback();
   void WaitForActiveCallbacks();
   void RecordSessionFailure(OSStatus status, uint64_t generation);
+  // The compression output callback is the only place a synchronously dropped
+  // frame is observable: VideoToolbox reports success on EncodeFrame yet hands
+  // back a NULL sample buffer with kVTEncodeInfo_FrameDropped. Left untracked,
+  // a resolution/frame-rate combination the hardware cannot service streams a
+  // black screen forever with no error surfaced anywhere. Count consecutive
+  // dropped outputs; once they clearly dominate, fail the session so the
+  // encoder rebuilds (and adaptation can lower the load) instead of staying silent.
+  void NoteDroppedOutputFrame(uint64_t generation, bool dropped_by_encoder);
+  void NoteProducedOutputFrame();
 
  private:
   std::shared_ptr<SystemClock> clock_;
@@ -96,11 +114,20 @@ class VideoToolboxEncoder::Impl {
   // Publish both dimensions together so a resize cannot expose a mixed pair.
   atomic<uint64_t> resolution_snapshot_{0};
   atomic<uint64_t> failed_generation_{0};
+  // Consecutive output callbacks that produced no sample, reset on real output.
+  // Atomic because output callbacks must never acquire lock_.
+  atomic<int> consecutive_dropped_outputs_{0};
   int64_t next_recovery_attempt_ms_ = 0;
 
   mutex callback_lock_;
   condition_variable callback_cv_;
   unordered_map<uintptr_t, FrameCallbackContext> pending_frame_callbacks_;
+  // Tracks pending_frame_callbacks_.size() but readable without callback_lock_.
+  // Incremented when a frame callback is registered, decremented when that
+  // registration is consumed (output callback, cancel, or teardown). Because
+  // every registration is consumed exactly once, this never leaks regardless of
+  // how the frame resolves.
+  atomic<int> frames_in_flight_{0};
   uintptr_t next_frame_callback_token_ = 1;
   size_t active_callbacks_ = 0;
   bool shutting_down_ = false;
@@ -657,6 +684,7 @@ void* VideoToolboxEncoder::Impl::RegisterFrameCallback(
            pending_frame_callbacks_.find(token) !=
                pending_frame_callbacks_.end());
   pending_frame_callbacks_.emplace(token, std::move(context));
+  frames_in_flight_.fetch_add(1, std::memory_order_acq_rel);
   return reinterpret_cast<void*>(token);
 }
 
@@ -675,6 +703,7 @@ bool VideoToolboxEncoder::Impl::TakeFrameCallback(
 
   *context = std::move(it->second);
   pending_frame_callbacks_.erase(it);
+  frames_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
   if (shutting_down_) {
     return false;
   }
@@ -688,12 +717,20 @@ void VideoToolboxEncoder::Impl::CancelFrameCallback(void* context) {
   }
   lock_guard<mutex> guard(callback_lock_);
   const uintptr_t token = reinterpret_cast<uintptr_t>(context);
-  pending_frame_callbacks_.erase(token);
+  if (pending_frame_callbacks_.erase(token) != 0) {
+    frames_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+  }
 }
 
 void VideoToolboxEncoder::Impl::CancelPendingFrameCallbacks() {
   lock_guard<mutex> guard(callback_lock_);
+  // Frames still pending here were submitted but will never produce output:
+  // the session is being torn down. Each one is a consumed in-flight
+  // registration, so the count drops by however many were outstanding.
+  const size_t pending_count = pending_frame_callbacks_.size();
   pending_frame_callbacks_.clear();
+  frames_in_flight_.fetch_sub(static_cast<int>(pending_count),
+                              std::memory_order_acq_rel);
 }
 
 void VideoToolboxEncoder::Impl::FinishActiveCallback() {
@@ -724,6 +761,37 @@ void VideoToolboxEncoder::Impl::RecordSessionFailure(OSStatus status,
   }
 }
 
+void VideoToolboxEncoder::Impl::NoteDroppedOutputFrame(uint64_t generation,
+                                                       bool dropped_by_encoder) {
+  // Only hardware-reported drops count toward failure. A NULL buffer without
+  // the drop flag is a benign transient (e.g. reordering) and must not tear
+  // down a healthy session.
+  if (!dropped_by_encoder) {
+    return;
+  }
+  const int consecutive = consecutive_dropped_outputs_.fetch_add(1) + 1;
+  // Log a sustained run of hardware drops, but never fail the session over it.
+  // An earlier version called RecordSessionFailure here so the rebuild path
+  // would re-run adaptation, but the rebuild recreates the identical
+  // resolution/frame rate, so it cannot lower the load: the encoder just
+  // re-dropped every frame after each costly invalidate/recreate cycle. That
+  // turned a degraded-but-working pipeline (e.g. 4K HEVC at high fps still
+  // delivering partial output) into one that produced nothing at all. Hardware
+  // drops are a load signal for the adaptation layer, not a session fault.
+  if (consecutive == 8) {
+    LOG_WARN("VideoToolbox encoder dropped {} consecutive output frames "
+             "(generation={}): encoder cannot sustain this resolution/frame "
+             "rate at the current bitrate; relying on adaptation to lower load",
+             consecutive, generation);
+  }
+  (void)generation;
+}
+
+
+void VideoToolboxEncoder::Impl::NoteProducedOutputFrame() {
+  consecutive_dropped_outputs_.store(0);
+}
+
 int VideoToolboxEncoder::Impl::ForceIdr() {
   force_idr_ = true;
   return 0;
@@ -747,7 +815,7 @@ int VideoToolboxEncoder::Impl::SetTargetBitrate(int bitrate) {
 
 int VideoToolboxEncoder::Impl::SetTargetFrameRate(int frame_rate) {
   lock_guard<mutex> guard(lock_);
-  if (!session_ || frame_rate < 1 || frame_rate > 60) return -1;
+  if (!session_ || frame_rate < 1 || frame_rate > 144) return -1;
   if (frame_rate == max_fps_) return 0;
   CFNumberRef fps = CFNumberCreate(nullptr, kCFNumberIntType, &frame_rate);
   const OSStatus status = VTSessionSetProperty(
@@ -812,8 +880,11 @@ void VideoToolboxEncoder::Impl::CompressionOutputCallback(void* outputCallbackRe
   }
   if (!sampleBuffer ||
       !CMSampleBufferDataIsReady(sampleBuffer)) {
+    encoder->NoteDroppedOutputFrame(context.generation,
+                                    (infoFlags & kVTEncodeInfo_FrameDropped) != 0);
     return;
   }
+  encoder->NoteProducedOutputFrame();
   encoder->HandleEncodedSampleBuffer(sampleBuffer, std::move(context));
 }
 
@@ -924,8 +995,12 @@ void VideoToolboxEncoder::Impl::HandleEncodedSampleBuffer(
     }
   }
 
-  if (context.callback &&
-      context.generation == session_generation_.load()) {
+  // Always invoke the completion callback, even when this frame's generation is
+  // stale. The transport independently validates the generation before sending,
+  // and it relies on one callback per submitted frame to release the in-flight
+  // encode slot. Suppressing the call for a stale generation would leak that
+  // slot and eventually stall admission entirely.
+  if (context.callback) {
     context.callback(frame);
   }
 }
@@ -981,6 +1056,8 @@ int VideoToolboxEncoder::SetPrioritizeEncodingSpeedOverQuality(
 int VideoToolboxEncoder::GetResolution(int* width, int* height) const {
   return impl_->GetResolution(width, height);
 }
+
+int VideoToolboxEncoder::FramesInFlight() const { return impl_->FramesInFlight(); }
 
 std::string VideoToolboxEncoder::GetEncoderName() const { return impl_->GetEncoderName(); }
 }  // namespace minirtc

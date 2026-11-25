@@ -52,6 +52,8 @@ class VideoToolboxEncoder : public MediaCodec {
 
   int GetResolution(int* width, int* height) const override;
 
+  int FramesInFlight() const override;
+
   std::string GetEncoderName() const override;
 
  private:

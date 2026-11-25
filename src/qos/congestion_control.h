@@ -44,6 +44,11 @@ class CongestionControl {
   void OnProbeCompleted(int cluster_id, int sent_packets, Timestamp at_time);
   void OnProbeAborted(int cluster_id, Timestamp at_time, const char* reason);
   void OnVideoSendPaused(bool paused, Timestamp at_time);
+  // Raise the target-rate ceiling when the application video budget exceeds
+  // the compile-time default. Without this the estimate is clamped to
+  // kDefaultMaxNetworkBitrateBps no matter how capable the path is, which
+  // makes a raised bitrate limit useless on fast LANs.
+  void SetMaxTargetBitrate(DataRate bitrate);
   void SetMaxTotalAllocatedBitrate(DataRate bitrate);
 
   NetworkControlUpdate SetRelayPath(bool relay_path, Timestamp at_time,

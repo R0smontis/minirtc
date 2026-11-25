@@ -403,6 +403,12 @@ void ProbeController::SetMaxTotalAllocatedBitrate(DataRate bitrate) {
   max_total_allocated_bitrate_ = std::max(bitrate, DataRate::Zero());
 }
 
+void ProbeController::SetMaxBitrate(DataRate bitrate) {
+  if (bitrate.IsFinite() && bitrate > DataRate::Zero()) {
+    max_bitrate_ = bitrate;
+  }
+}
+
 void ProbeController::SetAlrStartTime(std::optional<Timestamp> alr_start_time) {
   alr_start_time_ = alr_start_time;
 }

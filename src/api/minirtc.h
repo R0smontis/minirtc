@@ -381,6 +381,23 @@ typedef struct MiniRtcNetTrafficStats {
   /// Both are empty for relay paths and before a pair is selected.
   char local_endpoint[64] = {};
   char remote_endpoint[64] = {};
+  /// Cumulative per-cause video frame admission counters, summed across all
+  /// video send streams of the reporting endpoint. Zero on receive-only
+  /// endpoints and before any frame is admitted. Frames counted here explain
+  /// the gap between submitted and encoded frames: capture input (accepted
+  /// for admission evaluation), dropped by the bitrate-driven leaky-bucket
+  /// frame dropper, dropped by CWND pushback, rejected because the pacer
+  /// queue was full, or dropped because the encode worker queue was busy.
+  uint64_t video_capture_input_frames = 0;
+  uint64_t video_rate_dropped_frames = 0;
+  uint64_t video_cwnd_dropped_frames = 0;
+  uint64_t video_pacer_rejected_frames = 0;
+  uint64_t video_encode_queue_dropped_frames = 0;
+  /// Breakdown of video_encode_queue_dropped_frames: the encode worker queue
+  /// still had an undispatched task, or the asynchronous encoder already held
+  /// the maximum frames in flight.
+  uint64_t video_encode_queue_dropped_pending_tasks = 0;
+  uint64_t video_encode_queue_dropped_in_flight = 0;
 } MiniRtcNetTrafficStats;
 
 // -----------------------------------------------------------------------------

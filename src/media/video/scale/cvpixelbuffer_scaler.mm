@@ -1,0 +1,255 @@
+/*
+ * Copyright (c) 2026 Farlink contributors
+ *
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+
+/*
+ * GPU-native CVPixelBuffer scaling for the macOS send path.
+ *
+ * VTPixelTransferSession scales/converts CVPixelBuffer to CVPixelBuffer on
+ * the GPU (the copy engine or a compute pass, never through CPU memory). The
+ * destination comes from a small CVPixelBufferPool of IOSurface-backed NV12
+ * buffers sized exactly to the encode target, so the scaled frame feeds
+ * VideoToolbox exactly like a ScreenCaptureKit capture: zero CPU copies end
+ * to end. Session and pool are recreated only when the target resolution
+ * changes, which during adaptation happens at most once per second.
+ */
+
+#import <CoreVideo/CoreVideo.h>
+#import <IOSurface/IOSurface.h>
+#import <VideoToolbox/VideoToolbox.h>
+
+#include <cstring>
+#include <mutex>
+
+#include "cvpixelbuffer_scaler.h"
+#include "log.h"
+
+namespace minirtc {
+namespace {
+
+// Owner callbacks mirror the proven capture-side pattern in the frame-rate
+// harness and screen_capturer_sck_impl.mm: the owner is the CVPixelBuffer
+// itself, reference counted with CVPixelBufferRetain/Release.
+void RetainScaledPixelBuffer(void* owner) {
+  if (owner) {
+    CVPixelBufferRetain(static_cast<CVPixelBufferRef>(owner));
+  }
+}
+
+void ReleaseScaledPixelBuffer(void* owner) {
+  if (owner) {
+    CVPixelBufferRelease(static_cast<CVPixelBufferRef>(owner));
+  }
+}
+
+// Copy the IOSurface-backed planes into packed CPU NV12, row by row because
+// the IOSurface stride is padded. Used only when a downstream consumer cannot
+// take native input; the encode path never calls this.
+int CopyScaledPixelBufferToNv12(void* owner, uint8_t* destination,
+                                size_t destination_size) {
+  auto pixel_buffer = static_cast<CVPixelBufferRef>(owner);
+  if (!pixel_buffer || !destination ||
+      !CVPixelBufferIsPlanar(pixel_buffer) ||
+      CVPixelBufferGetPlaneCount(pixel_buffer) < 2) {
+    return -1;
+  }
+  const OSType pixel_format = CVPixelBufferGetPixelFormatType(pixel_buffer);
+  if (pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+      pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+    return -1;
+  }
+  const size_t width = CVPixelBufferGetWidth(pixel_buffer);
+  const size_t height = CVPixelBufferGetHeight(pixel_buffer);
+  const size_t required_size = width * height * 3U / 2U;
+  if (destination_size < required_size ||
+      CVPixelBufferLockBaseAddress(pixel_buffer, kCVPixelBufferLock_ReadOnly) !=
+          kCVReturnSuccess) {
+    return -1;
+  }
+  const auto* y_plane = static_cast<const uint8_t*>(
+      CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 0));
+  const auto* uv_plane = static_cast<const uint8_t*>(
+      CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 1));
+  const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 0);
+  const size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 1);
+  int result = 0;
+  if (!y_plane || !uv_plane || y_stride < width || uv_stride < width) {
+    result = -1;
+  } else {
+    for (size_t row = 0; row < height; ++row) {
+      std::memcpy(destination + row * width, y_plane + row * y_stride, width);
+    }
+    uint8_t* uv_destination = destination + width * height;
+    for (size_t row = 0; row < height / 2U; ++row) {
+      std::memcpy(uv_destination + row * width, uv_plane + row * uv_stride,
+                  width);
+    }
+  }
+  CVPixelBufferUnlockBaseAddress(pixel_buffer, kCVPixelBufferLock_ReadOnly);
+  return result;
+}
+
+class CVPixelBufferScalerImpl : public CVPixelBufferScaler {
+ public:
+  CVPixelBufferScalerImpl() = default;
+  ~CVPixelBufferScalerImpl() override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    TeardownLocked();
+  }
+
+  bool TryScale(RawFrame& frame, uint32_t target_width,
+                uint32_t target_height) override {
+    const MiniRtcNativeVideoFrame* native_frame = frame.NativeFrame();
+    if (!native_frame ||
+        native_frame->type != MiniRtcNativeVideoFrameCVPixelBuffer ||
+        !native_frame->payload.cv_pixel_buffer || target_width == 0 ||
+        target_height == 0 || (target_width & 1U) != 0 ||
+        (target_height & 1U) != 0) {
+      return false;
+    }
+    auto source = static_cast<CVPixelBufferRef>(
+        native_frame->payload.cv_pixel_buffer);
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (target_width != width_ || target_height != height_) {
+      TeardownLocked();
+      if (!CreateSessionLocked(target_width, target_height)) {
+        return false;
+      }
+    }
+
+    CVPixelBufferRef destination = nullptr;
+    CVReturn status = CVPixelBufferPoolCreatePixelBuffer(
+        kCFAllocatorDefault, pool_, &destination);
+    if (status != kCVReturnSuccess || !destination) {
+      // The encoder holds pool members while they compress, so transient
+      // exhaustion is normal backpressure. Allocate one IOSurface-backed
+      // buffer outside the pool; the frame stays on the GPU path either way.
+      status = CVPixelBufferCreate(
+          kCFAllocatorDefault, target_width, target_height,
+          kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+          (__bridge CFDictionaryRef) @{
+            (id)kCVPixelBufferIOSurfacePropertiesKey : @{}
+          },
+          &destination);
+    }
+    if (status != kCVReturnSuccess || !destination) {
+      LOG_WARN("CVPixelBuffer scaler: destination allocation failed ({})",
+               static_cast<int>(status));
+      return false;
+    }
+
+    status = VTPixelTransferSessionTransferImage(transfer_session_, source,
+                                                 destination);
+    if (status != noErr) {
+      CVPixelBufferRelease(destination);
+      LOG_WARN("CVPixelBuffer scaler: transfer failed ({})",
+               static_cast<int>(status));
+      return false;
+    }
+
+    MiniRtcNativeVideoFrame scaled{};
+    scaled.struct_size = sizeof(scaled);
+    scaled.type = MiniRtcNativeVideoFrameCVPixelBuffer;
+    scaled.width = target_width;
+    scaled.height = target_height;
+    scaled.payload.cv_pixel_buffer = destination;
+    scaled.owner = destination;
+    scaled.retain = &RetainScaledPixelBuffer;
+    scaled.release = &ReleaseScaledPixelBuffer;
+    scaled.copy_to_nv12 = &CopyScaledPixelBufferToNv12;
+
+    // RawFrame copies the descriptor and retains the buffer, so this creation
+    // reference must be released. Drop it before validating the replacement so
+    // every exit path is covered.
+    RawFrame scaled_frame(scaled);
+    CVPixelBufferRelease(destination);
+    if (!scaled_frame.NativeFrame() || scaled_frame.Width() != target_width ||
+        scaled_frame.Height() != target_height) {
+      return false;
+    }
+    scaled_frame.SetCapturedTimestamp(frame.CapturedTimestamp());
+    frame = std::move(scaled_frame);
+    return true;
+  }
+
+ private:
+  bool CreateSessionLocked(uint32_t width, uint32_t height) {
+    transfer_session_ = nullptr;
+    OSStatus status =
+        VTPixelTransferSessionCreate(kCFAllocatorDefault, &transfer_session_);
+    if (status != noErr || !transfer_session_) {
+      LOG_ERROR("CVPixelBuffer scaler: failed to create transfer session ({})",
+                static_cast<int>(status));
+      return false;
+    }
+    // Normal mode stretches the full source onto the full destination. The
+    // adaptation target already preserves the aspect ratio, so this is an
+    // exact-fit scale with no letterbox borders.
+    VTSessionSetProperty(transfer_session_,
+                         kVTPixelTransferPropertyKey_ScalingMode,
+                         kVTScalingMode_Normal);
+    VTSessionSetProperty(transfer_session_,
+                         kVTPixelTransferPropertyKey_RealTime,
+                         kCFBooleanTrue);
+
+    NSDictionary* pool_attributes = @{
+      (id)kCVPixelBufferPoolMinimumBufferCountKey : @(6),
+    };
+    NSDictionary* pixel_attributes = @{
+      (id)kCVPixelBufferPixelFormatTypeKey :
+          @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+      (id)kCVPixelBufferWidthKey : @(width),
+      (id)kCVPixelBufferHeightKey : @(height),
+      (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
+      (id)kCVPixelBufferBytesPerRowAlignmentKey : @(64),
+    };
+    status = CVPixelBufferPoolCreate(
+        kCFAllocatorDefault, (__bridge CFDictionaryRef)pool_attributes,
+        (__bridge CFDictionaryRef)pixel_attributes, &pool_);
+    if (status != kCVReturnSuccess || !pool_) {
+      TeardownLocked();
+      LOG_ERROR("CVPixelBuffer scaler: failed to create {}x{} pool ({})",
+                width, height, static_cast<int>(status));
+      return false;
+    }
+    width_ = width;
+    height_ = height;
+    if (!logged_resolution_change_) {
+      logged_resolution_change_ = true;
+      LOG_INFO("macOS GPU pixel-transfer scaling enabled");
+    }
+    return true;
+  }
+
+  void TeardownLocked() {
+    if (transfer_session_) {
+      VTPixelTransferSessionInvalidate(transfer_session_);
+      CFRelease(transfer_session_);
+      transfer_session_ = nullptr;
+    }
+    if (pool_) {
+      CVPixelBufferPoolRelease(pool_);
+      pool_ = nullptr;
+    }
+    width_ = 0;
+    height_ = 0;
+  }
+
+  std::mutex mutex_;
+  VTPixelTransferSessionRef transfer_session_ = nullptr;
+  CVPixelBufferPoolRef pool_ = nullptr;
+  uint32_t width_ = 0;
+  uint32_t height_ = 0;
+  bool logged_resolution_change_ = false;
+};
+
+}  // namespace
+
+std::shared_ptr<CVPixelBufferScaler> CreateCVPixelBufferScaler() {
+  return std::make_shared<CVPixelBufferScalerImpl>();
+}
+
+}  // namespace minirtc

@@ -261,6 +261,7 @@ target("transport")
     "src/transport/paced_sender/*.cpp",
     "src/qos/web/web_media_handler.cpp")
     add_includedirs("src/media/resolution_adapter")
+    add_includedirs("src/media/video/scale")
     add_includedirs("src/transport",
     "src/transport/channel",
     "src/transport/paced_sender", {public = true})
@@ -332,6 +333,7 @@ target("media")
         "src/media/video/decode/openh264/*.cpp",
         "src/media/video/encode/video_toolbox/*.mm",
         "src/media/video/decode/video_toolbox/*.mm",
+        "src/media/video/scale/*.mm",
         "src/media/video/encode/avt/*.cpp",
         "src/media/video/decode/dav1d/*.cpp")
         add_includedirs("src/media/video/encode",
@@ -340,6 +342,7 @@ target("media")
         "src/media/video/decode/openh264",
         "src/media/video/encode/video_toolbox",
         "src/media/video/decode/video_toolbox",
+        "src/media/video/scale",
         "src/media/video/encode/avt",
         "src/media/video/decode/dav1d", {public = true})
     elseif is_iphoneos then
