@@ -83,17 +83,20 @@ class AudioJitterBuffer {
                  // performs packet-loss concealment
   };
 
-  // One frame handed to the decode pipeline during Pump(). No RTP sequence
-  // or timestamp is carried: the decode pipeline (AudioDecoder::DecodeNormal/
-  // DecodeLoss) keys only on payload bytes and frame size, and the
-  // application callback never receives them, so maintaining extrapolated
-  // grid positions here would be dead state.
+  // One frame handed to the decode pipeline during Pump(). The decode pipeline
+  // (AudioDecoder::DecodeNormal/DecodeLoss) keys only on payload bytes and
+  // frame size, and the production application callback never receives RTP
+  // sequence or timestamp — those stay out of the consumption interface.
+  // `sequence` is carried here solely so measurement/test harnesses driving
+  // the buffer directly can correlate an emission back to its source packet;
+  // it is not part of what the production decode path reads.
   struct Frame {
     FrameKind kind = FrameKind::kNormal;
     // Valid only during the Pump() callback. Null for kPlc.
     const uint8_t* payload = nullptr;
     size_t payload_size = 0;
-    int samples = 0;  // samples per channel the decoder must produce
+    int samples = 0;       // samples per channel the decoder must produce
+    uint16_t sequence = 0;  // playout sequence of this frame (test observability)
   };
 
   struct Stats {
@@ -228,6 +231,7 @@ class AudioJitterBuffer {
     }
 
     Frame frame;
+    frame.sequence = playout_sequence_;
 
     if (head_valid && !grow_conceal) {
       frame.kind =

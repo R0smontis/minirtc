@@ -78,6 +78,16 @@ class RtpAudioReceiver {
   void SetBypassJitterBufferForTesting(bool bypass) {
     bypass_jitter_for_testing_.store(bypass);
   }
+  // Test-only emission observer: invoked once per emitted frame IN ADDITION
+  // to on_receive_data_, carrying the frame's playout sequence and kind. The
+  // measurement harness uses this to correlate each emission back to the exact
+  // packet that produced it (for residence/capture-to-endpoint delay), which
+  // positional correlation cannot do once reordering or re-anchor drops occur.
+  // Never wired in production.
+  void SetEmissionObserverForTesting(
+      std::function<void(uint16_t sequence, AudioPlayoutKind)> observer) {
+    emission_observer_for_testing_ = std::move(observer);
+  }
   struct EmissionStats {
     uint64_t emitted_normal = 0;
     uint64_t emitted_reordered = 0;
@@ -88,6 +98,30 @@ class RtpAudioReceiver {
   EmissionStats GetEmissionStatsForTesting() {
     std::lock_guard lock(playout_control_->mutex);
     return emission_stats_for_testing_;
+  }
+  // Drop accounting from the jitter buffer, exposed for conservation checks
+  // in the measurement harness: every packet handed to InsertRtpPacket is
+  // either emitted, still buffered, or dropped for exactly one of these
+  // reasons. Bypass mode never populates these (no buffering).
+  struct DropStats {
+    uint64_t dropped_too_late = 0;
+    uint64_t dropped_drain = 0;
+    uint64_t dropped_shrink = 0;
+    uint64_t duplicates = 0;
+    uint64_t received = 0;
+    uint64_t buffered = 0;
+  };
+  DropStats GetDropStatsForTesting() {
+    std::lock_guard lock(playout_control_->mutex);
+    const auto& s = jitter_buffer_.GetStats();
+    DropStats d;
+    d.dropped_too_late = s.dropped_too_late;
+    d.dropped_drain = s.dropped_drain;
+    d.dropped_shrink = s.dropped_shrink;
+    d.duplicates = s.duplicates;
+    d.received = s.received;
+    d.buffered = uint64_t(jitter_buffer_.BufferedCountForTesting());
+    return d;
   }
   uint32_t GetSsrc() { return ssrc_; }
   uint32_t GetRemoteSsrc() { return remote_ssrc_; }
@@ -151,6 +185,8 @@ class RtpAudioReceiver {
       nullptr;
   uint32_t last_complete_frame_ts_ = 0;
   std::function<bool(uint16_t)> packet_filter_for_testing_ = nullptr;
+  std::function<void(uint16_t, AudioPlayoutKind)> emission_observer_for_testing_ =
+      nullptr;
   std::atomic<bool> bypass_jitter_for_testing_{false};
   EmissionStats emission_stats_for_testing_{};
   // True while inside the packet-arrival pump; timer ticks that emit frames

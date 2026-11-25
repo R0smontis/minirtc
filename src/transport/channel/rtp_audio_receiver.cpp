@@ -158,6 +158,9 @@ void RtpAudioReceiver::PumpLocked() {
     if (!pump_from_packet_) {
       ++emission_stats_for_testing_.timer_emitted_frames;
     }
+    if (emission_observer_for_testing_) {
+      emission_observer_for_testing_(frame.sequence, kind);
+    }
     on_receive_data_(reinterpret_cast<const char*>(frame.payload),
                      frame.payload_size, kind);
   });
