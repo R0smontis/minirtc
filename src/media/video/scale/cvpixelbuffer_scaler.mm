@@ -1,4 +1,10 @@
 /*
+ * Copyright (c) 2026 Farlink contributors
+ *
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+
+/*
  * GPU-native CVPixelBuffer scaling for the macOS send path.
  *
  * VTPixelTransferSession scales/converts CVPixelBuffer to CVPixelBuffer on

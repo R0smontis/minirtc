@@ -1,4 +1,10 @@
 /*
+ * Copyright (c) 2026 Farlink contributors
+ *
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+
+/*
  * GPU-native CVPixelBuffer scaling for the macOS send path.
  *
  * When a native capture frame must be downscaled before encode, the portable
