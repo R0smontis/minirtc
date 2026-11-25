@@ -343,6 +343,15 @@ class IceTransportController
     std::atomic<uint64_t> pacer_rejected_oldest_wait_only_total{0};
     std::atomic<uint64_t> pacer_rejected_both_total{0};
     std::atomic<uint64_t> encode_queue_dropped_frame_total{0};
+    // Frames admitted for encode whose output callback has not fired yet. The
+    // hardware encoder is asynchronous (Encode() returns after submission), so
+    // the generic task queue depth does not reflect work still inside the
+    // encoder pipeline. Without an explicit bound, capture faster than the
+    // encoder sinks frames into the hardware pipeline and capture-to-decode
+    // latency grows without limit. Bounding in-flight frames is what makes the
+    // queue "latest frame wins": a new frame is only copied and submitted when
+    // the encoder has nearly drained the previous one.
+    std::atomic<int> encode_frames_in_flight{0};
     int64_t frame_admission_window_started_ms = 0;
     uint64_t frame_admission_window_capture_start = 0;
     uint64_t frame_admission_window_pacer_rejected_start = 0;
