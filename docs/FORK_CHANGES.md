@@ -81,7 +81,11 @@ The fork extends upstream minirtc in these independent areas:
   else keeps it). The direct/relay start-bitrate validation range follows the
   same ceiling, and `CongestionControl::SetMaxTargetBitrate` is pinned by a
   unit test to propagate into the live `max_data_rate_` rather than only the
-  probe allocation.
+  probe allocation. The direct-path start bitrate default is raised from
+  2.5 Mbps to 8 Mbps (probing kept on) — measured equal-or-smoother than the
+  2.5 Mbps start on a constrained 4 Mbps WAN across every aggregate metric,
+  while ending the low-quality opening seconds on fast LANs; the relay start
+  stays at the conservative 1.5 Mbps.
 
 ## Modified upstream files
 
