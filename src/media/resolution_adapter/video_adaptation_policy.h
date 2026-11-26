@@ -215,13 +215,25 @@ public:
   // transport.
 
   // An upgrade-probe target is blocked by the ceiling when its area reaches
-  // or exceeds the remembered size.
+  // or exceeds the remembered size. The comparison is rung-granular, not
+  // exactly area-granular: the even-sizing ladder produces a given rung with
+  // small rounding variation (the re-probe of the rung that just failed can
+  // come back a few pixels narrower, e.g. 1456x946 vs the remembered
+  // 1458x946). A strict target_area >= ceiling comparison then lets the
+  // re-probe slip just below the ceiling, bypass the backoff gate entirely,
+  // and re-fire on the short ordinary-upgrade cadence — a permanent
+  // undamped oscillation between the sustainable rung and the unreachable
+  // one. The ladder steps by a factor of ~1/0.88^2 ~= 1.29 in area, so one
+  // full rung below the ceiling sits near 0.775x its area. Treating anything
+  // at or above 7/8 of the ceiling area as the same rung buckets the rounding
+  // variants of the failed rung together while leaving the genuinely lower
+  // rung (~0.775x, below 0.875x) free to run.
   static bool IsBlockedByEncoderThroughputCeiling(int64_t target_area,
                                                   int ceiling_width,
                                                   int ceiling_height) {
     return ceiling_width > 0 &&
-           target_area >=
-               static_cast<int64_t>(ceiling_width) * ceiling_height;
+           target_area * 8 >=
+               static_cast<int64_t>(ceiling_width) * ceiling_height * 7;
   }
 
   // A blocked target may still launch as a re-probe once the backoff deadline
