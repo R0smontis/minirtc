@@ -42,6 +42,29 @@ The fork extends upstream minirtc in these independent areas:
   the ~337 ms one-time encoder-subsystem cold start overlaps connection setup
   instead of serializing inside the first frame's encode task; gated on hardware
   acceleration so software-encoded sessions never pay it.
+- **Dynamic FPS-cap degradation ladder (D6a)** — a per-stream frame-rate cap that
+  steps down 144/120→96→60→48 *before* spatial resolution is touched, so high-FPS
+  screen content preserves native pixels under bandwidth pressure. The cap is
+  enforced at admission (cadence + rate-control dropper) and judged against the
+  effective cap rather than the configured ceiling; a proactive bandwidth-mapping
+  trade recomputes the affordable resolution at the lower bitrate coefficient
+  (∝ sqrt(fps/30)) instead of locking in a low resolution at full frame rate.
+  Step-up is gated on native-resolution recovery to avoid oscillation. Codec rate
+  updates are posted to the encode queue outside the transport lock to avoid an
+  ABBA deadlock against the encoder output callback. Env-gated by
+  `MINIRTC_FPS_CAP_LADDER` (default on; `=0` restores the static cap for A/B).
+- **4 MiB UDP socket buffers (D7a)** — the bundled libnice is patched to request
+  4 MiB send/receive socket buffers (best-effort, clamped by the OS rmem/wmem
+  ceiling) instead of the small defaults, reducing kernel-level packet drops on
+  high-bitrate high-frame-rate LAN/WAN sessions.
+- **macOS hardware HEVC 4:4:4 10-bit true color (D10)** — end-to-end support for
+  chroma-format negotiation and encode/decode of 4:4:4 10-bit HEVC on Apple
+  Silicon. Chroma is negotiated at connection time via a new SDP attribute
+  (`a=x-minirtc-video-444:1`); when either peer does not advertise it the stream
+  falls back to 4:2:0. The emitted Sequence Parameter Set is parsed at runtime
+  (`hevc_sps_chroma.h`) to verify the effective chroma format with a fallback
+  chain, and the VideoToolbox encoder/decoder plus the CVPixelBuffer scaler carry
+  the extended pixel formats. Default remains 4:2:0.
 
 ## Modified upstream files
 
@@ -51,9 +74,9 @@ The fork extends upstream minirtc in these independent areas:
 | `src/ice/ice_agent.h` | ICE agent support for the audio/main-context playout path. |
 | `src/media/audio/decode/audio_decoder.cpp` | Jitter-buffer-backed decode integration. |
 | `src/media/audio/decode/audio_decoder.h` | Declarations for the above. |
-| `src/media/media_codec.h` | Frame-rate tiers and codec negotiation metadata. |
+| `src/media/media_codec.h` | Frame-rate tiers, codec negotiation metadata, dynamic target-frame-rate setter, and chroma-format capability. |
 | `src/media/resolution_adapter/resolution_adapter.cpp` | Encoder-throughput-driven resolution adaptation. |
-| `src/media/resolution_adapter/video_adaptation_policy.h` | Adaptation policy for high frame-rate. |
+| `src/media/resolution_adapter/video_adaptation_policy.h` | Adaptation policy for high frame-rate, plus the dynamic FPS-cap ladder policy (D6a). |
 | `src/media/video/encode/openh264/openh264_encoder.cpp` | Frame-rate / adaptation adjustments. |
 | `src/media/video/encode/video_encoder_factory.cpp` | Process-wide one-time hardware encoder priming entry point. |
 | `src/media/video/encode/video_encoder_factory.h` | Declarations for the above. |
@@ -74,9 +97,14 @@ The fork extends upstream minirtc in these independent areas:
 | `src/transport/datachannel_transport.cpp` | Datachannel transport adjustments. |
 | `src/transport/ice_transport.cpp` | ICE transport adjustments. |
 | `src/transport/ice_transport.h` | Declarations for the above. |
-| `src/transport/ice_transport_controller.cpp` | Encode admission, per-cause counters, scaler integration, encoder-throughput-ceiling recovery and resolution-upgrade probing. |
+| `src/transport/ice_transport_controller.cpp` | Encode admission, per-cause counters, scaler integration, encoder-throughput-ceiling recovery, resolution-upgrade probing, and the dynamic FPS-cap degradation ladder (D6a). |
 | `src/transport/ice_transport_controller.h` | Declarations for the above. |
 | `xmake.lua` | Build wiring for scaler/jitter sources. |
+| `src/media/video/decode/video_toolbox/video_toolbox_decoder.mm` | 4:4:4 10-bit HEVC decode and pixel-format handling (D10). |
+| `src/pc/peer_connection.h` | Chroma-format negotiation declarations (D10). |
+| `src/pc/minirtc_connection.cpp` | Chroma-format connection wiring (D10). |
+| `src/ice/ice_utils.h` | SDP attribute helpers for chroma negotiation (D10). |
+| `thirdparty/libnice/xmake.lua` | libnice build config for the socket-buffer patch (D7a). |
 
 ## Added files
 
@@ -95,3 +123,6 @@ The fork extends upstream minirtc in these independent areas:
 | `tests/rtx_suppression_test.cpp` | Unit test for loss-aware RTX suppression (D3A). |
 | `tests/fec_curve_test.cpp` | Unit test for the continuous FEC protection curve (D3B). |
 | `tests/fir_throttle_test.cpp` | Unit test for the FIR minimum-interval throttle (D3C). |
+| `src/media/hevc_sps_chroma.h` | Runtime HEVC Sequence Parameter Set chroma-format parser and fallback chain (D10). |
+| `tests/hevc_sps_chroma_test.cpp` | Unit test for the HEVC SPS chroma parser (D10). |
+| `thirdparty/libnice/patches/socket_buffer_0.1.24.patch` | Patch raising libnice UDP socket buffers to 4 MiB (D7a). |
