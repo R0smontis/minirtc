@@ -1,7 +1,7 @@
 # Fork Changes
 
 **Farlink minirtc** is a modified version of **minirtc** (<https://github.com/kunkundi/minirtc>),
-forked at upstream base commit `c3b26b8`. Fork modification date range: **2026-11-25 – 2026-11-26**.
+forked at upstream base commit `c3b26b8`. Fork modification date range: **2026-11-25 – 2026-11-27**.
 
 This file is the prominent notice of modification required by the GNU Lesser General
 Public License v3 §5(a) (which inherits the same clause from the GNU General Public
@@ -12,7 +12,7 @@ line-level detail is the git history of this repository (fork commits are prefix
 
 ## Summary of modifications
 
-The fork extends upstream minirtc in three independent areas:
+The fork extends upstream minirtc in four independent areas:
 
 - **High frame-rate capture/encode** — frame-rate tiers beyond 60 fps (30/60/90/120/144),
   a GPU-native CVPixelBuffer scaler for the macOS send path, encoder-throughput-driven
@@ -21,6 +21,11 @@ The fork extends upstream minirtc in three independent areas:
   relative-mouse / game mode.
 - **Bounded audio jitter buffer** — a receive-side jitter buffer with reorder absorption
   for the Opus audio path.
+- **Hardware encoder cold-start priming (macOS)** — a once-per-process minimal
+  hardware VideoToolbox session created on a worker thread at transport setup so
+  the ~337 ms one-time encoder-subsystem cold start overlaps connection setup
+  instead of serializing inside the first frame's encode task; gated on hardware
+  acceleration so software-encoded sessions never pay it.
 
 ## Modified upstream files
 
@@ -34,8 +39,10 @@ The fork extends upstream minirtc in three independent areas:
 | `src/media/resolution_adapter/resolution_adapter.cpp` | Encoder-throughput-driven resolution adaptation. |
 | `src/media/resolution_adapter/video_adaptation_policy.h` | Adaptation policy for high frame-rate. |
 | `src/media/video/encode/openh264/openh264_encoder.cpp` | Frame-rate / adaptation adjustments. |
-| `src/media/video/encode/video_toolbox/video_toolbox_encoder.h` | In-flight encode accounting declarations. |
-| `src/media/video/encode/video_toolbox/video_toolbox_encoder.mm` | High-frame-rate encode and in-flight admission. |
+| `src/media/video/encode/video_encoder_factory.cpp` | Process-wide one-time hardware encoder priming entry point. |
+| `src/media/video/encode/video_encoder_factory.h` | Declarations for the above. |
+| `src/media/video/encode/video_toolbox/video_toolbox_encoder.h` | In-flight encode accounting and priming session declarations. |
+| `src/media/video/encode/video_toolbox/video_toolbox_encoder.mm` | High-frame-rate encode, in-flight admission, and hardware encoder priming. |
 | `src/pc/direct_peer.cpp` | Direct-peer signaling for new capabilities. |
 | `src/pc/peer_connection.cpp` | Frame-rate normalization generalization. |
 | `src/qos/congestion_control.cpp` | Congestion-control adjustments for high frame-rate. |
