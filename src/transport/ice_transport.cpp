@@ -311,8 +311,9 @@ int IceTransport::SetLocalCapabilities(
     std::vector<int>& video_payload_types,
     std::vector<int>& audio_payload_types,
     StartingBitrates starting_bitrates, bool disable_receiver_padding_probing,
-    bool desktop_realtime_rate_control) {
+    bool desktop_realtime_rate_control, MiniRtcVideoChromaFormat video_chroma_format) {
   starting_bitrates_ = starting_bitrates;
+  video_chroma_format_ = video_chroma_format;
   disable_receiver_padding_probing_ = disable_receiver_padding_probing;
   desktop_realtime_rate_control_ = desktop_realtime_rate_control;
   hardware_acceleration_ = hardware_acceleration;
@@ -1287,6 +1288,8 @@ int IceTransport::AppendLocalCapabilitiesToOffer() {
                                         audio_abs_recv_time_ext_id_});
   video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n" +
                       "a=rtpmap:122 x-minirtc-rs/90000\r\n";
+  if (video_chroma_format_ == MiniRtcVideoChromaFormat::Yuv444)
+    video_ssrc_lines += std::string(kVideo444Attribute) + "\r\n";
   audio_ssrc_lines += "a=fmtp:111 useinbandfec=1\r\n";
   audio_ssrc_lines += std::string(kAudioStereoAttribute) + "\r\n";
   std::string data_ssrc_lines;
@@ -1338,6 +1341,11 @@ int IceTransport::AppendLocalCapabilitiesToAnswer() {
   if (fec_enabled)
     video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n" +
                         "a=rtpmap:122 x-minirtc-rs/90000\r\n";
+  // True color is negotiated, not merely declared: the answer carries the
+  // attribute only when the offer did and the local configuration opts in.
+  if (video_chroma_format_ == MiniRtcVideoChromaFormat::Yuv444 &&
+      SupportsVideo444(GetMediaSection(remote_sdp_, "video")))
+    video_ssrc_lines += std::string(kVideo444Attribute) + "\r\n";
   audio_ssrc_lines += "a=fmtp:111 useinbandfec=1\r\n";
   audio_ssrc_lines += std::string(kAudioStereoAttribute) + "\r\n";
   std::string data_ssrc_lines;
@@ -1658,6 +1666,14 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
       // peer without it keeps the mono legacy shape on both directions.
       ice_transport_controller_->SetAudioStereoEnabled(
           SupportsAudioStereo(audio_section));
+      // True color is gated three ways: the local configuration requests it,
+      // the remote video section advertises it, and the negotiated codec is
+      // H.265 — H.264 4:4:4 does not exist in Apple hardware, and a legacy
+      // peer without the attribute keeps the exact 4:2:0 pipeline.
+      ice_transport_controller_->SetVideo444Enabled(
+          video_chroma_format_ == MiniRtcVideoChromaFormat::Yuv444 &&
+          SupportsVideo444(video_section) &&
+          negotiated_video_pt_ == rtp::H265);
     }
     if (ice_transport_controller_ && offer_peer_) {
       const VideoTransportCapabilities remote_video_capabilities =

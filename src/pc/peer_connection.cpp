@@ -254,6 +254,10 @@ int PeerConnection::Init(PeerConnectionParams params) {
     } else {
       video_quality_ = MiniRtcVideoQuality::MiniRtcVideoQualityHigh;
     }
+    video_chroma_format_ =
+        reader.Get("video", "true_color_444", "false") == "true"
+            ? MiniRtcVideoChromaFormat::Yuv444
+            : MiniRtcVideoChromaFormat::Yuv420;
   } else {
     starting_bitrates = StartingBitrates::Normalize(
         params.direct_start_bitrate_bps, params.relay_start_bitrate_bps);
@@ -280,6 +284,7 @@ int PeerConnection::Init(PeerConnectionParams params) {
     video_frame_rate_ = NormalizeVideoFrameRate(params.video_frame_rate);
     video_degradation_preference_ = NormalizeVideoDegradationPreference(
         params.video_degradation_preference);
+    video_chroma_format_ = params.video_chroma_format;
 
     cfg_signal_server_port_ = std::to_string(signal_server_port_);
   }
@@ -313,6 +318,7 @@ int PeerConnection::Init(PeerConnectionParams params) {
   connection_info_.video_frame_rate = video_frame_rate_;
   connection_info_.video_degradation_preference =
       video_degradation_preference_;
+  connection_info_.video_chroma_format = video_chroma_format_;
 
   LOG_INFO("Read config success, use configure file [{}]", params.use_cfg_file);
 

@@ -144,6 +144,12 @@ class MediaCodecConfig {
   // audio_bitrate feeds the encoder's OPUS_SET_BITRATE.
   int audio_channels = 1;
   int audio_bitrate = 32000;
+  // Negotiated chroma subsampling for HEVC encoding. Yuv444 is set only after
+  // every gate passes (local opt-in, remote SDP advertisement, H.265 codec);
+  // hardware encoders must verify the emitted SPS chroma_format_idc at
+  // runtime and report the effective value — profile acceptance alone is
+  // meaningless because VideoToolbox silently falls back to 4:2:0.
+  MiniRtcVideoChromaFormat video_chroma_format = MiniRtcVideoChromaFormat::Yuv420;
   int init_width;
   int init_height;
   int init_bitrate;

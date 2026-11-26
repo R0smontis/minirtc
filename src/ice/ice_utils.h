@@ -54,6 +54,23 @@ inline bool SupportsAudioStereo(const std::string& audio_media_section) {
   return false;
 }
 
+// HEVC 4:4:4 true-color video. Both the offer and the answer carry this in
+// their video media section when the local configuration enables true color;
+// negotiated 4:4:4 requires BOTH sides to advertise it AND the negotiated
+// codec to be H.265 (hardware HEVC 4:4:4 is verified on Apple Silicon
+// VideoToolbox; H.264 4:4:4 does not exist there). Peers without the
+// attribute keep the standard 4:2:0 pipeline with zero behavior change.
+inline constexpr char kVideo444Attribute[] = "a=x-minirtc-video-444:1";
+inline bool SupportsVideo444(const std::string& video_media_section) {
+  std::istringstream lines(video_media_section);
+  std::string line;
+  while (std::getline(lines, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line == kVideo444Attribute) return true;
+  }
+  return false;
+}
+
 // The entire SDP is the authority. Duplicates and unknown versions disable
 // this extension, including a conflicting declaration in a discarded section.
 inline bool SupportsUniqueIceAttribute(const std::string& sdp,

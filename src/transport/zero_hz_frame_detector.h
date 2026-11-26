@@ -223,6 +223,36 @@ class ZeroHzFrameDetector {
     return hash;
   }
 
+  // 16-bit-sample variant for 10-bit planar formats (x422/xf44): width,
+  // strides and the grid are in PIXEL units exactly like the 8-bit version,
+  // but each sample contributes the high byte of the little-endian 16-bit
+  // word — the MSB-aligned 10 significant bits — plus a fold of the low byte
+  // so dithering in the padding bits cannot hide or fabricate motion. Byte-
+  // grid stepping (the naive alternative) samples only even byte positions
+  // at even strides, which for MSB-aligned values are the zero low bytes:
+  // every real change would be invisible.
+  static uint64_t HashPlaneStrided16(const uint8_t* plane, uint32_t width,
+                                     uint32_t height, uint32_t row_stride,
+                                     int stride_x, int stride_y) {
+    if (!plane || width == 0 || height == 0 || row_stride < width * 2) return 0;
+    uint64_t hash = 1469598103934665603ull;  // FNV offset basis
+    const uint32_t sx = static_cast<uint32_t>(std::max(1, stride_x));
+    const uint32_t sy = static_cast<uint32_t>(std::max(1, stride_y));
+    for (uint32_t y = 0; y < height; y += sy) {
+      const uint16_t* row =
+          reinterpret_cast<const uint16_t*>(plane + static_cast<size_t>(y) * row_stride);
+      for (uint32_t x = 0; x < width; x += sx) {
+        const uint16_t sample = row[x];
+        const uint8_t v = static_cast<uint8_t>((sample >> 8) ^ ((x ^ y) & 0xFF));
+        hash ^= v;
+        hash *= 1099511628211ull;  // FNV prime
+        hash ^= static_cast<uint8_t>(sample & 0xFF);
+        hash *= 1099511628211ull;
+      }
+    }
+    return hash;
+  }
+
  private:
   void Adopt(uint64_t y_hash, uint64_t uv_hash, uint32_t width,
              uint32_t height) {
@@ -269,19 +299,55 @@ class ZeroHzFrameDetector {
           const uint8_t* uv_plane = static_cast<const uint8_t*>(
               CVPixelBufferGetBaseAddressOfPlane(pb, 1));
           const size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
-          bool ok = y_plane && y_stride >= w;
-          if (ok) {
-            *width = w;
-            *height = h;
-            *y_hash = HashPlaneStrided(y_plane, w, h,
-                                       static_cast<uint32_t>(y_stride),
-                                       config_.stride_x, config_.stride_y);
-            *uv_hash =
-                (config_.hash_chroma && uv_plane && uv_stride >= w)
-                    ? HashPlaneStrided(uv_plane, w, h / 2,
-                                       static_cast<uint32_t>(uv_stride),
-                                       config_.stride_x, config_.stride_y)
-                    : 0;
+          // Format-aware plane geometry. 10-bit 4:4:4 (xf44) stores 16-bit
+          // words at full width and full height on both planes; NV12 has
+          // 8-bit samples and half-height chroma. The NV12 path below keeps
+          // the legacy byte-grid exactly so 4:2:0 hashing is bit-for-bit
+          // unchanged; 16-bit planes hash whole samples in PIXEL units.
+          const OSType pixel_format = CVPixelBufferGetPixelFormatType(pb);
+          const bool ten_bit =
+              pixel_format == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange ||
+              pixel_format == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange;
+          const bool is_444 =
+              ten_bit ||
+              pixel_format == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange ||
+              pixel_format == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange;
+          bool ok;
+          if (ten_bit) {
+            // 16-bit planes: y has w samples/row, uv has 2*w samples/row
+            // (interleaved CbCr pairs at full width for 4:4:4).
+            ok = y_plane && y_stride >= static_cast<size_t>(w) * 2;
+            if (ok) {
+              *width = w;
+              *height = h;
+              *y_hash = HashPlaneStrided16(y_plane, w, h,
+                                           static_cast<uint32_t>(y_stride),
+                                           config_.stride_x, config_.stride_y);
+              *uv_hash =
+                  (config_.hash_chroma && uv_plane &&
+                   uv_stride >= static_cast<size_t>(w) * 4)
+                      ? HashPlaneStrided16(uv_plane, w * 2, is_444 ? h : h / 2,
+                                           static_cast<uint32_t>(uv_stride),
+                                           config_.stride_x, config_.stride_y)
+                      : 0;
+            }
+          } else {
+            const uint32_t uv_width = is_444 ? w * 2 : w;
+            const uint32_t uv_rows = is_444 ? h : h / 2;
+            ok = y_plane && y_stride >= w;
+            if (ok) {
+              *width = w;
+              *height = h;
+              *y_hash = HashPlaneStrided(y_plane, w, h,
+                                         static_cast<uint32_t>(y_stride),
+                                         config_.stride_x, config_.stride_y);
+              *uv_hash =
+                  (config_.hash_chroma && uv_plane && uv_stride >= uv_width)
+                      ? HashPlaneStrided(uv_plane, uv_width, uv_rows,
+                                         static_cast<uint32_t>(uv_stride),
+                                         config_.stride_x, config_.stride_y)
+                      : 0;
+            }
           }
           CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
           return ok;

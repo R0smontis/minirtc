@@ -27,8 +27,10 @@ class CVPixelBufferScaler {
  public:
   virtual ~CVPixelBufferScaler() = default;
 
-  // Scale the frame's CVPixelBuffer payload into a new IOSurface-backed NV12
-  // CVPixelBuffer of exactly target_width x target_height. Returns false when
+  // Scale the frame's CVPixelBuffer payload into a new IOSurface-backed
+  // CVPixelBuffer of exactly target_width x target_height, PRESERVING the
+  // source pixel format (NV12 in, NV12 out; xf44 in, xf44 out — 4:4:4 chroma
+  // must survive scaling for true color to mean anything). Returns false when
   // the frame has no CVPixelBuffer native payload or the transfer fails; the
   // caller then uses the CPU scaling fallback. The frame is unchanged on
   // failure. On success the frame keeps its captured timestamp.

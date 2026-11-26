@@ -50,6 +50,10 @@ struct ConnectionInfo {
   MiniRtcVideoQuality video_quality;
   int video_frame_rate;
   MiniRtcVideoDegradationPreference video_degradation_preference;
+  // Requested chroma subsampling. Defaults to Yuv420 via zero-initialization
+  // in every legacy construction path; activation requires remote SDP
+  // advertisement plus a negotiated H.265 codec (enforced in the transport).
+  MiniRtcVideoChromaFormat video_chroma_format = MiniRtcVideoChromaFormat::Yuv420;
 };
 
 inline bool ConnectionIceConfigFresh(const ConnectionInfo& info) {

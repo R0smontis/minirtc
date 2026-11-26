@@ -260,7 +260,8 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
           info_.video_frame_rate, info_.video_degradation_preference,
           preferred_video_pt_,
           video_payload_types_, audio_payload_types_, info_.starting_bitrates,
-          info_.disable_receiver_padding_probing, info_.desktop_realtime_rate_control);
+          info_.disable_receiver_padding_probing,
+          info_.desktop_realtime_rate_control, info_.video_chroma_format);
       ice_transport_->SetVideoJitterBufferDisabled(
           info_.disable_video_jitter_buffer);
 
@@ -330,7 +331,8 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
           info_.video_frame_rate, info_.video_degradation_preference,
           preferred_video_pt_,
           video_payload_types_, audio_payload_types_, info_.starting_bitrates,
-          info_.disable_receiver_padding_probing, info_.desktop_realtime_rate_control);
+          info_.disable_receiver_padding_probing,
+          info_.desktop_realtime_rate_control, info_.video_chroma_format);
       ice_transport_->SetVideoJitterBufferDisabled(
           info_.disable_video_jitter_buffer);
 

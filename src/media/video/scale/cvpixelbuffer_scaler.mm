@@ -58,6 +58,7 @@ int CopyScaledPixelBufferToNv12(void* owner, uint8_t* destination,
   const OSType pixel_format = CVPixelBufferGetPixelFormatType(pixel_buffer);
   if (pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
       pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+    // 4:4:4 formats have no NV12 representation; native-only by design.
     return -1;
   }
   const size_t width = CVPixelBufferGetWidth(pixel_buffer);
@@ -111,11 +112,30 @@ class CVPixelBufferScalerImpl : public CVPixelBufferScaler {
     }
     auto source = static_cast<CVPixelBufferRef>(
         native_frame->payload.cv_pixel_buffer);
+    // Preserve the source chroma end-to-end. 4:4:4 true-color capture must
+    // scale in its own format: round-tripping through 4:2:0 here would erase
+    // exactly the chroma detail the mode exists for.
+    const OSType source_format = CVPixelBufferGetPixelFormatType(source);
+    OSType output_format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    switch (source_format) {
+      case kCVPixelFormatType_444YpCbCr10BiPlanarFullRange:
+      case kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange:
+      case kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange:
+      case kCVPixelFormatType_444YpCbCr8BiPlanarFullRange:
+      case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+      case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+        output_format = source_format;
+        break;
+      default:
+        // Unknown formats keep the legacy 4:2:0 destination.
+        break;
+    }
 
     std::lock_guard<std::mutex> lock(mutex_);
-    if (target_width != width_ || target_height != height_) {
+    if (target_width != width_ || target_height != height_ ||
+        output_format != pixel_format_) {
       TeardownLocked();
-      if (!CreateSessionLocked(target_width, target_height)) {
+      if (!CreateSessionLocked(target_width, target_height, output_format)) {
         return false;
       }
     }
@@ -128,8 +148,7 @@ class CVPixelBufferScalerImpl : public CVPixelBufferScaler {
       // exhaustion is normal backpressure. Allocate one IOSurface-backed
       // buffer outside the pool; the frame stays on the GPU path either way.
       status = CVPixelBufferCreate(
-          kCFAllocatorDefault, target_width, target_height,
-          kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+          kCFAllocatorDefault, target_width, target_height, pixel_format_,
           (__bridge CFDictionaryRef) @{
             (id)kCVPixelBufferIOSurfacePropertiesKey : @{}
           },
@@ -176,7 +195,7 @@ class CVPixelBufferScalerImpl : public CVPixelBufferScaler {
   }
 
  private:
-  bool CreateSessionLocked(uint32_t width, uint32_t height) {
+  bool CreateSessionLocked(uint32_t width, uint32_t height, OSType pixel_format) {
     transfer_session_ = nullptr;
     OSStatus status =
         VTPixelTransferSessionCreate(kCFAllocatorDefault, &transfer_session_);
@@ -199,8 +218,7 @@ class CVPixelBufferScalerImpl : public CVPixelBufferScaler {
       (id)kCVPixelBufferPoolMinimumBufferCountKey : @(6),
     };
     NSDictionary* pixel_attributes = @{
-      (id)kCVPixelBufferPixelFormatTypeKey :
-          @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+      (id)kCVPixelBufferPixelFormatTypeKey : @(pixel_format),
       (id)kCVPixelBufferWidthKey : @(width),
       (id)kCVPixelBufferHeightKey : @(height),
       (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
@@ -217,6 +235,7 @@ class CVPixelBufferScalerImpl : public CVPixelBufferScaler {
     }
     width_ = width;
     height_ = height;
+    pixel_format_ = pixel_format;
     if (!logged_resolution_change_) {
       logged_resolution_change_ = true;
       LOG_INFO("macOS GPU pixel-transfer scaling enabled");
@@ -236,6 +255,7 @@ class CVPixelBufferScalerImpl : public CVPixelBufferScaler {
     }
     width_ = 0;
     height_ = 0;
+    pixel_format_ = 0;
   }
 
   std::mutex mutex_;
@@ -243,6 +263,7 @@ class CVPixelBufferScalerImpl : public CVPixelBufferScaler {
   CVPixelBufferPoolRef pool_ = nullptr;
   uint32_t width_ = 0;
   uint32_t height_ = 0;
+  OSType pixel_format_ = 0;
   bool logged_resolution_change_ = false;
 };
 

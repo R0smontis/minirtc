@@ -61,7 +61,9 @@ class IceTransport {
                            std::vector<int>& audio_payload_types,
                            StartingBitrates starting_bitrates = {},
                            bool disable_receiver_padding_probing = false,
-                           bool desktop_realtime_rate_control = true);
+                           bool desktop_realtime_rate_control = true,
+                           MiniRtcVideoChromaFormat video_chroma_format =
+                               MiniRtcVideoChromaFormat::Yuv420);
 
   void SetDirectPolicy(const DirectIcePolicy& policy,
                        std::function<void(MiniRtcDirectError)> error) {
@@ -241,6 +243,10 @@ class IceTransport {
   int video_frame_rate_ = 60;
   MiniRtcVideoDegradationPreference video_degradation_preference_ =
       MiniRtcVideoDegradationPreference::MaintainResolution;
+  // Local chroma request. Effective only when the remote peer advertises
+  // a=x-minirtc-video-444:1 AND the negotiated codec is H.265; otherwise the
+  // session encodes standard 4:2:0 with zero behavior change.
+  MiniRtcVideoChromaFormat video_chroma_format_ = MiniRtcVideoChromaFormat::Yuv420;
 
   std::vector<std::string> video_stream_ids_;
   std::vector<std::string> audio_stream_ids_;

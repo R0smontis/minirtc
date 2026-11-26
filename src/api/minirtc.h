@@ -179,6 +179,17 @@ enum class MiniRtcVideoDegradationPreference : uint8_t {
   Balanced = 2,
 };
 
+/// Requested chroma subsampling for the video encode pipeline. True-color
+/// 4:4:4 activates only when every gate passes: the local configuration
+/// requests it, the remote peer advertises a=x-minirtc-video-444:1, and the
+/// negotiated codec is H.265 — otherwise the session silently stays 4:2:0.
+enum class MiniRtcVideoChromaFormat : uint8_t {
+  /// Standard 4:2:0 (default; zero behavior change).
+  Yuv420 = 0,
+  /// True-color 4:4:4 (HEVC-only, hardware-verified at runtime).
+  Yuv444 = 1,
+};
+
 struct MiniRtcNativeVideoFrame;
 
 /// Tag selecting exactly one MiniRtcNativeVideoFramePayload member.
@@ -638,6 +649,12 @@ typedef struct {
   /// deliver-on-completion behavior. Applies only to the receiving endpoint.
   /// INI mode reads [video] disable_video_jitter_buffer (default false).
   bool disable_video_jitter_buffer;
+  /// Requested chroma subsampling. MiniRtcParams{} selects Yuv420, which
+  /// keeps the standard pipeline bit-for-bit: 4:4:4 is strictly opt-in and
+  /// further requires the remote peer to advertise a=x-minirtc-video-444:1
+  /// plus an H.265 negotiated codec, otherwise the session stays 4:2:0.
+  /// INI mode reads [video] true_color_444 (default false).
+  MiniRtcVideoChromaFormat video_chroma_format;
 } MiniRtcParams;
 
 /// Parameters updated together by MiniRtcUpdateConnectionParams.

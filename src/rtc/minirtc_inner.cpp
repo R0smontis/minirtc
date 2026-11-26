@@ -78,6 +78,7 @@ MiniRtcPeerPtr* MiniRtcCreatePeerWithVideoCodec(const MiniRtcParams* params,
         params->disable_receiver_padding_probing;
     peer_ptr->pc_params.disable_video_jitter_buffer =
         params->disable_video_jitter_buffer;
+    peer_ptr->pc_params.video_chroma_format = params->video_chroma_format;
   }
   peer_ptr->pc_params.on_receive_video_buffer = params->on_receive_video_buffer;
   peer_ptr->pc_params.on_receive_audio_buffer = params->on_receive_audio_buffer;

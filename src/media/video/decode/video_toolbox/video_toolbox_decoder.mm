@@ -1,4 +1,6 @@
 #include "video_toolbox_decoder.h"
+
+#include "hevc_sps_chroma.h"
 #include <CoreMedia/CoreMedia.h>
 #include <TargetConditionals.h>
 #include <VideoToolbox/VideoToolbox.h>
@@ -156,6 +158,7 @@ class VideoToolboxDecoder::Impl {
 
   VTDecompressionSessionRef decompression_session_;
   CMVideoFormatDescriptionRef format_desc_;
+  bool chroma_mode_logged_ = false;
   std::vector<uint8_t> last_vps_;
   std::vector<uint8_t> last_sps_;
   std::vector<uint8_t> last_pps_;
@@ -431,6 +434,32 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
       kCFAllocatorDefault, 3, &kCFTypeDictionaryKeyCallBacks,
       &kCFTypeDictionaryValueCallBacks);
   int32_t pixel_format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+  if (hevc_ && !last_sps_.empty()) {
+    // Decode-side mirror of the encoder's verification: the incoming SPS is
+    // the bitstream's own ground truth. chroma_format_idc=3 means the remote
+    // encoder truly emitted 4:4:4 — requesting the matching output format
+    // keeps the decoded chroma intact instead of letting VideoToolbox
+    // decimate it to 4:2:0 on output. Bit depth picks the 10-bit (x444/xf44)
+    // or 8-bit (444v) biplanar variant.
+    if (const auto sps = ParseHevcSpsChroma(last_sps_.data(), last_sps_.size())) {
+      if (sps->chroma_format_idc == 3) {
+        const bool ten_bit = sps->bit_depth_luma_minus8 > 0;
+        // The encoder pipeline pairs full-range xf44 capture with full-range
+        // output; VideoToolbox converts transparently when the encoded
+        // bitstream's VUI says otherwise, so full-range is the safe default.
+        pixel_format = ten_bit
+            ? kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
+            : kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange;
+        if (!chroma_mode_logged_) {
+          chroma_mode_logged_ = true;
+          LOG_INFO(
+              "VideoToolbox decoder true-color output: chroma_format_idc=3, "
+              "bit_depth={}, requesting {}",
+              sps->bit_depth_luma_minus8 + 8, ten_bit ? "xf44" : "444v");
+        }
+      }
+    }
+  }
   CFNumberRef pixel_format_number = CFNumberCreate(
       kCFAllocatorDefault, kCFNumberSInt32Type, &pixel_format);
   CFDictionarySetValue(output_attributes, kCVPixelBufferPixelFormatTypeKey,
@@ -497,7 +526,11 @@ void VideoToolboxDecoder::Impl::DecodeCallback(void* decompression_output_ref_co
   if (!CVPixelBufferIsPlanar(pixel_buffer) ||
       CVPixelBufferGetPlaneCount(pixel_buffer) < 2 ||
       (pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
-       pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) {
+       pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange &&
+       pixel_format != kCVPixelFormatType_444YpCbCr10BiPlanarFullRange &&
+       pixel_format != kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange &&
+       pixel_format != kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange &&
+       pixel_format != kCVPixelFormatType_444YpCbCr8BiPlanarFullRange)) {
     LOG_ERROR("Unexpected VideoToolbox output pixel format: {}, planes: {}",
               pixel_format, CVPixelBufferGetPlaneCount(pixel_buffer));
     return;

@@ -69,6 +69,7 @@ int PeerConnection::InitDirect(PeerConnectionParams params,
   connection_info_.turn_mode = MiniRtcTurnMode::MiniRtcTurnDisabled;
   connection_info_.enable_srtp = true;
   connection_info_.video_content_type = params.video_content_type;
+  connection_info_.video_chroma_format = params.video_chroma_format;
   connection_info_.desktop_realtime_rate_control =
       params.desktop_encoding_mode == MiniRtcDesktopEncodingMode::LowLoad;
   connection_info_.video_codec = params.video_codec;

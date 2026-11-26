@@ -109,6 +109,16 @@ class IceTransportController
     media_config_.audio_channels = stereo ? 2 : 1;
     media_config_.audio_bitrate = stereo ? 96000 : 32000;
   }
+  // Negotiated once per session before Create() builds the codecs: true only
+  // when every gate passed in the transport (local opt-in, remote SDP
+  // advertisement, H.265 negotiated codec). Yuv444 makes HEVC encoder/decoder
+  // construction select 4:4:4 pixel formats; the encoder additionally
+  // verifies the emitted SPS at runtime and logs the effective chroma.
+  void SetVideo444Enabled(bool enabled) {
+    media_config_.video_chroma_format =
+        enabled ? MiniRtcVideoChromaFormat::Yuv444
+                : MiniRtcVideoChromaFormat::Yuv420;
+  }
   void SetSrtpEnabled(bool enable_srtp) { enable_srtp_ = enable_srtp; }
   void SetAudioDataSrtpEnabled(bool enabled) {
     audio_data_srtp_enabled_ = enable_srtp_ && enabled;

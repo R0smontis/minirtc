@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 #include "h264_bitstream_parser.h"
+#include "hevc_sps_chroma.h"
 #include "log.h"
 
 // #define SAVE_RECEIVED_NV12_STREAM
@@ -98,6 +99,16 @@ class VideoToolboxEncoder::Impl {
   int width_ = 2880;
   int height_ = 1800;
   int max_fps_ = 60;
+  // Negotiated chroma mode from MediaCodecConfig. Yuv444 changes the accepted
+  // input formats, the requested profile and (indirectly) the capture pixel
+  // format. The mode itself is not proof: hardware verification below is.
+  MiniRtcVideoChromaFormat chroma_format_ = MiniRtcVideoChromaFormat::Yuv420;
+  // Runtime ground truth from the first emitted keyframe's SPS. latched once
+  // per session generation; -1 = not yet verified, otherwise the parsed
+  // chroma_format_idc. Verification failure is sticky per session so a brief
+  // profile fallthrough is never misreported as true color.
+  std::atomic<int> verified_chroma_idc_{-1};
+  std::atomic<bool> chroma_verification_logged_{false};
   int average_bitrate_ = MINIRTC_AVERAGE_BITRATE;
   int max_bitrate_ = kDefaultMaxEncoderBitrateBps;
   int keyframe_interval_ = 30;
@@ -196,6 +207,11 @@ int VideoToolboxEncoder::Impl::Init(const MediaCodecConfig& config) {
   desktop_realtime_rate_control_ = config.UseDesktopRealtimeRateControl();
 #endif
   max_fps_ = config.max_frame_rate;
+  chroma_format_ = hevc_ ? config.video_chroma_format
+                         : MiniRtcVideoChromaFormat::Yuv420;
+  if (chroma_format_ == MiniRtcVideoChromaFormat::Yuv444) {
+    LOG_INFO("VideoToolbox HEVC true-color 4:4:4 requested");
+  }
   max_bitrate_ = config.max_bitrate;
   prioritize_encoding_speed_ =
       config.video_degradation_preference ==
@@ -308,8 +324,27 @@ int VideoToolboxEncoder::Impl::TryCompressionSession(
     profile = kVTProfileLevel_HEVC_Main_AutoLevel;
     VTSessionSetProperty(new_session, kVTCompressionPropertyKey_AllowOpenGOP, kCFBooleanFalse);
   }
-  status = VTSessionSetProperty(new_session, kVTCompressionPropertyKey_ProfileLevel, profile);
-  if ((low_latency || hevc_) && status != noErr) {
+  const bool want_444 =
+      hevc_ && chroma_format_ == MiniRtcVideoChromaFormat::Yuv444;
+  if (want_444) {
+    // Undocumented but hardware-verified on macOS 27 (D10-G3 PoC): produces
+    // SPS chroma_format_idc=3, 10-bit, in the Apple hardware encoder. If the
+    // string is rejected on an older/newer macOS, leave the profile unset —
+    // VideoToolbox then selects the Rext profile from the xf44 input format,
+    // which the same PoC verified as a second path to chroma_format_idc=3.
+    CFStringRef profile444 = CFSTR("HEVC_Main44410_AutoLevel");
+    status = VTSessionSetProperty(new_session,
+                                  kVTCompressionPropertyKey_ProfileLevel, profile444);
+    if (status != noErr) {
+      LOG_WARN(
+          "{} rejected HEVC_Main44410 ({}); falling back to unset profile "
+          "with xf44 input (public-API 4:4:4 path)",
+          GetEncoderName(), status);
+    }
+  } else {
+    status = VTSessionSetProperty(new_session, kVTCompressionPropertyKey_ProfileLevel, profile);
+  }
+  if ((low_latency || hevc_) && status != noErr && !want_444) {
     LOG_WARN("{} rejected the requested profile: {}", GetEncoderName(), status);
     VTCompressionSessionInvalidate(new_session);
     CFRelease(new_session);
@@ -484,6 +519,9 @@ void VideoToolboxEncoder::Impl::ResetCodecState() {
   // delta frame at the new resolution.
   seq_ = 0;
   force_idr_ = true;
+  // Chroma truth belongs to the session generation: a rebuilt session
+  // re-verifies from its own first emitted keyframe SPS.
+  verified_chroma_idc_.store(-1);
   if (!hevc_) {
     lock_guard<mutex> parser_guard(h264_parser_lock_);
     h264_bitstream_parser_.Reset();
@@ -551,14 +589,21 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
     pixel_buffer = static_cast<CVPixelBufferRef>(
         native_frame->payload.cv_pixel_buffer);
     const OSType pixel_format = CVPixelBufferGetPixelFormatType(pixel_buffer);
+    // 4:4:4 input is accepted unconditionally: the bitstream chroma follows
+    // the encoder profile, not the input format. Shared capture can feed the
+    // same xf44 buffers to mixed peers — 444-negotiated sessions encode true
+    // color, 420-negotiated sessions let VideoToolbox decimate internally.
+    const bool format_ok =
+        pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+        pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+        pixel_format == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange ||
+        pixel_format == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange ||
+        pixel_format == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange ||
+        pixel_format == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange;
     if (CVPixelBufferGetWidth(pixel_buffer) != raw_frame.Width() ||
         CVPixelBufferGetHeight(pixel_buffer) != raw_frame.Height() ||
         !CVPixelBufferIsPlanar(pixel_buffer) ||
-        CVPixelBufferGetPlaneCount(pixel_buffer) < 2 ||
-        (pixel_format !=
-             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
-         pixel_format !=
-             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) {
+        CVPixelBufferGetPlaneCount(pixel_buffer) < 2 || !format_ok) {
       LOG_ERROR(
           "Invalid native CVPixelBuffer for VideoToolbox: {}x{}, format={}",
           CVPixelBufferGetWidth(pixel_buffer),
@@ -1053,6 +1098,56 @@ void VideoToolboxEncoder::Impl::HandleEncodedSampleBuffer(
   }
   std::vector<uint8_t> annexBData;
   constexpr uint8_t startCode[] = {0, 0, 0, 1};
+
+  if (isKeyframe && hevc_ && verified_chroma_idc_.load() < 0) {
+    // Hardware ground truth: parse the SPS the encoder ACTUALLY emitted. A
+    // successfully-applied profile string is not evidence — VideoToolbox
+    // accepts Main_AutoLevel with 4:4:4 input and silently emits 4:2:0. The
+    // SPS is the only trustworthy signal (D10-G3 PoC methodology).
+    for (size_t i = 0; i < set_count; ++i) {
+      const uint8_t* ps = nullptr;
+      size_t ps_size = 0;
+      if (get_parameter_set(formatDesc, i, &ps, &ps_size, nullptr, nullptr) != noErr ||
+          !ps || ps_size < 4)
+        continue;
+      const unsigned nalu_type = (ps[0] >> 1) & 0x3f;
+      if (nalu_type != 33) continue;  // SPS only
+      const auto parsed = ParseHevcSpsChroma(ps, ps_size);
+      if (!parsed) {
+        LOG_WARN("{} emitted an unparseable SPS; chroma verification impossible",
+                 GetEncoderName());
+        verified_chroma_idc_.store(0);  // unknown, never claim 444
+        break;
+      }
+      verified_chroma_idc_.store(parsed->chroma_format_idc);
+      const bool true_color_active = parsed->chroma_format_idc == 3;
+      if (chroma_format_ == MiniRtcVideoChromaFormat::Yuv444) {
+        if (true_color_active) {
+          LOG_INFO(
+              "VT HEVC true-color ACTIVE: chroma_format_idc=3, "
+              "bit_depth_luma={}, bit_depth_chroma={}, profile_idc={}",
+              parsed->bit_depth_luma_minus8 + 8, parsed->bit_depth_chroma_minus8 + 8,
+              parsed->general_profile_idc);
+        } else {
+          LOG_WARN(
+              "VT HEVC true-color REQUESTED but encoder fell back: "
+              "chroma_format_idc={} ({}), bit_depth={}, profile_idc={} — "
+              "session continues in {} with full 4:2:0/4:2:2 correctness",
+              parsed->chroma_format_idc,
+              parsed->chroma_format_idc == 1   ? "4:2:0"
+              : parsed->chroma_format_idc == 2 ? "4:2:2"
+                                               : "mono",
+              parsed->bit_depth_luma_minus8 + 8, parsed->general_profile_idc,
+              parsed->chroma_format_idc == 2 ? "4:2:2" : "4:2:0");
+        }
+      } else if (!chroma_verification_logged_.exchange(true)) {
+        LOG_INFO("VT HEVC encoder active chroma_format_idc={} bit_depth={} profile_idc={}",
+                 parsed->chroma_format_idc, parsed->bit_depth_luma_minus8 + 8,
+                 parsed->general_profile_idc);
+      }
+      break;
+    }
+  }
 
   if (isKeyframe) {
     for (size_t i = 0; i < set_count; ++i) {

@@ -86,6 +86,10 @@ typedef struct {
   bool disable_receiver_padding_probing;
   bool disable_video_jitter_buffer;
   MiniRtcDesktopEncodingMode desktop_encoding_mode;
+  // Requested chroma subsampling; zero-initialized PeerConnectionParams keeps
+  // the standard 4:2:0 pipeline. Activation gates (remote advertisement, HEVC
+  // negotiated codec) are enforced downstream in the transport.
+  MiniRtcVideoChromaFormat video_chroma_format = MiniRtcVideoChromaFormat::Yuv420;
 } PeerConnectionParams;
 
 class PeerConnection {
@@ -221,6 +225,7 @@ class PeerConnection {
   int video_frame_rate_ = 60;
   MiniRtcVideoDegradationPreference video_degradation_preference_ =
       MiniRtcVideoDegradationPreference::MaintainResolution;
+  MiniRtcVideoChromaFormat video_chroma_format_ = MiniRtcVideoChromaFormat::Yuv420;
   bool trickle_ice_ = true;
   bool reliable_ice_ = false;
   bool try_rejoin_with_turn_ = false;
