@@ -203,12 +203,17 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   // warm pipeline in under a millisecond, and that dominant cost is independent
   // of codec and resolution, so priming with H264 covers H265 as well. Running
   // it on a worker thread overlaps the spin-up with connection setup instead of
-  // serializing it into time-to-first-frame. A process-wide guard ensures it
-  // happens once no matter how many peers are created. The real per-stream
-  // encoder is still created lazily exactly as before; this only pre-warms the
-  // shared hardware pipeline. No admission, drop, pacing, or keyframe logic
-  // changes, and no persistent resource is allocated.
-  {
+  // serializing it into time-to-first-frame.
+  //
+  // The prime is gated on this controller actually using hardware acceleration:
+  // a software-encoded session never creates a hardware encoder, so warming the
+  // hardware pipeline would be pure waste. Because the once-flag is only consumed
+  // for hardware sessions, a software-only controller does not forfeit priming
+  // for a later hardware one. The real per-stream encoder is still created lazily
+  // exactly as before; this only pre-warms the shared hardware pipeline. No
+  // admission, drop, pacing, or keyframe logic changes, and no persistent
+  // resource is allocated.
+  if (hardware_acceleration) {
     static std::once_flag prime_once;
     std::call_once(prime_once, []() {
       // Static storage keeps the async task joinable at shutdown instead of a
