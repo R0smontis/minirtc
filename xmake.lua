@@ -375,12 +375,14 @@ target("media")
         "src/media/audio/decode/*.cpp",
         "src/media/audio/jitter/*.cpp",
         "src/media/resolution_adapter/*.cpp",
-        "src/media/video/assemble_frame/*.cpp")
+        "src/media/video/assemble_frame/*.cpp",
+        "src/media/video/playout/*.cpp|*_test.cpp")
     add_includedirs("src/media/resolution_adapter")
     add_includedirs("src/media/audio/encode",
         "src/media/audio/decode",
         "src/media/audio/jitter",
         "src/media/video/assemble_frame",
+        "src/media/video/playout",
         "src/api", "src/media", {public = true})
 
 target("pc")
@@ -424,3 +426,16 @@ target("minirtc")
 --     os.rm("$(projectdir)/out/lib/*.a")
 --     os.rm("$(projectdir)/out/include/log.h")
 -- end)
+
+-- Deterministic unit test for the video playout buffer. Self-contained: the
+-- buffer, the frame base it carries, and the test driver are compiled together
+-- so the test links without dragging in the whole media object graph. Not
+-- built by default; `xmake b video_playout_buffer_test` builds it.
+target("video_playout_buffer_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("src/media/video/playout/video_playout_buffer.cpp",
+        "src/media/video/playout/video_playout_buffer_test.cpp",
+        "src/frame/video_frame.cpp")
+    add_includedirs("src/media/video/playout", "src/frame", "src/common",
+        "src/api")

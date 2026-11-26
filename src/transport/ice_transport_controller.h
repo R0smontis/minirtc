@@ -97,6 +97,9 @@ class IceTransportController
     video_fec_enabled_ = video;
     media_config_.audio_fec_enabled = audio;
   }
+  // Receive-side adaptive video playout buffer. Set before or after Create();
+  // applied to every video receive channel at construction and live here.
+  void SetVideoJitterBufferDisabled(bool disabled);
   void SetSrtpEnabled(bool enable_srtp) { enable_srtp_ = enable_srtp; }
   void SetAudioDataSrtpEnabled(bool enabled) {
     audio_data_srtp_enabled_ = enable_srtp_ && enabled;
@@ -625,6 +628,9 @@ class IceTransportController
   bool audio_data_srtp_enabled_ = false;
   bool video_rtx_enabled_ = false;
   bool video_fec_enabled_ = false;
+  // Receive-side adaptive playout buffer disable flag. Atomic because it may
+  // be set after Create() while receive channels read it at construction.
+  std::atomic<bool> video_jitter_buffer_disabled_{false};
   std::atomic<FecMode> fec_mode_{FecMode::kAdaptive};
   uint64_t fec_config_version_ = 0;
   bool fec_update_queued_ = false;  // Guarded by stream_senders_mutex_.

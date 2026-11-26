@@ -68,6 +68,15 @@ class IceTransport {
     direct_policy_ = policy;
     direct_error_ = std::move(error);
   }
+  // Receive-side adaptive video playout buffer. Set before InitIceTransmission;
+  // applied to the controller when it is constructed. Safe to call after, too —
+  // forwards live when the controller exists.
+  void SetVideoJitterBufferDisabled(bool disabled) {
+    video_jitter_buffer_disabled_.store(disabled, std::memory_order_relaxed);
+    if (ice_transport_controller_) {
+      ice_transport_controller_->SetVideoJitterBufferDisabled(disabled);
+    }
+  }
   int InitIceTransmission(const IceServerConfiguration& ice_config);
 
   int DestroyIceTransmission();
@@ -220,6 +229,7 @@ class IceTransport {
   StartingBitrates starting_bitrates_;
   bool disable_receiver_padding_probing_ = false;
   bool desktop_realtime_rate_control_ = true;
+  std::atomic<bool> video_jitter_buffer_disabled_{false};
   bool native_video_output_ = false;
   bool use_trickle_ice_ = true;
   bool use_reliable_ice_ = false;

@@ -84,6 +84,7 @@ typedef struct {
   int direct_start_bitrate_bps;
   int relay_start_bitrate_bps;
   bool disable_receiver_padding_probing;
+  bool disable_video_jitter_buffer;
   MiniRtcDesktopEncodingMode desktop_encoding_mode;
 } PeerConnectionParams;
 

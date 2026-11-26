@@ -398,6 +398,14 @@ typedef struct MiniRtcNetTrafficStats {
   /// the maximum frames in flight.
   uint64_t video_encode_queue_dropped_pending_tasks = 0;
   uint64_t video_encode_queue_dropped_in_flight = 0;
+  /// Adaptive playout-buffer target delay currently applied to received video,
+  /// in milliseconds. -1 when the playout buffer is disabled or no video is
+  /// being received; 0 is a valid zero-jitter passthrough. Diagnostic only.
+  /// Appended at the struct tail: ABI-safe because the only size-based copy of
+  /// this struct freezes layout up to srtp_active (see ice_transport.cpp).
+  int32_t video_target_delay_ms = -1;
+  /// Reserved mirror for audio; -1 until an audio target delay is reported.
+  int32_t audio_target_delay_ms = -1;
 } MiniRtcNetTrafficStats;
 
 // -----------------------------------------------------------------------------
@@ -612,6 +620,13 @@ typedef struct {
   /// Applies to desktop encoding. MiniRtcParams{} selects LowLoad.
   /// INI mode reads [video encoding] disable_desktop_realtime_rate_control.
   MiniRtcDesktopEncodingMode desktop_encoding_mode;
+  /// Disable the adaptive video playout (jitter) buffer on the receiving peer.
+  /// False (default) enables the RTP-anchored playout buffer that re-times
+  /// completed-frame delivery to absorb network jitter; on near-zero-jitter
+  /// links it converges to zero added delay. True restores the legacy
+  /// deliver-on-completion behavior. Applies only to the receiving endpoint.
+  /// INI mode reads [video] disable_video_jitter_buffer (default false).
+  bool disable_video_jitter_buffer;
 } MiniRtcParams;
 
 /// Parameters updated together by MiniRtcUpdateConnectionParams.

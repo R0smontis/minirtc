@@ -409,6 +409,8 @@ int IceTransport::InitIceTransmission(
       clock_, ice_agent_, ice_io_statistics_, enable_srtp_, video_quality_,
       video_frame_rate_, video_content_type_, video_degradation_preference_,
       starting_bitrates_, disable_receiver_padding_probing_, desktop_realtime_rate_control_);
+  ice_transport_controller_->SetVideoJitterBufferDisabled(
+      video_jitter_buffer_disabled_.load(std::memory_order_relaxed));
 
   return 0;
 }

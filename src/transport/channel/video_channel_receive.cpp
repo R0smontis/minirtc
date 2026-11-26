@@ -36,6 +36,8 @@ void VideoChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
         on_receive_complete_frame_(std::move(received_frame));
       });
   rtp_video_receiver_->SetFrameAdmissionFunc(frame_admission_);
+  rtp_video_receiver_->SetVideoJitterBufferDisabled(
+      video_jitter_buffer_disabled_);
 
   rtp_video_receiver_->SetSendDataFunc([this](const char* data,
                                               size_t size) -> int {
@@ -72,6 +74,18 @@ void VideoChannelReceive::SetFrameAdmissionFunc(
   if (rtp_video_receiver_) {
     rtp_video_receiver_->SetFrameAdmissionFunc(frame_admission_);
   }
+}
+
+void VideoChannelReceive::SetVideoJitterBufferDisabled(bool disabled) {
+  video_jitter_buffer_disabled_ = disabled;
+  if (rtp_video_receiver_) {
+    rtp_video_receiver_->SetVideoJitterBufferDisabled(disabled);
+  }
+}
+
+int VideoChannelReceive::VideoPlayoutTargetDelayMs() const {
+  if (!rtp_video_receiver_) return -1;
+  return rtp_video_receiver_->VideoPlayoutTargetDelayMs();
 }
 
 void VideoChannelReceive::Destroy() {

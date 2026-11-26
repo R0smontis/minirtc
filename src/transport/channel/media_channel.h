@@ -43,6 +43,11 @@ class MediaChannel {
 
   // Set once during negotiation, before Initialize / media threads start.
   virtual void SetFecEnabled(bool enabled) {}
+  // Receive-side adaptive video playout (jitter) buffer. No-op on channels
+  // that have no playout buffer (senders, audio, data).
+  virtual void SetVideoJitterBufferDisabled(bool disabled) {}
+  // Current video playout target delay in ms, or -1 when unsupported/disabled.
+  virtual int VideoPlayoutTargetDelayMs() const { return -1; }
   // Invoked on the serialized pacer queue after initialization.
   virtual void SetFecProtection(const FecProtectionConfig& config) {}
 

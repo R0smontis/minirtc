@@ -70,7 +70,18 @@ void ThreadBase::RequestProcess() {
 void ThreadBase::Run() {
   std::unique_lock<std::mutex> lock(cv_mtx_);
   while (running_) {
-    cv_.wait_for(lock, period_,
+    // Consult the subclass for a pending deadline, expressed as a relative
+    // delay. ProcessDelayHintMs() is a cheap lock-free hint; negative means
+    // wait the full period, 0 means already due. When a deadline is reported,
+    // shorten the wait so the next pass fires at the earlier of the period or
+    // the deadline — releasing time-sensitive work within ~1 ms of its target
+    // instead of the full period.
+    std::chrono::milliseconds wait = period_;
+    const int64_t hint_ms = ProcessDelayHintMs();
+    if (hint_ms >= 0 && hint_ms < wait.count()) {
+      wait = std::chrono::milliseconds(hint_ms);
+    }
+    cv_.wait_for(lock, wait,
                  [this] { return !running_ || process_requested_; });
     if (!running_) break;
     process_requested_ = false;

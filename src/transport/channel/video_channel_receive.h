@@ -47,6 +47,14 @@ class VideoChannelReceive : public MediaChannel {
   /// queued in that case. Settable before or after Initialize().
   void SetFrameAdmissionFunc(std::function<bool(bool is_keyframe)> frame_admission);
 
+  /// Disable the adaptive video playout (jitter) buffer on the receiver.
+  /// Settable before or after Initialize(); forwards live when the receiver
+  /// already exists.
+  void SetVideoJitterBufferDisabled(bool disabled) override;
+
+  /// Current playout target delay in ms, or -1 when disabled/no receiver.
+  int VideoPlayoutTargetDelayMs() const override;
+
   void OnSenderReport(const SenderReport &sender_report) override {
     if (rtp_video_receiver_) {
       rtp_video_receiver_->OnSenderReport(sender_report);
@@ -57,6 +65,7 @@ class VideoChannelReceive : public MediaChannel {
   std::string channel_name_;
   uint32_t ssrc_ = 0;
   bool fec_enabled_ = false;
+  bool video_jitter_buffer_disabled_ = false;
   uint32_t rtx_ssrc_ = 0;
   std::shared_ptr<IceAgent> ice_agent_ = nullptr;
   std::shared_ptr<IOStatistics> ice_io_statistics_ = nullptr;

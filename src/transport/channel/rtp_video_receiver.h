@@ -36,6 +36,7 @@
 #include "rtp_timestamp.h"
 #include "sender_report.h"
 #include "thread_base.h"
+#include "video_playout_buffer.h"
 
 namespace minirtc {
 using namespace webrtc;
@@ -81,6 +82,20 @@ class RtpVideoReceiver : public ThreadBase {
   void SetFrameAdmissionFunc(std::function<bool(bool is_keyframe)> frame_admission) {
     std::lock_guard<std::mutex> lock(pending_frames_mtx_);
     frame_admission_ = std::move(frame_admission);
+  }
+  // Enable or disable the adaptive playout (jitter) buffer. Enabled (the
+  // default) re-times completed-frame delivery to absorb network jitter;
+  // disabled restores the legacy deliver-on-completion behaviour. Atomic
+  // because it may be set after the process thread has started.
+  void SetVideoJitterBufferDisabled(bool disabled) {
+    video_jitter_buffer_disabled_.store(disabled);
+  }
+  // Current playout target delay in milliseconds, or -1 when the buffer is
+  // disabled. Read for the video_target_delay_ms network stat.
+  int VideoPlayoutTargetDelayMs() const {
+    return video_jitter_buffer_disabled_.load()
+               ? -1
+               : playout_target_delay_ms_.load();
   }
   uint32_t GetSsrc() { return ssrc_; }
   uint32_t GetRemoteSsrc() { return remote_ssrc_.load(); }
@@ -171,6 +186,14 @@ class RtpVideoReceiver : public ThreadBase {
   void SendRR();
 
   void ReviseFrequencyAndJitter(int payload_type_frequency);
+  // Smoothed RFC 3550 interarrival jitter converted to milliseconds, read
+  // under receiver_stats_mtx_. jitter_ is in 90 kHz RTP timestamp units.
+  double SmoothedJitterMs();
+  // Deadline hint for the process thread: milliseconds until the playout
+  // buffer's next scheduled release, so held frames are released within ~1 ms
+  // of their target instead of quantized to the 5 ms process period. -1 when
+  // the buffer is empty or disabled (wait the full period).
+  int64_t ProcessDelayHintMs() const override;
 
  private:
   std::map<uint16_t, RtpPacketH264> incomplete_h264_frame_list_;
@@ -208,6 +231,16 @@ class RtpVideoReceiver : public ThreadBase {
   std::function<bool(bool is_keyframe)> frame_admission_;
   bool awaiting_keyframe_ = false;
   std::optional<uint32_t> last_discarded_frame_ts_;
+
+  // Adaptive playout (jitter) buffer. Re-times the delivery of completed,
+  // admission-approved frames to the consumer so network jitter is absorbed
+  // rather than shown as frozen-and-bursting video. Accessed only on the
+  // Process() thread, so it needs no lock of its own. The disable flag and the
+  // published target delay are atomic because they cross thread boundaries
+  // (the setter / the stats reader vs. the Process thread).
+  VideoPlayoutBuffer playout_buffer_;
+  std::atomic<bool> video_jitter_buffer_disabled_{false};
+  std::atomic<int> playout_target_delay_ms_{0};
 
  private:
   std::shared_ptr<IOStatistics> io_statistics_ = nullptr;

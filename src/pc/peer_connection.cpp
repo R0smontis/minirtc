@@ -212,6 +212,8 @@ int PeerConnection::Init(PeerConnectionParams params) {
         defaults.relay_bps);
     connection_info_.desktop_realtime_rate_control = !reader.GetBoolean(
         "video encoding", "disable_desktop_realtime_rate_control", false);
+    connection_info_.disable_video_jitter_buffer =
+        reader.GetBoolean("video", "disable_video_jitter_buffer", false);
     cfg_signal_server_ip_ = reader.Get("signal server", "ip", "-1");
     cfg_signal_server_port_ = reader.Get("signal server", "port", "-1");
     cfg_hardware_acceleration_ =
@@ -258,6 +260,8 @@ int PeerConnection::Init(PeerConnectionParams params) {
     disable_receiver_padding_probing = params.disable_receiver_padding_probing;
     connection_info_.desktop_realtime_rate_control =
         params.desktop_encoding_mode == MiniRtcDesktopEncodingMode::LowLoad;
+    connection_info_.disable_video_jitter_buffer =
+        params.disable_video_jitter_buffer;
     cfg_signal_server_ip_ = params.signal_server_ip;
     signal_server_port_ = params.signal_server_port;
     hardware_acceleration_ = params.hardware_acceleration;

@@ -785,6 +785,8 @@ uint32_t IceTransportController::AddVideoReceiveChannel(
              self->clock_->CurrentTimeMs() - backlog->last_submission_ms >=
                  video_recovery::kDecodeOutputTimeoutMs;
     });
+    video_channel->SetVideoJitterBufferDisabled(
+        video_jitter_buffer_disabled_.load(std::memory_order_relaxed));
     context->transceiver = std::move(video_channel);
   }
 
@@ -2854,6 +2856,17 @@ void IceTransportController::UpdateNetworkAvaliablity(bool network_available) {
   UpdateMediaTransportState();
 }
 
+void IceTransportController::SetVideoJitterBufferDisabled(bool disabled) {
+  video_jitter_buffer_disabled_.store(disabled, std::memory_order_relaxed);
+  // Propagate to any video receive channels that already exist. Channels
+  // constructed later pick the flag up in AddVideoReceiveChannel.
+  std::shared_lock lock(stream_receivers_mutex_);
+  for (auto& [_, context] : stream_receivers_) {
+    if (context && context->type == StreamType::kVideo && context->transceiver) {
+      context->transceiver->SetVideoJitterBufferDisabled(disabled);
+    }
+  }
+}
 void IceTransportController::SetRelayPath(bool relay_path) {
   relay_path_state_.store(relay_path ? 1 : 0);
   if (!task_queue_cc_ || !controller_) return;
@@ -3785,9 +3798,25 @@ void IceTransportController::PopulateVideoCodecStats(
   stats.video_encode_queue_dropped_in_flight = encode_queue_dropped_in_flight;
   {
     std::shared_lock lock(stream_receivers_mutex_);
-    for (const auto& [_, context] : stream_receivers_)
+    int target_delay_ms = -1;
+    for (const auto& [_, context] : stream_receivers_) {
       if (context && context->type == StreamType::kVideo && context->codec)
         decoders.push_back(context->codec);
+      // The playout target delay is a per-receive-channel diagnostic. With a
+      // single video receive stream (the normal case) there is exactly one
+      // value; with several, the maximum is the conservative report because it
+      // is the worst added latency any stream currently suffers. -1 (disabled
+      // or no receiver) never overrides a real measurement.
+      if (context && context->type == StreamType::kVideo &&
+          context->transceiver) {
+        const int channel_delay = context->transceiver->VideoPlayoutTargetDelayMs();
+        if (channel_delay >= 0)
+          target_delay_ms = target_delay_ms < 0
+                                ? channel_delay
+                                : std::max(target_delay_ms, channel_delay);
+      }
+    }
+    stats.video_target_delay_ms = target_delay_ms;
   }
   const auto names = [](const auto& codecs, bool encoding) {
     std::set<std::string> unique;

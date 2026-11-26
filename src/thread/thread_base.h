@@ -28,6 +28,18 @@ class ThreadBase {
 
   virtual bool Process() = 0;
 
+  // Optional deadline hint as a RELATIVE delay: milliseconds from now until
+  // the subclass's next time-sensitive deadline. -1 (the default) means "no
+  // pending deadline — wait the full period"; 0 means "already due — run
+  // immediately". When a subclass reports a non-negative delay, the run loop
+  // shortens its next wait to min(period, that delay), so deadline-driven work
+  // (e.g. a playout buffer) is released within ~1 ms of its target rather than
+  // quantized to the full process period. A relative delay is used so there is
+  // no clock-domain coupling between the subclass and the threading primitive.
+  // The hook runs on the process thread between passes; it must be cheap and
+  // lock-free.
+  virtual int64_t ProcessDelayHintMs() const { return -1; }
+
  protected:
   void RequestProcess();
 

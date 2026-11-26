@@ -1363,11 +1363,48 @@ bool RtpVideoReceiver::Process() {
       OnCompleteRecoveryFrame(recovery_timestamp, completed_keyframe, now_ms,
                               recovery_request_generation);
       recovery_completed_frames_.fetch_add(1, std::memory_order_relaxed);
-      if (on_receive_complete_frame_) {
-        on_receive_complete_frame_(std::move(completed_frame));
+      if (video_jitter_buffer_disabled_.load(std::memory_order_relaxed)) {
+        // Legacy behaviour: deliver the instant the frame completes.
+        if (on_receive_complete_frame_) {
+          on_receive_complete_frame_(std::move(completed_frame));
+        }
+      } else {
+        // Adaptive playout: hand the completed frame to the jitter buffer,
+        // which re-times delivery to absorb network jitter. The completion
+        // time is now_ms (extraction time); the RTP timestamp and keyframe-ness
+        // are in scope here, so the frame itself need not carry them. Then
+        // release whatever is already due — a frame that completed late must
+        // not wait longer.
+        playout_buffer_.Insert(recovery_timestamp, completed_keyframe, now_ms,
+                               std::move(completed_frame), now_ms);
+        playout_buffer_.Pump(now_ms, [this](std::unique_ptr<ReceivedFrame> f) {
+          if (on_receive_complete_frame_) {
+            on_receive_complete_frame_(std::move(f));
+          }
+        });
       }
     }
   }
+  // Playout upkeep, once per pass rather than per extracted frame:
+  //   1. Feed the latest smoothed network-jitter estimate into the buffer so
+  //      its target delay tracks current conditions, and publish the target
+  //      for the network-stats reader.
+  //   2. Release any buffered frame whose playout deadline passed this tick.
+  //      This is the path that drains the buffer when frames are held but no
+  //      new frame completes in a given pass — without it a held frame could
+  //      only ever be released by the arrival of a later frame.
+  if (!video_jitter_buffer_disabled_.load(std::memory_order_relaxed)) {
+    const int64_t tick_ms = clock_->CurrentTime().ms();
+    playout_buffer_.SetSmoothedJitterMs(SmoothedJitterMs());
+    playout_target_delay_ms_.store(playout_buffer_.TargetDelayMs(),
+                                   std::memory_order_relaxed);
+    playout_buffer_.Pump(tick_ms, [this](std::unique_ptr<ReceivedFrame> f) {
+      if (on_receive_complete_frame_) {
+        on_receive_complete_frame_(std::move(f));
+      }
+    });
+  }
+
 
   return true;
 }
@@ -1401,6 +1438,26 @@ void RtpVideoReceiver::ReviseFrequencyAndJitter(int payload_type_frequency) {
     // Keep last_payload_type_frequency_ up to date and non-zero (set).
     last_payload_type_frequency_ = payload_type_frequency;
   }
+}
+
+double RtpVideoReceiver::SmoothedJitterMs() {
+  // jitter_ is the RFC 3550 smoothed interarrival jitter in 90 kHz RTP
+  // timestamp units (jitter_q4_ >> 4). Convert to milliseconds. Reading under
+  // receiver_stats_mtx_ matches the writer (InsertMediaPacket) and the other
+  // reader (SendRR).
+  std::lock_guard<std::mutex> stats_lock(receiver_stats_mtx_);
+  return static_cast<double>(jitter_) * 1000.0 / 90000.0;
+}
+
+int64_t RtpVideoReceiver::ProcessDelayHintMs() const {
+  if (video_jitter_buffer_disabled_.load(std::memory_order_relaxed)) {
+    return -1;
+  }
+  // Milliseconds until the next buffered frame's playout deadline, or -1 when
+  // nothing is held. Read of the buffer is safe here: the hint is only ever
+  // consulted on this same process thread, which is also the only writer.
+  const int64_t now_ms = clock_->CurrentTime().ms();
+  return playout_buffer_.MsUntilNextPlayout(now_ms);
 }
 
 void RtpVideoReceiver::SendRR() {
