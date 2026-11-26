@@ -12,7 +12,7 @@ line-level detail is the git history of this repository (fork commits are prefix
 
 ## Summary of modifications
 
-The fork extends upstream minirtc in four independent areas:
+The fork extends upstream minirtc in these independent areas:
 
 - **High frame-rate capture/encode** — frame-rate tiers beyond 60 fps (30/60/90/120/144),
   a GPU-native CVPixelBuffer scaler for the macOS send path, encoder-throughput-driven
@@ -21,6 +21,22 @@ The fork extends upstream minirtc in four independent areas:
   relative-mouse / game mode.
 - **Bounded audio jitter buffer** — a receive-side jitter buffer with reorder absorption
   for the Opus audio path.
+- **Adaptive video playout (jitter) buffer (D4)** — an RTP-anchored minimum-arrival
+  scheduler on the video receive path that re-times completed-frame delivery to absorb
+  network jitter instead of displaying it as frozen-and-bursting video. Zero-jitter
+  links converge to zero added delay; P-frame chains are never orphaned and superseded
+  deltas drop only behind a complete newer keyframe. Controlled by
+  `MiniRtcParams::disable_video_jitter_buffer` and reported through the
+  `video_target_delay_ms`/`audio_target_delay_ms` traffic-stats fields.
+- **0 Hz screenshare (D5)** — an allocation-free static-frame detector that suppresses
+  redundant capture/encode of unchanged screen content down to 0 Hz with a low-rate
+  heartbeat, recovering instantly on the first changed frame.
+- **Loss-aware media recovery (D3)** — binary-band loss-aware RTX suppression with a
+  per-packet cap, a continuous 1%-quantized FEC protection curve with a 35% heavy-loss
+  ceiling, and an FIR minimum-interval throttle (hard floor plus a bounded bypass).
+- **48 kHz stereo Opus with DTX (D11)** — backward-compatible SDP negotiation of
+  two-channel Opus at 96 kbps with OPUS_APPLICATION_AUDIO, falling back to the legacy
+  mono 32 kbps VOIP shape when either peer does not advertise stereo.
 - **Hardware encoder cold-start priming (macOS)** — a once-per-process minimal
   hardware VideoToolbox session created on a worker thread at transport setup so
   the ~337 ms one-time encoder-subsystem cold start overlaps connection setup
@@ -71,3 +87,11 @@ The fork extends upstream minirtc in four independent areas:
 | `src/media/video/scale/cvpixelbuffer_scaler.h` | GPU-native CVPixelBuffer scaler interface. |
 | `src/media/video/scale/cvpixelbuffer_scaler.mm` | GPU-native CVPixelBuffer scaler implementation. |
 | `src/transport/encoder_throughput_ceiling.h` | Rung-granular encoder-throughput ceiling state with re-probe backoff. |
+| `src/media/video/playout/video_playout_buffer.cpp` | Adaptive video playout (jitter) buffer implementation (D4). |
+| `src/media/video/playout/video_playout_buffer.h` | Adaptive video playout buffer interface. |
+| `src/media/video/playout/video_playout_buffer_test.cpp` | Deterministic unit test for the playout buffer. |
+| `src/transport/zero_hz_frame_detector.h` | Allocation-free static-frame detector for 0 Hz screenshare (D5). |
+| `tests/zero_hz_detector_test.cpp` | Unit test for the 0 Hz detector. |
+| `tests/rtx_suppression_test.cpp` | Unit test for loss-aware RTX suppression (D3A). |
+| `tests/fec_curve_test.cpp` | Unit test for the continuous FEC protection curve (D3B). |
+| `tests/fir_throttle_test.cpp` | Unit test for the FIR minimum-interval throttle (D3C). |

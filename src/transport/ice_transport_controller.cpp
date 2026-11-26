@@ -3851,6 +3851,7 @@ void IceTransportController::PopulateVideoCodecStats(
   {
     std::shared_lock lock(stream_receivers_mutex_);
     int target_delay_ms = -1;
+    int audio_target_delay_ms = -1;
     for (const auto& [_, context] : stream_receivers_) {
       if (context && context->type == StreamType::kVideo && context->codec)
         decoders.push_back(context->codec);
@@ -3867,8 +3868,20 @@ void IceTransportController::PopulateVideoCodecStats(
                                 ? channel_delay
                                 : std::max(target_delay_ms, channel_delay);
       }
+      // The audio jitter buffer target delay is read the same way. It adapts
+      // within its 30-60 ms ceiling, so the max across streams is again the
+      // conservative report.
+      if (context && context->type == StreamType::kAudio &&
+          context->transceiver) {
+        const int audio_delay = context->transceiver->AudioPlayoutTargetDelayMs();
+        if (audio_delay >= 0)
+          audio_target_delay_ms = audio_target_delay_ms < 0
+                                      ? audio_delay
+                                      : std::max(audio_target_delay_ms, audio_delay);
+      }
     }
     stats.video_target_delay_ms = target_delay_ms;
+    stats.audio_target_delay_ms = audio_target_delay_ms;
   }
   const auto names = [](const auto& codecs, bool encoding) {
     std::set<std::string> unique;

@@ -82,4 +82,11 @@ int AudioChannelReceive::OnReceiveRtpPacket(const char* data, size_t size) {
 
   return 0;
 }
+
+int AudioChannelReceive::AudioPlayoutTargetDelayMs() const {
+  if (!rtp_audio_receiver_) return -1;
+  // TargetDelayMsForTesting is a thread-safe accessor (it takes the playout
+  // mutex); despite its name it is the correct production read here.
+  return rtp_audio_receiver_->TargetDelayMsForTesting();
+}
 }  // namespace minirtc

@@ -413,7 +413,7 @@ class IceTransportController
     ZeroHzFrameDetector zero_hz_detector;
     std::atomic<uint64_t> zero_hz_dropped_frame_total{0};
     std::atomic<uint64_t> zero_hz_heartbeat_frame_total{0};
-    int p95_encode_queue_delay_ms = 0;
+
 
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
     // Encode-path stage timings in microseconds, sampled over the same window

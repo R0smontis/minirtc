@@ -31,6 +31,10 @@ class AudioChannelReceive : public MediaChannel {
 
   int OnReceiveRtpPacket(const char *data, size_t size);
 
+  // Current audio playout (jitter buffer) target delay in ms, or -1 when the
+  // receiver does not exist yet.
+  int AudioPlayoutTargetDelayMs() const override;
+
   void OnSenderReport(const SenderReport &sender_report) {
     if (rtp_audio_receiver_) {
       rtp_audio_receiver_->OnSenderReport(sender_report);

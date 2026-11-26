@@ -48,6 +48,9 @@ class MediaChannel {
   virtual void SetVideoJitterBufferDisabled(bool disabled) {}
   // Current video playout target delay in ms, or -1 when unsupported/disabled.
   virtual int VideoPlayoutTargetDelayMs() const { return -1; }
+  // Current audio playout (jitter buffer) target delay in ms, or -1 when the
+  // channel has no audio playout buffer.
+  virtual int AudioPlayoutTargetDelayMs() const { return -1; }
   // Invoked on the serialized pacer queue after initialization.
   virtual void SetFecProtection(const FecProtectionConfig& config) {}
 
