@@ -111,6 +111,8 @@ class IceTransportController
     uint64_t frames_sent = 0;
     uint64_t frames_decoded = 0;
     int64_t creation_time_us = 0;
+    int64_t first_sent_time_us = 0;
+    int64_t first_decoded_time_us = 0;
     int64_t media_ready_time_us = 0;
     VideoCodecType codec_type = VideoCodecType::H264;
     int max_frame_rate = 0;
@@ -634,6 +636,11 @@ class IceTransportController
   // Monotonic microseconds of the first frame handoff to the encoder; feeds
   // the encode-to-wire latency in the first-frame-sent log.
   std::atomic<int64_t> first_encode_time_us_{0};
+  // Monotonic microseconds of the first frame actually sent / decoded; the
+  // summary average fps is anchored here so connect-time setup latency does
+  // not dilute the steady-state rate.
+  std::atomic<int64_t> first_sent_time_us_{0};
+  std::atomic<int64_t> first_decoded_time_us_{0};
   std::atomic<uint64_t> frames_encoded_total_{0};
   std::atomic<uint64_t> frames_sent_total_{0};
   std::atomic<uint64_t> frames_decoded_total_{0};

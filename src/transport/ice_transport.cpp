@@ -955,11 +955,20 @@ int IceTransport::DestroyIceTransmission() {
             ? (now_us - stats.media_ready_time_us) / 1000
             : -1;
     const bool sender_role = stats.frames_encoded > 0;
-    const uint64_t role_frames =
-        sender_role ? stats.frames_encoded : stats.frames_decoded;
-    const double avg_fps = duration_ms > 0
-                               ? static_cast<double>(role_frames) * 1000.0 /
-                                     static_cast<double>(duration_ms)
+    // Average fps is anchored at the first frame of the role, not at
+    // controller creation: connect-time negotiation and capture startup are
+    // not frame time, and counting them would dilute the steady-state rate
+    // the summary exists to measure. Falls back to the full duration when no
+    // frame ever flowed (rate zero either way).
+    const int64_t first_frame_us =
+        sender_role ? stats.first_sent_time_us : stats.first_decoded_time_us;
+    const uint64_t fps_frames =
+        sender_role ? stats.frames_sent : stats.frames_decoded;
+    const int64_t fps_window_ms =
+        first_frame_us != 0 ? (now_us - first_frame_us) / 1000 : duration_ms;
+    const double avg_fps = fps_window_ms > 0
+                               ? static_cast<double>(fps_frames) * 1000.0 /
+                                     static_cast<double>(fps_window_ms)
                                : 0.0;
     LOG_INFO(
         "Session summary: remote={} role={} duration_ms={} encoded={} "

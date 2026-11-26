@@ -340,7 +340,9 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
 
           if (packet->packet_type() == webrtc::RtpPacketMediaType::kVideo &&
               packet->is_first_packet_of_frame()) {
-            self->frames_sent_total_.fetch_add(1, std::memory_order_acq_rel);
+            if (self->frames_sent_total_.fetch_add(1, std::memory_order_acq_rel) == 0)
+              self->first_sent_time_us_.store(self->clock_->CurrentTimeUs(),
+                                              std::memory_order_release);
             if (!self->first_frame_sent_logged_.exchange(
                     true, std::memory_order_acq_rel)) {
               const int64_t first_encode_us =
@@ -2620,6 +2622,8 @@ IceTransportController::GetSessionFrameStats() const {
   stats.frames_sent = frames_sent_total_.load(std::memory_order_acquire);
   stats.frames_decoded = frames_decoded_total_.load(std::memory_order_acquire);
   stats.creation_time_us = creation_time_us_;
+  stats.first_sent_time_us = first_sent_time_us_.load(std::memory_order_acquire);
+  stats.first_decoded_time_us = first_decoded_time_us_.load(std::memory_order_acquire);
   stats.media_ready_time_us =
       media_ready_time_us_.load(std::memory_order_acquire);
   stats.codec_type = video_codec_type_;
@@ -2876,7 +2880,9 @@ void IceTransportController::OnReceiveCompleteFrame(
           auto stream_context = weak_context.lock();
           if (!decoded_frame || !stream_context) return;
           if (auto self = weak_self.lock()) {
-            self->frames_decoded_total_.fetch_add(1, std::memory_order_acq_rel);
+            if (self->frames_decoded_total_.fetch_add(1, std::memory_order_acq_rel) == 0)
+              self->first_decoded_time_us_.store(self->clock_->CurrentTimeUs(),
+                                                 std::memory_order_release);
             if (!self->first_frame_decoded_logged_.exchange(
                     true, std::memory_order_acq_rel)) {
               LOG_INFO(
