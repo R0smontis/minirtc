@@ -193,6 +193,32 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   // scaler itself allocates nothing until the first scaled frame.
   cv_pixel_buffer_scaler_ = CreateCVPixelBufferScaler();
 #endif
+
+#if defined(__APPLE__) && TARGET_OS_OSX
+  // Absorb the one-time hardware video-encoder cold start as early as possible
+  // — here, at controller setup, before any networking begins — rather
+  // than inside the first frame's encode task. The first hardware compression
+  // session a process creates spins up the VideoToolbox encoder subsystem at a
+  // measured cost of a few hundred milliseconds; every later session reuses the
+  // warm pipeline in under a millisecond, and that dominant cost is independent
+  // of codec and resolution, so priming with H264 covers H265 as well. Running
+  // it on a worker thread overlaps the spin-up with connection setup instead of
+  // serializing it into time-to-first-frame. A process-wide guard ensures it
+  // happens once no matter how many peers are created. The real per-stream
+  // encoder is still created lazily exactly as before; this only pre-warms the
+  // shared hardware pipeline. No admission, drop, pacing, or keyframe logic
+  // changes, and no persistent resource is allocated.
+  {
+    static std::once_flag prime_once;
+    std::call_once(prime_once, []() {
+      // Static storage keeps the async task joinable at shutdown instead of a
+      // detached thread; the task itself is fire-and-forget.
+      static auto prime_task = std::async(std::launch::async, []() {
+        VideoEncoderFactory::PrimeHardwareEncoder(true, VideoCodecType::H264);
+      });
+    });
+  }
+#endif
   task_queue_decode_ = std::make_shared<TaskQueueLockFree>("decode");
   task_queue_trans_fb_ =
       std::make_shared<TaskQueueLockFree>("transport feedback adapter");

@@ -27,6 +27,16 @@ class VideoToolboxEncoder : public MediaCodec {
 
 #if TARGET_OS_OSX
   static bool IsHardwareHevcSupported();
+  // Create, prepare, and immediately destroy a minimal hardware low-latency
+  // compression session of the given codec, purely to absorb the one-time
+  // VideoToolbox hardware-encoder cold start. The first hardware session in a
+  // process costs a few hundred milliseconds while the encoder subsystem
+  // spins up; every later session — at any resolution or bitrate — reuses the
+  // warm pipeline and costs under a millisecond. Running this once, ahead of
+  // the first real encode, keeps that cold start off the first-frame critical
+  // path. It allocates no persistent resource and fails silently: encoding is
+  // unaffected either way.
+  static void PrimeHardwareEncoder(VideoCodecType codec);
 #endif
 
   int Init(const MediaCodecConfig& config) override;

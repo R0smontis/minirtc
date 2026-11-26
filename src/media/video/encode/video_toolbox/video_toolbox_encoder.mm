@@ -1155,6 +1155,42 @@ bool VideoToolboxEncoder::IsHardwareHevcSupported() {
     return supported;
   }
 }
+
+void VideoToolboxEncoder::PrimeHardwareEncoder(VideoCodecType codec) {
+  if (codec != VideoCodecType::H264 && codec != VideoCodecType::H265) return;
+  @autoreleasepool {
+    // Mirror the exact specification the real encoder session is created with
+    // (hardware acceleration, plus low-latency rate control where available),
+    // because that combination is what forces the expensive one-time hardware
+    // pipeline spin-up. A bare software/default session does not warm it.
+    CFMutableDictionaryRef spec = CFDictionaryCreateMutable(
+        nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (!spec) return;
+    const CMVideoCodecType cm_codec =
+        codec == VideoCodecType::H265 ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
+    CFDictionarySetValue(
+        spec, codec == VideoCodecType::H265
+                  ? kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder
+                  : kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+        kCFBooleanTrue);
+    if (@available(macOS 11.3, *)) {
+      CFDictionarySetValue(spec, kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+                           kCFBooleanTrue);
+    }
+    VTCompressionSessionRef session = nullptr;
+    // The resolution is irrelevant to the cold start: the cost is the hardware
+    // subsystem initialization, not the per-session geometry. Use the smallest
+    // valid even dimensions so the prepare does minimal work.
+    OSStatus status = VTCompressionSessionCreate(nullptr, 320, 180, cm_codec, spec,
+                                                 nullptr, nullptr, nullptr, nullptr, &session);
+    if (status == noErr && session) {
+      VTCompressionSessionPrepareToEncodeFrames(session);
+      VTCompressionSessionInvalidate(session);
+      CFRelease(session);
+    }
+    CFRelease(spec);
+  }
+}
 #endif
 
 VideoToolboxEncoder::~VideoToolboxEncoder() = default;

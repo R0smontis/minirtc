@@ -219,4 +219,20 @@ bool VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
 #endif
 #endif
 }
+
+void VideoEncoderFactory::PrimeHardwareEncoder(bool hardware_acceleration,
+                                               VideoCodecType codec_type) {
+  if (!hardware_acceleration) return;
+#if defined(__APPLE__) && TARGET_OS_OSX
+  if (codec_type == VideoCodecType::H264 ||
+      codec_type == VideoCodecType::H265) {
+    VideoToolboxEncoder::PrimeHardwareEncoder(codec_type);
+  }
+#else
+  // Windows (NVENC/WMF) and other platforms initialize their hardware encoder
+  // without a comparable one-time process-wide cold start on the first-frame
+  // path, so there is nothing to prime. This workstream is macOS-only.
+  (void)codec_type;
+#endif
+}
 }  // namespace minirtc

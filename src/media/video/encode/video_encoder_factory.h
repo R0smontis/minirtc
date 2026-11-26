@@ -37,6 +37,16 @@ class VideoEncoderFactory {
 
   static bool CheckIsHardwareAccelerationSupported(VideoCodecType codec_type);
 
+  // Absorb the one-time hardware video-encoder cold start ahead of the first
+  // real encode. The first hardware compression session a process creates
+  // spins up the encoder subsystem at a cost of a few hundred milliseconds;
+  // every later session reuses the warm pipeline in under a millisecond.
+  // Calling this once, off the first-frame critical path, keeps that cost out
+  // of time-to-first-frame. It is a no-op on platforms without a primable
+  // hardware encoder and when hardware acceleration is off.
+  static void PrimeHardwareEncoder(bool hardware_acceleration,
+                                   VideoCodecType codec_type);
+
  private:
   static std::unique_ptr<MediaCodec> TryInitEncoder(
       std::unique_ptr<MediaCodec> encoder, const MediaCodecConfig& config);
