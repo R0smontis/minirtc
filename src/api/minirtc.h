@@ -626,7 +626,7 @@ typedef struct {
   MiniRtcOnReceiveEncodedVideo on_receive_encoded_video;
 
   /// Native P2P/direct-IP congestion-control starting estimate in bps.
-  /// Zero or values outside [300000, cap] use the default 2500000, where cap
+  /// Zero or values outside [300000, cap] use the default 8000000, where cap
   /// is the process network ceiling (80 Mbps since D2, env-overridable).
   /// INI mode reads [bandwidth] direct_start_bitrate_bps instead.
   int direct_start_bitrate_bps;

@@ -55,7 +55,15 @@ inline int MaxEncoderBitrateCap() {
 }
 
 struct StartingBitrates {
-  int direct_bps = 2'500'000;
+  // 8 Mbps with probing enabled is the measured-safe direct start on the
+  // Wave-2+3 stack: on a constrained 4 Mbps / 30 ms / 20 ms-jitter / 1%-loss
+  // WAN it matches or beats the retired 2.5 Mbps start on every aggregate
+  // metric (wan/D2_BITRATE_AB.md cell 3), because the estimate corrects
+  // within the first feedback rounds and the D4 playout buffer absorbs the
+  // transient — while a low start strands the opening seconds of a fast-LAN
+  // session at needlessly low quality. The relay start stays conservative:
+  // relay paths are the capacity-constrained ones by design.
+  int direct_bps = 8'000'000;
   int relay_bps = 1'500'000;
 
   static bool IsValid(int bps) {
