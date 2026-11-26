@@ -51,22 +51,39 @@ class EncoderThroughputCeiling {
   int Width() const { return width; }
   int Height() const { return height; }
   int Fps() const { return fps; }
+  // The largest output area still considered safe: probes at or below this
+  // area are not blocked by the ceiling. This is the rung below the failed
+  // size — the size the stream rolled back to (probe failure) or downgraded
+  // to (saturation downgrade) — not a fixed fraction of the failed size. A
+  // fixed fraction cannot separate the even-rounding variants of the failed
+  // rung (~epsilon smaller) from genuinely smaller adjacent rungs where the
+  // ladder step compresses at the floor or a quality cap; the rung below is
+  // the exact boundary in every case.
+  int64_t BaseArea() const { return base_area; }
   int64_t ReprobeMs() const { return reprobe_ms; }
   int ReprobeStep() const { return reprobe_step; }
 
   // Record ceiling evidence. Called when a probe fails or the encode path
-  // downgrades out of encoder saturation. Fresh evidence (no ceiling was
-  // set) arms the re-probe backoff at the shortest interval. Re-learning
-  // while a ceiling is already set updates the remembered size but leaves
-  // the backoff ladder alone: the ladder counts consecutive failed
-  // re-probes of the same hardware constraint, so replacing the evidence
-  // must not restart it — otherwise every failed re-probe would re-arm the
-  // shortest backoff and the cap would never be reached.
-  void Set(int w, int h, int encoded_fps, int64_t now_ms) {
+  // downgrades out of encoder saturation. `base_width`/`base_height` are the
+  // largest size still considered safe — the rung the stream rolled back to
+  // (probe failure) or downgraded to (saturation downgrade); pass 0,0 when
+  // unknown, which conservatively treats the failed size itself as the safe
+  // boundary. Fresh evidence (no ceiling was set) arms the re-probe backoff
+  // at the shortest interval. Re-learning while a ceiling is already set
+  // updates the remembered sizes but leaves the backoff ladder alone: the
+  // ladder counts consecutive failed re-probes of the same hardware
+  // constraint, so replacing the evidence must not restart it — otherwise
+  // every failed re-probe would re-arm the shortest backoff and the cap
+  // would never be reached.
+  void Set(int w, int h, int base_width, int base_height, int encoded_fps,
+           int64_t now_ms) {
     const bool fresh = width == 0;
     width = w;
     height = h;
     fps = encoded_fps;
+    base_area = base_width > 0 && base_height > 0
+                    ? static_cast<int64_t>(base_width) * base_height
+                    : static_cast<int64_t>(w) * h;
     if (fresh) {
       reprobe_step = 0;
       reprobe_ms = now_ms + kReprobeBaseMs;
@@ -80,6 +97,7 @@ class EncoderThroughputCeiling {
     width = 0;
     height = 0;
     fps = 0;
+    base_area = 0;
     reprobe_ms = 0;
     reprobe_step = 0;
   }
@@ -109,6 +127,8 @@ class EncoderThroughputCeiling {
   int width = 0;
   int height = 0;
   int fps = 0;
+  // Largest output area still considered safe; see BaseArea().
+  int64_t base_area = 0;
   // Absolute deadline for the next ceiling re-probe and the exponential
   // backoff ladder index. Zero deadline when no ceiling is set.
   int64_t reprobe_ms = 0;

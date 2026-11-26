@@ -217,26 +217,28 @@ public:
   // here so the backoff/gating contract can be unit tested without an ICE
   // transport.
 
-  // An upgrade-probe target is blocked by the ceiling when its area reaches
-  // or exceeds the remembered size. The comparison is rung-granular, not
-  // exactly area-granular: the even-sizing ladder produces a given rung with
-  // small rounding variation (the re-probe of the rung that just failed can
-  // come back a few pixels narrower, e.g. 1456x946 vs the remembered
-  // 1458x946). A strict target_area >= ceiling comparison then lets the
-  // re-probe slip just below the ceiling, bypass the backoff gate entirely,
-  // and re-fire on the short ordinary-upgrade cadence — a permanent
-  // undamped oscillation between the sustainable rung and the unreachable
-  // one. The ladder steps by a factor of ~1/0.88^2 ~= 1.29 in area, so one
-  // full rung below the ceiling sits near 0.775x its area. Treating anything
-  // at or above 7/8 of the ceiling area as the same rung buckets the rounding
-  // variants of the failed rung together while leaving the genuinely lower
-  // rung (~0.775x, below 0.875x) free to run.
+  // An upgrade-probe target is blocked by the ceiling when its area exceeds
+  // the largest size still considered safe — the rung below the failed size,
+  // remembered as the ceiling's base area. This boundary is exact, not a
+  // fixed fraction of the failed size: the even-sizing ladder produces a
+  // given rung with small rounding variation (the re-probe of the rung that
+  // just failed can come back a couple of pixels narrower, e.g. 1456x946 vs
+  // the remembered 1458x946), so a strict target_area >= ceiling comparison
+  // lets the re-probe slip just below the ceiling, bypass the backoff gate
+  // entirely, and re-fire on the short ordinary-upgrade cadence — the
+  // permanent undamped oscillation seen at 4K@144. A fixed-ratio threshold
+  // (e.g. 7/8 of the ceiling area) cannot fix that in general, because the
+  // ladder step is not a constant ratio: it compresses where the top rung is
+  // clamped at the source or a quality cap, and where the bottom rung is
+  // clamped at the smallest bitrate-limit size. At those compressed steps a
+  // fixed fraction either swallows the genuinely lower rung (blocking a size
+  // that is safe) or misses the step back up (letting the probe escape). The
+  // rung below the failed size is the exact boundary in every case: the
+  // failed rung and all its rounding variants exceed it, and every rung at or
+  // below it is free to run.
   static bool IsBlockedByEncoderThroughputCeiling(int64_t target_area,
-                                                  int ceiling_width,
-                                                  int ceiling_height) {
-    return ceiling_width > 0 &&
-           target_area * 8 >=
-               static_cast<int64_t>(ceiling_width) * ceiling_height * 7;
+                                                  int64_t ceiling_base_area) {
+    return ceiling_base_area > 0 && target_area > ceiling_base_area;
   }
 
   // A blocked target may still launch as a re-probe once the backoff deadline

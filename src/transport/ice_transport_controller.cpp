@@ -1947,12 +1947,16 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       const bool trial_was_at_or_above_ceiling =
           VideoAdaptationPolicy::IsBlockedByEncoderThroughputCeiling(
               static_cast<int64_t>(failed_width) * failed_height,
-              context->encoder_throughput_ceiling.Width(),
-              context->encoder_throughput_ceiling.Height());
+              context->encoder_throughput_ceiling.BaseArea());
       if ((probe_frame_rate_too_low || probe_backlogged) &&
           !insufficient_capture) {
-        context->encoder_throughput_ceiling.Set(failed_width, failed_height,
-                                             probe_frame_rate, now_ms);
+        // The rung rolled back to is the largest size still considered safe:
+        // it is exactly one rung below the failed trial, so the ceiling
+        // blocks anything above it (the failed rung and its rounding
+        // variants) while leaving this base free to run.
+        context->encoder_throughput_ceiling.Set(
+            failed_width, failed_height, rollback_width, rollback_height,
+            probe_frame_rate, now_ms);
         if (trial_was_at_or_above_ceiling) {
           // This trial was launched because the ceiling's re-probe backoff
           // expired (the throughput gate otherwise blocks targets at or above
@@ -2012,8 +2016,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       if (VideoAdaptationPolicy::IsBlockedByEncoderThroughputCeiling(
               static_cast<int64_t>(context->resolution_upgrade_probe_target_width) *
                   context->resolution_upgrade_probe_target_height,
-              context->encoder_throughput_ceiling.Width(),
-              context->encoder_throughput_ceiling.Height())) {
+              context->encoder_throughput_ceiling.BaseArea())) {
         LOG_INFO(
             "Encoder throughput ceiling cleared: channel={} was={}x{} "
             "sustained={}x{} fps={}",
@@ -2172,8 +2175,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     bool ceiling_reprobe = false;
     if (VideoAdaptationPolicy::IsBlockedByEncoderThroughputCeiling(
             static_cast<int64_t>(nw) * nh,
-            context->encoder_throughput_ceiling.Width(),
-            context->encoder_throughput_ceiling.Height())) {
+            context->encoder_throughput_ceiling.BaseArea())) {
       if (!VideoAdaptationPolicy::IsEncoderThroughputReprobeDue(
               now_ms, context->encoder_throughput_ceiling.ReprobeMs())) {
         return;
@@ -2311,7 +2313,10 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   if ((sustained_encode_backlog || startup_critical_encode_backlog ||
        sustained_high_encode_queue_drop) &&
       !capture_limited) {
-    context->encoder_throughput_ceiling.Set(bw, bh,
+    // The downgrade target is the size the stream is moving to because the
+    // larger one saturated: it is the largest size still considered safe, so
+    // it becomes the ceiling's blocking boundary.
+    context->encoder_throughput_ceiling.Set(bw, bh, nw, nh,
                                          context->measured_encoded_frame_rate,
                                          now_ms);
   }
