@@ -11,8 +11,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <utility>
 
+#include "minirtc.h"
 #include "video_resolution_limit.h"
 
 namespace minirtc {
@@ -208,6 +210,129 @@ public:
            IsBandwidthStartupGraceElapsed(now_ms, source_started_ms) &&
            now_ms >= last_resolution_change_ms &&
            now_ms - last_resolution_change_ms >= kBandwidthResolutionCooldownMs;
+  }
+
+  // ---- D6a: dynamic FPS-cap degradation ladder ----
+  //
+  // At high refresh rates (above 60 fps) the first degradation axis should be
+  // temporal, not spatial: halving the frame rate halves the encoder and
+  // bitrate load while keeping razor-sharp native resolution — exactly the
+  // tradeoff a screen share wants, because text legibility depends on pixels
+  // far more than on the difference between 144 and 96 fps. The ladder below
+  // is the pure, unit-testable policy; the transport owns the per-stream
+  // state machine that consumes it.
+  //
+  // The rungs deliberately skip 144->120->96 first (small temporal sacrifice
+  // for a large bitrate saving), then 60 as the universally smooth floor.
+  // 48 exists as a final pre-resolution rung for modes that are willing to
+  // trade still more smoothness for pixels (MaintainResolution / Balanced);
+  // MaintainFrameRate never goes below 60 because crossing that line is a
+  // spatial decision, not a temporal one.
+
+  // Step-down hysteresis/cooldown: after a cap transition the measurement
+  // window resets, so the cadence must not re-evaluate instantly. Step-down
+  // is cheap (immediate bitrate relief) but must not flap; step-up is
+  // expensive (it re-opens the throughput question) so it demands a longer
+  // healthy hold and a longer cooldown after the last transition.
+  static constexpr int64_t kFpsCapStepDownCooldownMs = 3000;
+  static constexpr int64_t kFpsCapStepUpHoldMs = 4000;
+  static constexpr int64_t kFpsCapStepUpCooldownMs = 8000;
+  // The proactive bandwidth_headroom trade (spend fps to keep resolution) must
+  // not fire while the initial bandwidth probe is still establishing the link's
+  // capacity: the estimate is artificially low then, so trading fps would lock
+  // in a low frame rate before native@full-fps has been attempted, and the
+  // cadence/encoder reconfiguration mid-ramp destabilizes the stream. Probe
+  // ramp completes in the first few seconds, so the trade stays frozen briefly.
+  static constexpr int64_t kFpsCapBandwidthTradeStartupFreezeMs = 4000;
+
+  // The intermediate ladder rungs below the configured cap. 0 terminates the
+  // walk (no further temporal step is available — resolution must adapt).
+  static int NextLowerFrameRateCap(int current_cap) {
+    if (current_cap > 120) return 120;
+    if (current_cap > 96) return 96;
+    if (current_cap > 60) return 60;
+    if (current_cap > 48) return 48;
+    return 0;
+  }
+
+  // Walk back up toward the configured cap one rung at a time. The caller
+  // passes the configured ceiling so the final step returns to the full
+  // configured rate (which may be 144, 120, or any tier) rather than stopping
+  // at the highest intermediate rung.
+  static int NextHigherFrameRateCap(int current_cap, int configured_cap) {
+    if (configured_cap <= current_cap) return 0;
+    if (current_cap < 60) {
+      // Below the 60 fps floor the first recovery step is back to 60.
+      return std::min(60, configured_cap);
+    }
+    if (current_cap < 96) {
+      return std::min(96, configured_cap);
+    }
+    if (current_cap < 120) {
+      return std::min(120, configured_cap);
+    }
+    // At or above 120 there is no intermediate rung left: return straight to
+    // the configured ceiling (e.g. 144).
+    return configured_cap;
+  }
+
+  // The lowest cap a degradation preference is allowed to reach purely on the
+  // temporal axis before resolution must take over. MaintainFrameRate treats
+  // 60 as hard floor: below 60 the sacrifice is no longer "high smooth fps"
+  // and resolution is the honest lever. Balanced and MaintainResolution
+  // accept 48 as the last temporal rung because their users already chose
+  // pixels over motion.
+  static int FrameRateCapFloor(MiniRtcVideoDegradationPreference pref) {
+    return pref == MiniRtcVideoDegradationPreference::MaintainFrameRate ? 60
+                                                                        : 48;
+  }
+
+  // Whether the session should exhaust the temporal ladder before touching
+  // spatial resolution. This is only meaningful for high-FPS sessions: at a
+  // 60 fps configuration there is no temporal headroom to sacrifice, so
+  // resolution adaptation behaves exactly as before.
+  static bool IsFpsCapLadderRelevant(int configured_fps) {
+    return configured_fps > 60;
+  }
+
+  // Whether a spatial downgrade should first step the FPS cap down instead.
+  // Conditions:
+  //  - high-FPS session (temporal headroom exists to sacrifice);
+  //  - not capture-limited: if the source itself is starved, lowering the cap
+  //    cannot create input frames and resolution adaptation is the only lever;
+  //  - a lower rung exists AND that rung still respects the preference floor
+  //    (MaintainFrameRate never steps below 60).
+  static bool ShouldStepDownFpsCapBeforeResolution(
+      int configured_fps, int current_cap,
+      MiniRtcVideoDegradationPreference pref, bool capture_limited) {
+    if (!IsFpsCapLadderRelevant(configured_fps)) return false;
+    if (capture_limited) return false;
+    const int next = NextLowerFrameRateCap(current_cap);
+    if (next == 0) return false;
+    return next >= FrameRateCapFloor(pref);
+  }
+
+  // Whether the cap may climb back one rung. Stepping up re-opens encoder
+  // throughput and network load, so it requires the stream to be measurably
+  // healthy (encoded rate at the current cap's upgrade bar) and is subject to
+  // the longer hold/cooldown enforced by the transport.
+  static bool ShouldStepUpFpsCap(int configured_fps, int current_cap) {
+    if (!IsFpsCapLadderRelevant(configured_fps)) return false;
+    return NextHigherFrameRateCap(current_cap, configured_fps) != 0;
+  }
+
+  // Env kill-switch resolution, kept as a pure function of the raw value so
+  // the exact parsing contract is unit-testable. Default on; MINIRTC_FPS_CAP_LADDER=0
+  // reverts to the static max_frame_rate behavior for exact A/B measurement.
+  static bool IsFpsCapLadderEnabled(const char* env_value) {
+    if (!env_value) return true;
+    return !(env_value[0] == '0' && env_value[1] == '\0');
+  }
+
+  // Read the process environment once. Kept separate so tests inject the raw
+  // string through IsFpsCapLadderEnabled without mutating the environment.
+  static bool IsFpsCapLadderEnabledFromEnv() {
+    return IsFpsCapLadderEnabled(std::getenv("MINIRTC_FPS_CAP_LADDER"));
   }
 
   // Encoder-throughput ceiling re-probe decisions. The ceiling is a learned

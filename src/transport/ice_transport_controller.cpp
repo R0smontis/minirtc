@@ -111,6 +111,8 @@ IceTransportController::IceTransportController(
   if (const char* v = std::getenv("MINIRTC_ZERO_HZ_SCREENSHARE")) {
     zero_hz_screenshare_enabled_ = !(v[0] == '0' && v[1] == '\0');
   }
+  fps_cap_ladder_enabled_ =
+      VideoAdaptationPolicy::IsFpsCapLadderEnabledFromEnv();
   SetPeriod(std::chrono::milliseconds(25));
   SetThreadName("IceTransportController");
 }
@@ -649,6 +651,9 @@ uint32_t IceTransportController::AddVideoSendChannel(
     context->name = channel_name;
     context->type = StreamType::kVideo;
     context->direction = StreamDirection::kSend;
+    // D6a: the per-stream FPS cap starts at the configured ceiling and is
+    // stepped down/up by the adaptation tick before resolution is touched.
+    context->current_fps_cap = media_config_.max_frame_rate;
   }
   if (!context->transceiver) {
     context->transceiver = std::make_shared<VideoChannelSend>(
@@ -949,8 +954,12 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
   }
 
   if (task_queue_encode_) {
+    // D6a: admit frames against the stream's current effective cap, which the
+    // adaptation tick may have stepped below the configured ceiling. When the
+    // ladder is disabled this resolves to the static max_frame_rate unchanged.
+    const int effective_fps_cap = EffectiveFrameRateCap(context);
     if (!video_frame_cadences_[channel_name].Accept(
-            clock_->CurrentTimeUs(), media_config_.max_frame_rate))
+            clock_->CurrentTimeUs(), effective_fps_cap))
       return 0;
     context->capture_input_frame_total.fetch_add(1,
                                                  std::memory_order_relaxed);
@@ -965,7 +974,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
                                             media_config_.min_bitrate, 0);
       }
       if (context->video_rate_control.DropFrame(
-              clock_->CurrentTimeUs(), media_config_.max_frame_rate,
+              clock_->CurrentTimeUs(), effective_fps_cap,
               keyframe_pending)) {
         return 0;
       }
@@ -1474,21 +1483,11 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       MiniRtcVideoDegradationPreference::MaintainResolution;
   const bool balanced = media_config_.video_degradation_preference ==
                         MiniRtcVideoDegradationPreference::Balanced;
-  const int minimum_frame_rate = VideoAdaptationPolicy::MinimumFrameRate(
-      media_config_.max_frame_rate, balanced);
-  const int minimum_upgrade_frame_rate =
-      VideoAdaptationPolicy::UpgradeFrameRate(media_config_.max_frame_rate,
-                                              balanced);
-  // Balanced output may intentionally coalesce 60 fps input into 30 fps.
-  // Judge queue pressure against that output budget, while retaining the
-  // separate absolute critical-delay limit below.
-  const int frame_budget_ms =
-      std::max(1, 1000 / std::max(1, balanced ? minimum_upgrade_frame_rate
-                                              : media_config_.max_frame_rate));
-  const int delay_threshold_ms =
-      maintain_frame_rate
-          ? std::max(2, frame_budget_ms / 3)
-          : (balanced ? std::max(4, frame_budget_ms / 2) : 8);
+  // NOTE: the frame-health thresholds (minimum_frame_rate,
+  // minimum_upgrade_frame_rate, frame_budget_ms) are computed a few lines
+  // below, immediately after the per-stream effective FPS cap is resolved —
+  // they must be relative to the cap the stream is actually running at, not
+  // the static configured ceiling (D6a).
   const bool balanced_screen_content =
       balanced &&
       media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent;
@@ -1507,6 +1506,31 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   if (it == stream_senders_.end() || !it->second) return;
   std::shared_ptr<StreamContext> context = it->second;
   if (context->video_settings_generation != settings_generation) return;
+  // D6a: judge frame health against the stream's current effective cap, not
+  // the configured ceiling. When the ladder has stepped the cap to (say) 60
+  // the encoder intentionally produces 60 fps; measuring that against a
+  // 120 fps floor would read as permanent encoder failure. When the ladder is
+  // disabled the effective cap is the configured rate, so behavior is
+  // unchanged from the static-cap baseline.
+  const int effective_fps_cap = EffectiveFrameRateCap(context);
+  // Frame-health thresholds relative to the cap the stream is running at.
+  // MinimumFrameRate/UpgradeFrameRate scale off the effective cap so a stream
+  // intentionally capped at 60 fps is judged healthy at 60, and the spatial
+  // frame budget reflects the frame size actually being produced.
+  const int minimum_frame_rate = VideoAdaptationPolicy::MinimumFrameRate(
+      effective_fps_cap, balanced);
+  const int minimum_upgrade_frame_rate =
+      VideoAdaptationPolicy::UpgradeFrameRate(effective_fps_cap, balanced);
+  // Balanced output may intentionally coalesce 60 fps input into 30 fps.
+  // Judge queue pressure against that output budget, while retaining the
+  // separate absolute critical-delay limit below.
+  const int frame_budget_ms =
+      std::max(1, 1000 / std::max(1, balanced ? minimum_upgrade_frame_rate
+                                              : effective_fps_cap));
+  const int delay_threshold_ms =
+      maintain_frame_rate
+          ? std::max(2, frame_budget_ms / 3)
+          : (balanced ? std::max(4, frame_budget_ms / 2) : 8);
   const int64_t now_ms = clock_->CurrentTimeMs();
   if (context->keyframe_resolution_recovery &&
       now_ms >= context->keyframe_resolution_recovery->expires_ms) {
@@ -1728,10 +1752,10 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   const bool encoded_frame_rate_persistently_low =
       !zero_hz_idle &&
       VideoAdaptationPolicy::IsEncodedFrameRatePersistentlyLow(
-          media_config_.max_frame_rate, context->encoded_frame_rate_windows,
+          effective_fps_cap, context->encoded_frame_rate_windows,
           context->encoded_frame_rate_valid_window_count, balanced);
   const auto frame_health = VideoAdaptationPolicy::EvaluateFrameHealth(
-      media_config_.max_frame_rate, encoded_frame_rate_persistently_low,
+      effective_fps_cap, encoded_frame_rate_persistently_low,
       context->frame_admission_metrics_ready,
       context->measured_capture_input_frame_rate,
       context->frame_admission_capture_samples,
@@ -1740,7 +1764,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   const bool capture_limited =
       !zero_hz_idle &&
       VideoAdaptationPolicy::IsCaptureLimited(
-          media_config_.max_frame_rate, context->frame_admission_metrics_ready,
+          effective_fps_cap, context->frame_admission_metrics_ready,
           context->measured_capture_input_frame_rate,
           context->measured_encoded_frame_rate, balanced);
   const bool startup_critical_encode_backlog_candidate =
@@ -1846,7 +1870,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       get_logger()->should_log(spdlog::level::debug)) {
     const size_t low_frame_rate_window_count =
         VideoAdaptationPolicy::CountLowFrameRateWindows(
-            media_config_.max_frame_rate,
+            effective_fps_cap,
             context->encoded_frame_rate_windows,
             context->encoded_frame_rate_valid_window_count, balanced);
     const int64_t since_ms = now_ms - kQueueDelayWindowMs;
@@ -2269,6 +2293,31 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
                                      sustained_high_pacer_rejection,
                                      sustained_high_encode_queue_drop));
 
+  // D6a: before any spatial downgrade, consume temporal headroom. The pressure
+  // evidence here is broader than the spatial trigger above — it also fires
+  // for the frame-health signals that only MaintainFrameRate turns into a
+  // spatial step — because sacrificing 144->96 or 120->60 preserves razor-sharp
+  // native resolution, which every mode wants before blurring pixels. The
+  // ladder is a no-op unless the session is high-FPS and the feature is on.
+  const bool fps_ladder_pressure =
+      startup_critical_encode_backlog || sustained_encode_backlog ||
+      VideoAdaptationPolicy::ShouldDowngradeForFrameHealth(
+          sustained_low_encoded_frame_rate, capture_limited,
+          sustained_high_pacer_rejection, sustained_high_encode_queue_drop);
+  const int cap_before_ladder = EffectiveFrameRateCap(context);
+  EvaluateFpsCapLadder(channel_name, context, capture_limited, zero_hz_idle,
+                       fps_ladder_pressure, now_ms);
+  const bool fps_cap_stepped_this_tick =
+      EffectiveFrameRateCap(context) != cap_before_ladder;
+  // If the ladder just absorbed the pressure temporally, do not also take a
+  // spatial step on the same evidence — the measurement window was reset and
+  // the next tick re-evaluates at the new cadence. A spatial downgrade that
+  // remains necessary still happens on a later tick once the cap has either
+  // reached its floor or proven insufficient.
+  if (fps_cap_stepped_this_tick &&
+      EffectiveFrameRateCap(context) < cap_before_ladder) {
+    return;
+  }
   // Upgrade
   if (!should_downgrade) {
     if (!context->target_width || !context->target_height) return;
@@ -2550,6 +2599,160 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   context->ResetEncoderQualityTracking();
   context->ResetEncodeQueueDelayTracking();
   context->post_upgrade_protection_until_ms = 0;
+}
+
+int IceTransportController::EffectiveFrameRateCap(
+    const std::shared_ptr<StreamContext>& context) const {
+  // 0 means the per-stream cap has not been initialized yet (a context that
+  // predates the ladder); fall back to the configured ceiling in that case.
+  // When the ladder is disabled the cap is pinned to the configured rate so
+  // behavior is bit-identical to the pre-ladder static cap.
+  if (!fps_cap_ladder_enabled_) return media_config_.max_frame_rate;
+  const int cap = context->current_fps_cap;
+  return cap > 0 ? cap : media_config_.max_frame_rate;
+}
+
+void IceTransportController::ApplyFpsCapTransition(
+    const std::string& channel_name,
+    const std::shared_ptr<StreamContext>& context, int new_cap,
+    const char* cause, int64_t now_ms) {
+  const int old_cap = EffectiveFrameRateCap(context);
+  if (new_cap <= 0 || new_cap == old_cap) return;
+  LOG_INFO("FPS cap step {}: {} -> {} (configured={}, cause={})",
+           new_cap < old_cap ? "down" : "up", old_cap, new_cap,
+           media_config_.max_frame_rate, cause);
+  context->current_fps_cap = new_cap;
+  context->fps_cap_last_transition_ms = now_ms;
+  context->fps_cap_healthy_since_ms = 0;
+  // Reset the encoded-frame-rate measurement window so samples collected at
+  // the previous cadence cannot be misread as a failure (or a false recovery)
+  // at the new one. Bitrate, resolution and keyframe state survive — only the
+  // rate statistics are cadence-dependent.
+  context->ResetEncodedFrameRateTracking();
+  // Push the new target rate to the encoder. This is best-effort and purely a
+  // hint — the cadence gate and rate-control dropper already enforce the cap on
+  // admission, so correctness never depends on it. It MUST NOT be called
+  // synchronously here: this runs under stream_senders_mutex_ (adaptation/CC
+  // thread) and a synchronous codec property setter can block on the codec's
+  // internal lock while EncodeFrame/Invalidate holds that lock waiting for the
+  // output callback, which itself needs stream_senders_mutex_ — an ABBA
+  // deadlock (the same hazard the encoding-speed-priority path serializes
+  // against by posting to the encode queue). Post it there instead, dropping
+  // the lock for the actual setter exactly like that path does.
+  if (context->codec && task_queue_encode_) {
+    std::weak_ptr<IceTransportController> weak_self = shared_from_this();
+    std::weak_ptr<StreamContext> weak_context = context;
+    std::weak_ptr<MediaCodec> weak_codec = context->codec;
+    task_queue_encode_->PostTask(
+        [weak_self, weak_context, weak_codec, channel_name, new_cap] {
+          auto self = weak_self.lock();
+          auto context = weak_context.lock();
+          auto codec = weak_codec.lock();
+          if (!self || !context || !codec) return;
+          std::unique_lock lock(self->stream_senders_mutex_);
+          const auto current = self->stream_senders_.find(channel_name);
+          if (!self->is_running_.load() ||
+              current == self->stream_senders_.end() ||
+              current->second != context || context->codec != codec)
+            return;
+          // Skip a stale setter if the cap has already moved past this one.
+          if (context->current_fps_cap != new_cap) return;
+          lock.unlock();
+          codec->SetTargetFrameRate(new_cap);
+        });
+  }
+  // The resolution adapter scales its required bitrate by sqrt(fps/30). Now
+  // that encoding runs at a lower cadence the spatial rung the same bitrate
+  // affords is larger — update the adapter so resolution adaptation does not
+  // needlessly downscale while we are already saving bits temporally.
+  if (resolution_adapter_) {
+    resolution_adapter_->SetPreferences(video_quality_, new_cap,
+                                        media_config_.video_degradation_preference);
+  }
+}
+
+void IceTransportController::EvaluateFpsCapLadder(
+    const std::string& channel_name,
+    const std::shared_ptr<StreamContext>& context, bool capture_limited,
+    bool zero_hz_idle, bool should_downgrade_for_health, int64_t now_ms) {
+  if (!fps_cap_ladder_enabled_) return;
+  const int configured = media_config_.max_frame_rate;
+  if (!VideoAdaptationPolicy::IsFpsCapLadderRelevant(configured)) return;
+  const auto pref = media_config_.video_degradation_preference;
+  const int cap = EffectiveFrameRateCap(context);
+
+  // 0 Hz interaction: a static screen produces almost no frames, so the
+  // encoded-rate measurements are meaningless for capacity. Never step the
+  // cap while idle; the wake transition already resets rate tracking and the
+  // cap resumes evaluating once real content flows.
+  if (zero_hz_idle) return;
+
+  const bool stepdown_cooled =
+      context->fps_cap_last_transition_ms == 0 ||
+      now_ms - context->fps_cap_last_transition_ms >=
+          VideoAdaptationPolicy::kFpsCapStepDownCooldownMs;
+
+  // Step down: the same pressure evidence that would otherwise trigger a
+  // spatial downgrade first consumes temporal headroom. This is strictly
+  // preferred for high-FPS screen content because it preserves native pixels.
+  if (should_downgrade_for_health && stepdown_cooled &&
+      VideoAdaptationPolicy::ShouldStepDownFpsCapBeforeResolution(
+          configured, cap, pref, capture_limited)) {
+    const int next = VideoAdaptationPolicy::NextLowerFrameRateCap(cap);
+    ApplyFpsCapTransition(channel_name, context, next, "frame_health", now_ms);
+    return;
+  }
+
+  // Step up: only when the stream is measurably healthy at the current cap,
+  // the preference ladder has headroom above, and both the longer hold and
+  // the longer cooldown have elapsed. Healthy means the measured encoded rate
+  // reaches the upgrade bar for the *current* cap (we are comfortably
+  // sustaining everything we are allowed to send).
+  const int upgrade_bar = VideoAdaptationPolicy::UpgradeFrameRate(cap, false);
+  const bool healthy_now = context->encoded_frame_rate_ready &&
+                           context->measured_encoded_frame_rate >= upgrade_bar;
+  if (healthy_now) {
+    if (context->fps_cap_healthy_since_ms == 0) {
+      context->fps_cap_healthy_since_ms = now_ms;
+    }
+  } else {
+    context->fps_cap_healthy_since_ms = 0;
+  }
+
+  const bool stepup_cooled =
+      context->fps_cap_last_transition_ms == 0 ||
+      now_ms - context->fps_cap_last_transition_ms >=
+          VideoAdaptationPolicy::kFpsCapStepUpCooldownMs;
+  const bool stepup_held =
+      context->fps_cap_healthy_since_ms > 0 &&
+      now_ms - context->fps_cap_healthy_since_ms >=
+          VideoAdaptationPolicy::kFpsCapStepUpHoldMs;
+  const bool not_blocked = now_ms >= context->fps_cap_stepup_ineligible_until_ms;
+
+  // Anti-oscillation guard: encoded-rate health is measured at the encoder,
+  // which the network does not limit, so a capped stream almost always reads
+  // healthy and would step straight back up — only for the bandwidth ceiling
+  // to force it down again (an observed 48<->60 ping-pong). Resolution is the
+  // priority in every mode, so only recover the cap once the spatial size has
+  // itself recovered to native: while bandwidth still holds the resolution
+  // below the source, a higher cap would just re-tighten the same ceiling and
+  // cost pixels. Once native is restored the bandwidth constraint is no longer
+  // the binding one and a healthy cadence genuinely means temporal headroom.
+  const int64_t source_area =
+      static_cast<int64_t>(context->source_width) * context->source_height;
+  const int64_t current_area =
+      static_cast<int64_t>(context->target_width.value_or(context->source_width)) *
+      context->target_height.value_or(context->source_height);
+  const bool resolution_at_native =
+      source_area <= 0 || current_area >= source_area;
+  if (!should_downgrade_for_health && healthy_now && stepup_held &&
+      stepup_cooled && not_blocked && !capture_limited &&
+      resolution_at_native &&
+      VideoAdaptationPolicy::ShouldStepUpFpsCap(configured, cap)) {
+    const int next =
+        VideoAdaptationPolicy::NextHigherFrameRateCap(cap, configured);
+    ApplyFpsCapTransition(channel_name, context, next, "recovered", now_ms);
+  }
 }
 
 void IceTransportController::FullIntraRequest() {
@@ -3744,6 +3947,13 @@ int IceTransportController::UpdateVideoSettings(
       }
       ++context->video_settings_generation;
       context->video_rate_control.Reset();
+      // D6a: a renegotiated frame rate is a fresh ladder ceiling. Reset the
+      // per-stream cap to the new configured rate and clear the transition
+      // bookkeeping so the ladder re-evaluates cleanly from the top.
+      context->current_fps_cap = frame_rate;
+      context->fps_cap_last_transition_ms = 0;
+      context->fps_cap_healthy_since_ms = 0;
+      context->fps_cap_stepup_ineligible_until_ms = 0;
       context->encoding_speed_priority_enabled =
           prepared.speed_priority;
       context->encoding_speed_priority_update_generation.reset();
@@ -3954,6 +4164,13 @@ std::shared_ptr<MediaCodec> IceTransportController::CreateVideoCodec(
   if (!is_running_.load()) return nullptr;
   context->codec = codec;
   context->encoding_speed_priority_enabled = speed_priority;
+  // D6a: a freshly created encoder must honor the stream's current effective
+  // cap, not the configured ceiling it was initialized with — the cap may
+  // already have been stepped down before this encoder existed. Best-effort
+  // hint; encoders without a dynamic rate target simply ignore it.
+  if (sending && fps_cap_ladder_enabled_) {
+    codec->SetTargetFrameRate(EffectiveFrameRateCap(context));
+  }
   return codec;
 }
 
@@ -4398,6 +4615,53 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
                   &target_width, &target_height) != 0) {
             continue;
           }
+          // D6a proactive trade: when the offered bitrate cannot sustain the
+          // native resolution at the current FPS cap, the ladder prefers to
+          // spend temporal headroom before pixels. Step the cap down one rung
+          // (paced by the step-down cooldown) and recompute the mapped size at
+          // the lower coefficient — the same bandwidth then affords a larger
+          // picture. Without this the proactive mapper would lock in a low
+          // resolution at full frame rate and the reactive pressure signals
+          // would never fire, so the ladder could never engage.
+          // Do not trade fps for resolution during initial fast recovery: the
+          // bandwidth probe is still climbing, so the instantaneous estimate is
+          // artificially low and stepping the cap down now would lock in a low
+          // frame rate before native@full-fps has even been attempted (and the
+          // cadence/encoder reconfiguration mid-ramp destabilizes the stream).
+          const bool in_initial_fast_recovery =
+              context->initial_resolution_recovery &&
+              context->source_resolution_initialized_ms > 0 &&
+              now_ms - context->source_resolution_initialized_ms <=
+                  VideoAdaptationPolicy::kFpsCapBandwidthTradeStartupFreezeMs;
+          if (!in_initial_fast_recovery &&
+              fps_cap_ladder_enabled_ &&
+              VideoAdaptationPolicy::IsFpsCapLadderRelevant(
+                  media_config_.max_frame_rate) &&
+              !context->zero_hz_detector.idle() &&
+              target_width > 0 && target_height > 0 &&
+              static_cast<int64_t>(target_width) * target_height <
+                  static_cast<int64_t>(source_width) * source_height &&
+              VideoAdaptationPolicy::ShouldStepDownFpsCapBeforeResolution(
+                  media_config_.max_frame_rate, EffectiveFrameRateCap(context),
+                  media_config_.video_degradation_preference,
+                  /*capture_limited=*/false)) {
+            const bool cap_cooled =
+                context->fps_cap_last_transition_ms == 0 ||
+                now_ms - context->fps_cap_last_transition_ms >=
+                    VideoAdaptationPolicy::kFpsCapStepDownCooldownMs;
+            if (cap_cooled) {
+              ApplyFpsCapTransition(
+                  channel_name, context,
+                  VideoAdaptationPolicy::NextLowerFrameRateCap(
+                      EffectiveFrameRateCap(context)),
+                  "bandwidth_headroom", now_ms);
+              if (resolution_adapter_->GetResolution(
+                      sub_target_bitrate, source_width, source_height,
+                      &target_width, &target_height) != 0) {
+                continue;
+              }
+            }
+          }
           // Do not apply a bandwidth downgrade while static-content entry is
           // being confirmed. This avoids a downgrade immediately followed by
           // a quality restoration and a forced key frame.
@@ -4623,6 +4887,37 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
                   now_ms, context->source_resolution_initialized_ms,
                   context->last_resolution_change_ms, current_area,
                   target_area)) {
+            // D6a: the bitrate the network offers no longer sustains the current
+            // resolution at the current FPS cap. Before spending pixels, spend
+            // temporal headroom: stepping the cap down lowers the bitrate the
+            // resolution needs (the adapter scales its coefficient by
+            // sqrt(fps/30)), so the same bandwidth keeps the native resolution.
+            // Only when the ladder is exhausted does the spatial step below run.
+            if (fps_cap_ladder_enabled_ &&
+                VideoAdaptationPolicy::IsFpsCapLadderRelevant(
+                    media_config_.max_frame_rate) &&
+                !context->zero_hz_detector.idle() &&
+                VideoAdaptationPolicy::ShouldStepDownFpsCapBeforeResolution(
+                    media_config_.max_frame_rate, EffectiveFrameRateCap(context),
+                    media_config_.video_degradation_preference,
+                    /*capture_limited=*/false)) {
+              const bool cap_cooled =
+                  context->fps_cap_last_transition_ms == 0 ||
+                  now_ms - context->fps_cap_last_transition_ms >=
+                      VideoAdaptationPolicy::kFpsCapStepDownCooldownMs;
+              if (cap_cooled) {
+                ApplyFpsCapTransition(
+                    channel_name, context,
+                    VideoAdaptationPolicy::NextLowerFrameRateCap(
+                        EffectiveFrameRateCap(context)),
+                    "bandwidth", now_ms);
+                // The cap transition reset rate tracking and updated the
+                // adapter coefficient. Skip the spatial step this cycle; the
+                // next bandwidth evaluation recomputes the mapped resolution at
+                // the lower cadence and only downscales if still necessary.
+                continue;
+              }
+            }
             // Network estimates cap the spatial ladder but only move one rung
             // at a time. Frame admission and the bounded pacer protect latency
             // while the estimate is confirmed.

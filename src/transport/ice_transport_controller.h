@@ -413,6 +413,16 @@ class IceTransportController
     ZeroHzFrameDetector zero_hz_detector;
     std::atomic<uint64_t> zero_hz_dropped_frame_total{0};
     std::atomic<uint64_t> zero_hz_heartbeat_frame_total{0};
+    // D6a dynamic FPS-cap ladder: the per-stream effective cap, initialized to
+    // the configured max_frame_rate and stepped down/up by the adaptation tick
+    // before spatial resolution is touched. All access under the stream-senders
+    // lock. `fps_cap_last_transition_ms` backs the step cooldowns;
+    // `fps_cap_healthy_since_ms` is the start of the uninterrupted healthy
+    // stretch required before a step-up is allowed.
+    int current_fps_cap = 0;
+    int64_t fps_cap_last_transition_ms = 0;
+    int64_t fps_cap_healthy_since_ms = 0;
+    int64_t fps_cap_stepup_ineligible_until_ms = 0;
 
 
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
@@ -609,6 +619,22 @@ class IceTransportController
                      const EncodedFrame& encoded_frame,
                      uint64_t settings_generation);
 
+  // D6a dynamic FPS-cap ladder helpers. All require the stream-senders lock.
+  // EffectiveFrameRateCap resolves the cap a stream should run at right now:
+  // the per-stream ladder value when the feature is enabled, otherwise the
+  // static configured ceiling. ApplyFpsCapTransition moves the per-stream cap
+  // to a new rung, resets the frame-rate measurement window so stale samples
+  // do not double-step, pushes the new rate to the encoder, and logs the
+  // transition. EvaluateFpsCapLadder is the per-tick state machine driver.
+  int EffectiveFrameRateCap(const std::shared_ptr<StreamContext>& context) const;
+  void ApplyFpsCapTransition(const std::string& channel_name,
+                             const std::shared_ptr<StreamContext>& context,
+                             int new_cap, const char* cause, int64_t now_ms);
+  void EvaluateFpsCapLadder(const std::string& channel_name,
+                            const std::shared_ptr<StreamContext>& context,
+                            bool capture_limited, bool zero_hz_idle,
+                            bool should_downgrade_for_health, int64_t now_ms);
+
   std::map<std::string, std::shared_ptr<StreamContext>> stream_senders_;
   std::map<std::string, std::shared_ptr<StreamContext>> stream_receivers_;
   std::shared_mutex stream_senders_mutex_;
@@ -750,6 +776,11 @@ class IceTransportController
   // MINIRTC_ZERO_HZ_SCREENSHARE (default enabled; =0 kills it). The per-frame
   // gate additionally requires ScreenContent in media_config_.
   bool zero_hz_screenshare_enabled_ = true;
+  // D6a dynamic FPS-cap ladder master switch, resolved once at construction
+  // from MINIRTC_FPS_CAP_LADDER (default enabled; =0 reverts every stream to
+  // the static max_frame_rate cap for exact A/B measurement). When disabled
+  // the per-stream cap is pinned to the configured rate and never steps.
+  bool fps_cap_ladder_enabled_ = true;
   int64_t target_bitrate_ = 0;
   int64_t available_transport_bitrate_ = 0;
 
