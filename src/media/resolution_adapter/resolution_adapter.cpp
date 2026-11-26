@@ -63,28 +63,28 @@ constexpr float kUpscaleStep = 1.0f / kDownscaleStep;
 int64_t ClampI64(int64_t value, int64_t min_v, int64_t max_v);
 
 // Maximum aspect-ratio distortion the ladder may introduce when snapping a
-// strict-aspect size onto the hardware encoder's fast alignment grid. The
-// fast path requires height % 16 == 0 (measured: VideoToolbox HEVC on Apple
-// silicon encodes aligned sizes 1.5-2.5x faster than unaligned ones of the
-// same pixel count, because the CTU pipeline stalls on partial rows). 1%
-// distortion is below the visible threshold for desktop content and small
-// enough that no client-side aspect correction is needed.
+// strict-aspect size onto an aligned height grid. 1% distortion is below the
+// visible threshold for desktop content and small enough that no client-side
+// aspect correction is needed.
 constexpr double kMaxAspectError = 0.01;
 
-// Hardware alignment grid for the fast encode path. Widths in practice are
-// always even and the horizontal direction does not show the partial-row
-// penalty, so only the vertical dimension is aligned here.
+// Height alignment grid for ladder rungs. Widths in practice are always even,
+// so only the vertical dimension is aligned here.
 constexpr int kEncodeAlignH = 16;
 
-// Aspect-preserving resize onto the encoder's fast alignment grid. Given a
-// target pixel area, find even (w, h) with h % kEncodeAlignH == 0 minimizing
-// aspect error against the source, preferring the largest area not exceeding
-// the target. Returns false when no aligned size within kMaxAspectError fits
-// the [min_area, max_area] window; the caller then falls back to even-only
-// sizing. Rationale: strict-gcd sizing collapses to just k=2 and k=4 rungs
-// for sources like 3024x1964 (756:491 units), so the ladder physically could
-// not stop at any intermediate size; this function unlocks the intermediate
-// ladder while also landing on the encoder's fast alignment.
+// Aspect-preserving resize onto the aligned height grid. Given a target pixel
+// area, find even (w, h) with h % kEncodeAlignH == 0 minimizing aspect error
+// against the source, preferring the area closest to the adaptation target
+// (which may exceed it). Strictness of the lower/higher step is NOT decided
+// here: the callers pass a [min_area, max_area] window already bounded at
+// current_area - 1 (GetNextLowerResolution) or current_area + 1
+// (GetNextHigherResolution), so the result is strictly below/above the current
+// size regardless of which candidate within the window is closest to the
+// target. Returns false when no aligned size within kMaxAspectError fits the
+// window; the caller then falls back to strict then even-only sizing.
+// Rationale: strict-gcd sizing collapses to just k=2 and k=4 rungs for sources
+// like 3024x1964 (756:491 units), so the ladder physically could not stop at
+// any intermediate size; this function unlocks the intermediate ladder.
 bool BuildAlignedAspectResolution(int src_w, int src_h, int64_t target_area,
                                   int64_t min_area, int64_t max_area,
                                   int* out_w, int* out_h) {
