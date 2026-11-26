@@ -1453,15 +1453,31 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   const bool fast_recovery = initial_fast_recovery || late_native_recovery ||
                              keyframe_recovery ||
                              context->resolution_upgrade_probe_fast;
-  const int kFrameRateWindowMs = fast_recovery ? 500 : 1000;
-  const int kFrameRateHealthyDurationMs = fast_recovery ? 500 : 2000;
+  // The probe cadence — measurement window, cooldown and protection — is keyed
+  // off the initial recovery *window* rather than the blind-jump flag. A failed
+  // optimistic jump clears `initial_resolution_recovery` to stop the blind
+  // re-jump, but the throughput ceiling already blocks the failed size, so the
+  // recovery afterwards is a careful climb inside the legal interval, not a
+  // leap. That climb must still be quick: the whole point of the fast-recovery
+  // window is that bandwidth is already confirmed, so each one-rung trial is
+  // cheap and almost always succeeds. Using the slow steady-state cooldown
+  // here would stretch the climb over tens of seconds for no additional
+  // safety — the small steps, not the long waits, are what keep the trials
+  // from failing.
+  const bool fast_cadence =
+      fast_recovery ||
+      (media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent &&
+       context->source_resolution_initialized_ms > 0 &&
+       now_ms - context->source_resolution_initialized_ms <= 30000);
+  const int kFrameRateWindowMs = fast_cadence ? 500 : 1000;
+  const int kFrameRateHealthyDurationMs = fast_cadence ? 500 : 2000;
   const int kUpgradeProbeMinDurationMs =
       context->resolution_upgrade_probe_fast ? 1000 : 2000;
   // A completed trial already observes output at the new size.
   const int kPostUpgradeProtectionMs =
-      fast_recovery ? 200 : (balanced_screen_content ? 1000 : 2000);
+      fast_cadence ? 200 : (balanced_screen_content ? 1000 : 2000);
   const int upgrade_cooldown_ms =
-      fast_recovery ? 200 : (balanced_screen_content ? 1000 : 3000);
+      fast_cadence ? 200 : (balanced_screen_content ? 1000 : 3000);
   context->last_encoder_quality_stats = encoded_frame.QualityStats();
   if (context->last_encoder_quality_stats.HasQp()) {
     const float normalized_qp = std::clamp(
@@ -2267,10 +2283,18 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         step_h = up.second;
       }
       if (rung_count > 0) {
-        const int mid = (rung_count - 1) / 2;
-        if (rung_w[mid] * rung_h[mid] > nw * nh) {
-          nw = rung_w[mid];
-          nh = rung_h[mid];
+        // Probe the lowest rung inside the interval, not its midpoint. A probe
+        // that fails costs a second of degraded frame rate at the trial size,
+        // and after the initial fast-recovery jump has already spent the one
+        // failed trial the user tolerates, the recovery must not gamble on
+        // unsustainable sizes again. Stepping to the lowest unmeasured rung is
+        // the smallest trial that still makes progress, so it almost never
+        // fails; the fast probe cadence, not the jump size, is what makes the
+        // climb quick. The interval is still bounded by the ceiling base, so
+        // the failed size and everything above it stays blocked.
+        if (rung_w[0] * rung_h[0] > nw * nh) {
+          nw = rung_w[0];
+          nh = rung_h[0];
         }
       }
     }
