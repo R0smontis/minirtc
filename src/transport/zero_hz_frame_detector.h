@@ -1,0 +1,331 @@
+/*
+ * @Author: DI JUNKUN
+ * @Date: 2026-11-27
+ * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
+ */
+
+#ifndef _ZERO_HZ_FRAME_DETECTOR_H_
+#define _ZERO_HZ_FRAME_DETECTOR_H_
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+
+#include "minirtc.h"
+
+#if defined(__APPLE__) && TARGET_OS_OSX
+#include <CoreVideo/CoreVideo.h>
+#endif
+
+namespace minirtc {
+
+// Per-stream static-content suppression ("0 Hz screenshare"). Screensharing a
+// static desktop otherwise burns a constant 60-144 fps encode + multi-Mbps
+// transmit budget on pixel-identical frames. This detector hashes a sparse
+// strided sample grid of the NV12 planes (allocation-free, fixed cost
+// independent of resolution) and drives a three-state transmit cadence:
+//
+//   kArmed: frames encode normally. Consecutive identical frames count down
+//           toward idle entry (~1 second of wall-clock time).
+//   kIdle:  frames are dropped at admission (before any copy/allocation),
+//           except a heartbeat encode every heartbeat_ms (default 500 ms —
+//           comfortably inside the 1000 ms fec_last_active/active-stream
+//           windows so idle never trips FEC controller resets or bandwidth
+//           reallocation flapping) and except the first changed frame, which
+//           encodes IMMEDIATELY with zero added latency.
+//
+// Correctness notes:
+// - Sample grid coverage: with stride_x/stride_y at defaults (32/32), any
+//   changed pixel lying exactly on the grid is detected. A contiguous changed
+//   region of size S x T is guaranteed to contain a sample point when
+//   S >= stride_x or T >= stride_y. A 32x32 cursor or clock digit at 4K
+//   always intersects at least one sample row AND one sample column, so it
+//   is always detected. Smaller isolated changes (sub-stride specks) can be
+//   missed until the next heartbeat — bounded at 500 ms of staleness for
+//   visually negligible detail.
+// - The hash is order-sensitive FNV-1a over sample POSITION-folded values so
+//   pixel swaps within the grid also flip the signature.
+// - A hash collision (2^-64 per frame) repaints within one heartbeat anyway.
+class ZeroHzFrameDetector {
+ public:
+  enum class Verdict {
+    kDrop,       // identical frame while idle: suppress before any copy
+    kEncode,     // normal admission (changed, armed, heartbeat, or keyframe)
+    kHeartbeat,  // admitted idle keepalive — same encode path, tagged for logs
+  };
+
+  struct Config {
+    // Wall-clock time identical frames must persist before idle entry.
+    int64_t enter_ms = 1000;
+    // Idle keepalive cadence. Must stay comfortably below the 1000 ms
+    // fec_last_active_ms / active-stream windows in the controller.
+    int64_t heartbeat_ms = 500;
+    // Sample strides in pixels. 32/32 guarantees 32x32 cursor detection at
+    // any resolution; see coverage note above.
+    int stride_x = 32;
+    int stride_y = 32;
+    // Hashing the chroma plane doubles sample cost for a guard against
+    // chroma-only changes (rare in desktop content). Enabled by default:
+    // skipping it would miss pure color-flash changes.
+    bool hash_chroma = true;
+  };
+
+  static Config ConfigFromEnvironment() {
+    Config config;
+    if (const char* v = std::getenv("MINIRTC_ZERO_HZ_ENTER_MS")) {
+      const long parsed = std::atol(v);
+      if (parsed >= 100 && parsed <= 10000) config.enter_ms = parsed;
+    }
+    if (const char* v = std::getenv("MINIRTC_ZERO_HZ_HEARTBEAT_MS")) {
+      const long parsed = std::atol(v);
+      if (parsed >= 100 && parsed <= 900) config.heartbeat_ms = parsed;
+    }
+    if (const char* v = std::getenv("MINIRTC_ZERO_HZ_STRIDE_X")) {
+      const long parsed = std::atol(v);
+      if (parsed >= 8 && parsed <= 256) config.stride_x = parsed;
+    }
+    if (const char* v = std::getenv("MINIRTC_ZERO_HZ_STRIDE_Y")) {
+      const long parsed = std::atol(v);
+      if (parsed >= 8 && parsed <= 256) config.stride_y = parsed;
+    }
+    return config;
+  }
+
+  explicit ZeroHzFrameDetector(const Config& config) : config_(config) {}
+  ZeroHzFrameDetector() = default;
+
+  void Reset() {
+    state_ = State::kArmed;
+    prev_y_hash_ = 0;
+    prev_uv_hash_ = 0;
+    prev_width_ = 0;
+    prev_height_ = 0;
+    have_signature_ = false;
+    identical_since_ms_ = -1;
+    last_heartbeat_ms_ = -1;
+  }
+
+  bool idle() const { return state_ == State::kIdle; }
+
+  // Evaluate one incoming frame on the capture thread. `frame` is the CPU-side
+  // MiniRtcVideoFrame (packed NV12 in `data` when non-null); `native_frame` is
+  // the validated native descriptor or null. Exactly one of them must carry
+  // readable planes. now_ms is the controller clock. keyframe_pending forces
+  // kEncode regardless of content state so FIR/PLI responses are never
+  // suppressed — including while idle.
+  Verdict Evaluate(const MiniRtcVideoFrame* frame,
+                   const MiniRtcNativeVideoFrame* native_frame,
+                   int64_t now_ms, bool keyframe_pending) {
+    uint64_t y_hash = 0, uv_hash = 0;
+    uint32_t width = 0, height = 0;
+    const bool hashed = HashFrame(frame, native_frame, &y_hash, &uv_hash,
+                                  &width, &height);
+    if (!hashed) {
+      // Unhashable input (should not happen for validated frames): never
+      // suppress what we cannot verify.
+      return Verdict::kEncode;
+    }
+
+    if (keyframe_pending) {
+      // A keyframe is a full repaint: adopt the signature without changing
+      // cadence state. Idle persists across it — the keyframe IS this
+      // heartbeat interval's traffic.
+      Adopt(y_hash, uv_hash, width, height);
+      if (state_ == State::kIdle) last_heartbeat_ms_ = now_ms;
+      return Verdict::kEncode;
+    }
+
+    if (!have_signature_ || width != prev_width_ || height != prev_height_) {
+      // First frame or geometry change: always encode, restart the identity
+      // clock. A resolution change repaints everything regardless.
+      Adopt(y_hash, uv_hash, width, height);
+      state_ = State::kArmed;
+      identical_since_ms_ = now_ms;
+      last_heartbeat_ms_ = now_ms;
+      return Verdict::kEncode;
+    }
+
+    const bool changed =
+        y_hash != prev_y_hash_ ||
+        (config_.hash_chroma && uv_hash != prev_uv_hash_);
+
+    if (changed) {
+      // Instant wake: the first frame carrying changed pixels encodes on the
+      // spot — zero added frame latency. Re-arm the idle entry clock.
+      Adopt(y_hash, uv_hash, width, height);
+      state_ = State::kArmed;
+      identical_since_ms_ = now_ms;
+      return Verdict::kEncode;
+    }
+
+    // Identical frame.
+    if (identical_since_ms_ < 0) identical_since_ms_ = now_ms;
+    const int64_t identical_for_ms = now_ms - identical_since_ms_;
+
+    if (state_ == State::kArmed) {
+      if (identical_for_ms >= config_.enter_ms) {
+        state_ = State::kIdle;
+        last_heartbeat_ms_ = now_ms;
+        // This frame already encoded normally in kArmed terms; suppress it:
+        // the previously transmitted frame is pixel-identical, so nothing is
+        // lost visually, and the heartbeat cadence starts from now.
+        return Verdict::kDrop;
+      }
+      // Update the rolling signature baseline even while armed: content is
+      // static, the hash is the same, but keep the adopt symmetric/cheap.
+      Adopt(y_hash, uv_hash, width, height);
+      return Verdict::kEncode;
+    }
+
+    // kIdle.
+    if (last_heartbeat_ms_ < 0 ||
+        now_ms - last_heartbeat_ms_ >= config_.heartbeat_ms) {
+      last_heartbeat_ms_ = now_ms;
+      Adopt(y_hash, uv_hash, width, height);
+      return Verdict::kHeartbeat;
+    }
+    return Verdict::kDrop;
+  }
+
+  // Hash helpers exposed for benchmarking/testing. Sample count for a plane
+  // of the given dimensions at the configured strides.
+  size_t SampleCount(uint32_t width, uint32_t height) const {
+    if (width == 0 || height == 0) return 0;
+    const size_t cols =
+        (width + static_cast<uint32_t>(config_.stride_x) - 1) /
+        static_cast<uint32_t>(config_.stride_x);
+    const size_t rows =
+        (height + static_cast<uint32_t>(config_.stride_y) - 1) /
+        static_cast<uint32_t>(config_.stride_y);
+    return cols * rows;
+  }
+
+  // Order-sensitive FNV-1a over the strided sample grid of one plane.
+  // Allocation-free, fixed cost for fixed strides regardless of resolution.
+  static uint64_t HashPlaneStrided(const uint8_t* plane, uint32_t width,
+                                   uint32_t height, uint32_t row_stride,
+                                   int stride_x, int stride_y) {
+    if (!plane || width == 0 || height == 0 || row_stride < width) return 0;
+    uint64_t hash = 1469598103934665603ull;  // FNV offset basis
+    const uint32_t sx = static_cast<uint32_t>(std::max(1, stride_x));
+    const uint32_t sy = static_cast<uint32_t>(std::max(1, stride_y));
+    for (uint32_t y = 0; y < height; y += sy) {
+      const uint8_t* row = plane + static_cast<size_t>(y) * row_stride;
+      for (uint32_t x = 0; x < width; x += sx) {
+        // Fold position into the byte so transpositions within the grid also
+        // change the signature.
+        const uint8_t v = row[x] ^ static_cast<uint8_t>((x ^ y) & 0xFF);
+        hash ^= v;
+        hash *= 1099511628211ull;  // FNV prime
+      }
+    }
+    return hash;
+  }
+
+ private:
+  void Adopt(uint64_t y_hash, uint64_t uv_hash, uint32_t width,
+             uint32_t height) {
+    prev_y_hash_ = y_hash;
+    prev_uv_hash_ = uv_hash;
+    prev_width_ = width;
+    prev_height_ = height;
+    have_signature_ = true;
+  }
+
+  bool HashFrame(const MiniRtcVideoFrame* frame,
+                 const MiniRtcNativeVideoFrame* native_frame, uint64_t* y_hash,
+                 uint64_t* uv_hash, uint32_t* width, uint32_t* height) {
+    if (native_frame) {
+      switch (native_frame->type) {
+        case MiniRtcNativeVideoFrameCpuNv12: {
+          const auto& cpu = native_frame->payload.cpu_nv12;
+          *width = native_frame->width;
+          *height = native_frame->height;
+          *y_hash =
+              HashPlaneStrided(cpu.y_plane, *width, *height, cpu.y_stride,
+                               config_.stride_x, config_.stride_y);
+          *uv_hash = config_.hash_chroma
+                         ? HashPlaneStrided(cpu.uv_plane, *width, *height / 2,
+                                            cpu.uv_stride, config_.stride_x,
+                                            config_.stride_y)
+                         : 0;
+          return true;
+        }
+#if defined(__APPLE__) && TARGET_OS_OSX
+        case MiniRtcNativeVideoFrameCVPixelBuffer: {
+          CVPixelBufferRef pb = reinterpret_cast<CVPixelBufferRef>(
+              native_frame->payload.cv_pixel_buffer);
+          if (!pb) return false;
+          if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) !=
+              kCVReturnSuccess) {
+            return false;
+          }
+          const uint32_t w = native_frame->width;
+          const uint32_t h = native_frame->height;
+          const uint8_t* y_plane = static_cast<const uint8_t*>(
+              CVPixelBufferGetBaseAddressOfPlane(pb, 0));
+          const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+          const uint8_t* uv_plane = static_cast<const uint8_t*>(
+              CVPixelBufferGetBaseAddressOfPlane(pb, 1));
+          const size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+          bool ok = y_plane && y_stride >= w;
+          if (ok) {
+            *width = w;
+            *height = h;
+            *y_hash = HashPlaneStrided(y_plane, w, h,
+                                       static_cast<uint32_t>(y_stride),
+                                       config_.stride_x, config_.stride_y);
+            *uv_hash =
+                (config_.hash_chroma && uv_plane && uv_stride >= w)
+                    ? HashPlaneStrided(uv_plane, w, h / 2,
+                                       static_cast<uint32_t>(uv_stride),
+                                       config_.stride_x, config_.stride_y)
+                    : 0;
+          }
+          CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+          return ok;
+        }
+#endif
+        default:
+          return false;
+      }
+    }
+
+    // Packed CPU NV12 (tight strides).
+    if (!frame || !frame->data || frame->width == 0 || frame->height == 0) {
+      return false;
+    }
+    const uint32_t w = frame->width;
+    const uint32_t h = frame->height;
+    const size_t required = static_cast<size_t>(w) * h * 3 / 2;
+    if (frame->size < required) return false;
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(frame->data);
+    *width = w;
+    *height = h;
+    *y_hash = HashPlaneStrided(base, w, h, w, config_.stride_x,
+                               config_.stride_y);
+    *uv_hash = config_.hash_chroma
+                   ? HashPlaneStrided(base + static_cast<size_t>(w) * h, w,
+                                      h / 2, w, config_.stride_x,
+                                      config_.stride_y)
+                   : 0;
+    return true;
+  }
+
+  enum class State { kArmed, kIdle };
+
+  Config config_;
+  State state_ = State::kArmed;
+  uint64_t prev_y_hash_ = 0;
+  uint64_t prev_uv_hash_ = 0;
+  uint32_t prev_width_ = 0;
+  uint32_t prev_height_ = 0;
+  bool have_signature_ = false;
+  int64_t identical_since_ms_ = -1;
+  int64_t last_heartbeat_ms_ = -1;
+};
+
+}  // namespace minirtc
+
+#endif
