@@ -521,11 +521,21 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
 }
 
 void IceTransportController::Destroy() {
+  // Phase timings are logged once per teardown: session shutdown must stay
+  // inside the host's two-second SIGTERM budget, and a regression otherwise
+  // only shows up as a slow exit with no evidence of where it went.
+  const auto phase_start = clock_ ? clock_->CurrentTimeUs() : 0;
+  auto since_start = [&](const char* phase) {
+    if (!clock_ || phase_start == 0) return;
+    LOG_INFO("Destroy phase {}: {} ms", phase,
+             (clock_->CurrentTimeUs() - phase_start) / 1000);
+  };
   is_running_.store(false);
 
   if (paced_sender_) {
     paced_sender_->Shutdown();
   }
+  since_start("paced_sender");
 
   if (task_queue_cc_) {
     task_queue_cc_->Stop();
@@ -542,6 +552,7 @@ void IceTransportController::Destroy() {
   if (task_queue_trans_fb_) {
     task_queue_trans_fb_->Stop();
   }
+  since_start("task_queues");
 
   std::map<std::string, std::shared_ptr<StreamContext>> senders;
   std::map<std::string, std::shared_ptr<StreamContext>> receivers;
@@ -578,9 +589,12 @@ void IceTransportController::Destroy() {
   // of its encoder and destroy VideoToolbox from inside its own callback.
   senders.clear();
   receivers.clear();
+  since_start("transceivers");
   codecs.clear();
+  since_start("codecs");
 
   Stop();
+  since_start("stop");
 }
 
 uint32_t IceTransportController::AddVideoSendChannel(
