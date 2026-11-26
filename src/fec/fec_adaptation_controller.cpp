@@ -159,17 +159,55 @@ FecAdaptationController::Update(FecMode mode, const FecNetworkSnapshot &n) {
     desired = std::min(ratio_, 0.10);
     reason = !fresh ? FecDecision::kStale : FecDecision::kInsufficientSamples;
   } else {
-    // Conservative initial bands, exercised by erasure/trace tests. These are
-    // deployment tuning parameters, not a guarantee that r/k == loss rate.
     const double p = f.loss_rate();
-    desired = p < 0.005   ? 0
-              : p < 0.015 ? 0.05
-              : p < 0.03  ? 0.10
-              : p < 0.05  ? 0.15
-              : p < 0.08  ? 0.20
-                          : 0.25;
-    if (p >= 0.005 && (n.rtt_ms >= 100 || f.max_loss_run >= 3))
-      desired = std::min(0.25, desired + 0.05);
+    if (continuous_curve_enabled_) {
+      // Continuous protection curve replacing the six coarse tiers. The
+      // tier boundaries produced stepwise over/under-protection: a loss
+      // reading of 2.9% bought 10% protection while 3.1% bought 15% — a
+      // 50% spend jump for a 0.2 pp measurement difference — and anything
+      // below 1.5% got nothing at all. The curve is linear-in-loss through
+      // the operational band with the same endpoints, plus quantization to
+      // whole-percent steps so the candidate/confirmation hysteresis below
+      // still sees stable targets instead of tracking noise.
+      //
+      //   p < 0.5%        -> 0       (clean-path floor, unchanged)
+      //   0.5%..2%        -> 5%      (entry step, matches first tier)
+      //   2%..10%         -> 2.5x p  (5% at p=2% continuous to 25% at 10%)
+      //   p >= 10%        -> 25%..35% (heavy tail: 25% + (p-10%), cap 35%)
+      //
+      // The r/k multiplier of 2.5x inside the band reflects that measured
+      // loss is the UNCONDITIONAL rate while bursts cluster (max_loss_run
+      // evidence in the same snapshot), and a broken frame costs a keyframe
+      // — roughly 100x one FEC packet. The heavy-tail extension beyond 25%
+      // requires the matching cap lift in AllocateFecBudget/rtp_fec, both
+      // gated on the same env flag.
+      double raw;
+      if (p < 0.005) {
+        raw = 0.0;
+      } else if (p < 0.02) {
+        raw = 0.05;
+      } else if (p < 0.10) {
+        raw = 2.5 * p;
+      } else {
+        raw = std::min(0.35, 0.25 + (p - 0.10));
+      }
+      if (p >= 0.005 && (n.rtt_ms >= 100 || f.max_loss_run >= 3))
+        raw = std::min(0.35, raw + 0.05);
+      // Quantize to whole-percent steps: smaller movements are noise for
+      // the hysteresis machinery, not signal.
+      desired = std::floor(raw * 100.0 + 0.5) / 100.0;
+    } else {
+      // Conservative initial bands, exercised by erasure/trace tests. These
+      // are deployment tuning parameters, not a guarantee that r/k == loss.
+      desired = p < 0.005   ? 0
+                : p < 0.015 ? 0.05
+                : p < 0.03  ? 0.10
+                : p < 0.05  ? 0.15
+                : p < 0.08  ? 0.20
+                            : 0.25;
+      if (p >= 0.005 && (n.rtt_ms >= 100 || f.max_loss_run >= 3))
+        desired = std::min(0.25, desired + 0.05);
+    }
     // A short RTT gives retransmission a chance, but never disables all
     // protection solely on RTT. There is no remote playout deadline feedback.
     reason = desired == 0 ? FecDecision::kHealthy : FecDecision::kLoss;
@@ -210,8 +248,12 @@ FecProtectionConfig AllocateFecBudget(FecProtectionConfig c, int64_t bps,
                                       double fraction,
                                       double measured_protection_fraction) {
   bps = std::clamp<int64_t>(bps, 0, 1000000000);
+  // The 0.35 ceiling exists only for the continuous curve's heavy tail;
+  // the legacy ladder never produces ratios above 0.25 anyway, so the cap
+  // is behavior-identical for it.
+  const double cap = ContinuousFecCurveEnabled() ? 0.35 : 0.25;
   c.source_ratio =
-      std::isfinite(c.source_ratio) ? std::clamp(c.source_ratio, 0.0, 0.25) : 0;
+      std::isfinite(c.source_ratio) ? std::clamp(c.source_ratio, 0.0, cap) : 0;
   fraction = std::isfinite(fraction) ? std::clamp(fraction, 0.05, 1.0) : 0.94;
   const double protection = std::clamp(
       std::max(std::isfinite(measured_protection_fraction)

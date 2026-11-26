@@ -81,8 +81,10 @@ void RtpFecSender::Reset() {
 void RtpFecSender::SetProtection(const FecProtectionConfig& config, int64_t now_ms) {
   if (config.version < config_.version) return;
   auto next = config;
-  next.source_ratio = std::isfinite(next.source_ratio) ?
-      std::clamp(next.source_ratio, 0.0, 0.25) : 0;
+  next.source_ratio = std::isfinite(next.source_ratio)
+      ? std::clamp(next.source_ratio, 0.0,
+                   ContinuousFecCurveEnabled() ? 0.35 : 0.25)
+      : 0;
   next.recovery_window_ms = std::clamp<int64_t>(next.recovery_window_ms, 20, 150);
   if (config_.source_ratio > 0 && next.source_ratio < config_.source_ratio)
     credit_bytes_ *= next.source_ratio / config_.source_ratio;
@@ -166,8 +168,9 @@ FecSymbols RtpFecSender::Flush(uint32_t repair_ssrc, int64_t now_ms) {
     return packets;
   }
   const double ratio = std::min(config_.source_ratio, block_config_.source_ratio);
+  const double ratio_cap = ContinuousFecCurveEnabled() ? 0.35 : 0.25;
   const double block_ratio = keyframe_ && block_config_.keyframe_priority && ratio > 0
-                                 ? std::min(0.25, ratio + 0.05) : ratio;
+                                 ? std::min(ratio_cap, ratio + 0.05) : ratio;
   size_t repair_count =
       std::min({kFecMaxRepairs, size_t(std::ceil(pending.size() * block_ratio)),
                 size_t(credit_bytes_ / (wire_size + 64))});

@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 
 namespace minirtc {
@@ -85,6 +86,19 @@ struct FecProtectionConfig {
   FecDecision reason = FecDecision::kFixed;
 };
 
+// Single source of truth for the continuous-curve feature flag so the
+// controller, the budget allocation, and the wire encoder agree.
+// MINIRTC_FEC_CONTINUOUS=0 selects the legacy six-tier ladder and the
+// 0.25 protection cap; any other value (or unset) enables the continuous
+// curve and the 0.35 heavy-loss ceiling.
+inline bool ContinuousFecCurveEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("MINIRTC_FEC_CONTINUOUS");
+    return !(v && v[0] == '0' && v[1] == '\0');
+  }();
+  return enabled;
+}
+
 class FecAdaptationController {
 public:
   FecProtectionConfig Update(FecMode mode, const FecNetworkSnapshot &network);
@@ -97,6 +111,10 @@ private:
   int64_t congestion_until_ms_ = -1;
   uint64_t last_feedback_generation_ = 0, version_ = 0;
   int confirmation_count_ = 0;
+  // MINIRTC_FEC_CONTINUOUS (default 1, =0 selects the legacy tier ladder).
+  // Resolved once per controller instance; also consulted by the shared
+  // allocation cap logic through ContinuousFecCurveEnabled().
+  bool continuous_curve_enabled_ = ContinuousFecCurveEnabled();
   FecMode mode_ = FecMode::kAdaptive;
   FecProtectionConfig current_;
 };
