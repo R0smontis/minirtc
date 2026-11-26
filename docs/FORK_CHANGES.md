@@ -51,7 +51,7 @@ The fork extends upstream minirtc in three independent areas:
 | `src/transport/datachannel_transport.cpp` | Datachannel transport adjustments. |
 | `src/transport/ice_transport.cpp` | ICE transport adjustments. |
 | `src/transport/ice_transport.h` | Declarations for the above. |
-| `src/transport/ice_transport_controller.cpp` | Encode admission, per-cause counters, scaler integration. |
+| `src/transport/ice_transport_controller.cpp` | Encode admission, per-cause counters, scaler integration, encoder-throughput-ceiling recovery and resolution-upgrade probing. |
 | `src/transport/ice_transport_controller.h` | Declarations for the above. |
 | `xmake.lua` | Build wiring for scaler/jitter sources. |
 
@@ -63,3 +63,4 @@ The fork extends upstream minirtc in three independent areas:
 | `src/media/audio/jitter/audio_jitter_buffer.h` | Bounded audio jitter buffer interface. |
 | `src/media/video/scale/cvpixelbuffer_scaler.h` | GPU-native CVPixelBuffer scaler interface. |
 | `src/media/video/scale/cvpixelbuffer_scaler.mm` | GPU-native CVPixelBuffer scaler implementation. |
+| `src/transport/encoder_throughput_ceiling.h` | Rung-granular encoder-throughput ceiling state with re-probe backoff. |
