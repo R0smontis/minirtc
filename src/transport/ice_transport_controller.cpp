@@ -2296,11 +2296,24 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
           context->encoder_throughput_ceiling.ReprobeStep());
       ceiling_reprobe = true;
     }
+    // During the initial fast-recovery window the bandwidth ceiling is already
+    // confirmed — that is what makes the larger size the probe target at all.
+    // Requiring a further sustained-healthy ageing of the lower size on top of
+    // the first healthy measurement window adds no information in that case:
+    // the probe itself measures the encoder frame rate at the new size for a
+    // full second and rolls back cheaply if it collapses, so an optimistic
+    // trial costs little and a sound one saves the whole ageing delay. The
+    // measured healthy frame rate (the window that produced `healthy_since`)
+    // is still required — only the extra ageing is relaxed, and only for the
+    // initial recovery where the bandwidth confirmation is fresh. Steady-state
+    // probes keep the full sustained-healthy requirement.
+    const bool need_healthy_age = !initial_fast_recovery;
     if (!context->encoded_frame_rate_ready ||
         context->measured_encoded_frame_rate < minimum_upgrade_frame_rate ||
         context->encoded_frame_rate_healthy_since_ms == 0 ||
-        now_ms - context->encoded_frame_rate_healthy_since_ms <
-            kFrameRateHealthyDurationMs ||
+        (need_healthy_age &&
+         now_ms - context->encoded_frame_rate_healthy_since_ms <
+             kFrameRateHealthyDurationMs) ||
         context->normalized_qp_ewma > kMaxNormalizedQpForUpgrade ||
         now_ms < context->next_resolution_upgrade_probe_ms ||
         now_ms - context->last_resolution_change_ms < upgrade_cooldown_ms) {
