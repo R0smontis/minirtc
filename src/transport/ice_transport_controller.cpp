@@ -2236,68 +2236,6 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     if (nw * nh <= bw * bh) {
       return;
     }
-    // When the bandwidth-confirmed target sits above the remembered throughput
-    // ceiling, the trial the network would like is at or beyond the trial that
-    // already failed. The recovery must not re-run that failed size, nor climb
-    // the unmeasured interval one rung per cooldown. The ceiling base is the
-    // largest ladder rung still strictly below the failed size, so the legal
-    // interval is [base, ceiling base]: every rung in it is unmeasured, and
-    // probing just under the failed size is pointless because that size is
-    // almost certainly unsustainable too — it is one rounding step below a
-    // trial that already collapsed. Probe the geometric middle of the interval
-    // instead: a success halves the unknown region upward and a failure halves
-    // it downward, so the sustainable rung is bracketed in a logarithmic
-    // number of trials rather than linearly. Each trial still measures the
-    // encoder frame rate for about a second and rolls back to the base — the
-    // last size measured healthy — so a failed trial costs only its own
-    // duration of degraded output. The desire is keyed off the
-    // bandwidth-mapped target rather than the one-rung-up default so the
-    // interval is still searched after the initial fast-recovery window has
-    // expired; the keyframe and mapped caps above have already bounded the
-    // desire to what the network can carry.
-    const bool bandwidth_wants_above_ceiling =
-        context->mapped_target_width && context->mapped_target_height &&
-        VideoAdaptationPolicy::IsBlockedByEncoderThroughputCeiling(
-            static_cast<int64_t>(*context->mapped_target_width) *
-                *context->mapped_target_height,
-            context->encoder_throughput_ceiling.BaseArea());
-    if (resolution_adapter_ && bandwidth_wants_above_ceiling) {
-      const int64_t ceiling_base_area =
-          context->encoder_throughput_ceiling.BaseArea();
-      // Collect the ladder rungs inside (base, ceiling base].
-      int rung_w[64];
-      int rung_h[64];
-      int rung_count = 0;
-      int step_w = bw;
-      int step_h = bh;
-      for (int guard = 0; guard < 64; ++guard) {
-        const auto up = resolution_adapter_->GetNextHigherResolution(
-            step_w, step_h, context->source_width, context->source_height);
-        if (up.first <= 0 || up.second <= 0) break;
-        if (static_cast<int64_t>(up.first) * up.second > ceiling_base_area)
-          break;
-        rung_w[rung_count] = up.first;
-        rung_h[rung_count] = up.second;
-        ++rung_count;
-        step_w = up.first;
-        step_h = up.second;
-      }
-      if (rung_count > 0) {
-        // Probe the lowest rung inside the interval, not its midpoint. A probe
-        // that fails costs a second of degraded frame rate at the trial size,
-        // and after the initial fast-recovery jump has already spent the one
-        // failed trial the user tolerates, the recovery must not gamble on
-        // unsustainable sizes again. Stepping to the lowest unmeasured rung is
-        // the smallest trial that still makes progress, so it almost never
-        // fails; the fast probe cadence, not the jump size, is what makes the
-        // climb quick. The interval is still bounded by the ceiling base, so
-        // the failed size and everything above it stays blocked.
-        if (rung_w[0] * rung_h[0] > nw * nh) {
-          nw = rung_w[0];
-          nh = rung_h[0];
-        }
-      }
-    }
     // The encoder has already demonstrated it cannot sustain the configured
     // frame rate at or above the remembered size. Higher network bandwidth
     // does not change that hardware ceiling, so the trial is not repeated on
