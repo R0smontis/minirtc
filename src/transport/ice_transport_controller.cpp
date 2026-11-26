@@ -1048,10 +1048,9 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       context->keyframe_same_resolution_retry = false;
       context->keyframe_resolution_recovery.reset();
       // A new source geometry forms a different strict-aspect ladder, so the
-      // throughput learned on the previous one no longer applies.
-      context->encoder_throughput_limited_width = 0;
-      context->encoder_throughput_limited_height = 0;
-      context->encoder_throughput_limited_fps = 0;
+      // throughput learned on the previous one no longer applies. This also
+      // resets the re-probe backoff ladder.
+      context->encoder_throughput_ceiling.Clear();
       context->ResetPendingBandwidthMapping();
       context->ResetResolutionUpgradeProbe();
       context->ResetEncodedFrameRateTracking();
@@ -1130,6 +1129,10 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     const uint64_t settings_generation = context->video_settings_generation;
     // Clamp even the first frame and any stale adaptation target after a
     // display/viewport change. Scaling happens once, on the encode queue.
+    // FitVideoResolution already produces even dimensions that preserve the
+    // source aspect as exactly as even sizing allows, which is what the
+    // resolution ladder selects as well, so the clamped size is used
+    // directly with no further adjustment.
     const auto target_resolution = FitVideoResolution(
         source_width, source_height,
         context->target_width.value_or(source_width),
@@ -1457,8 +1460,20 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
             &budget_width, &budget_height) == 0 &&
         budget_width >= recovery.width && budget_height >= recovery.height;
   }
+  // The initial recovery jump is useful for every screen-content degradation
+  // preference, not just balanced. The first-frame keyframe budget pins the
+  // startup resolution to whatever the (low) start bitrate affords; on an
+  // unconstrained path the confirmed bandwidth ceiling rises to the native
+  // size within a few hundred milliseconds, long before the slow one-rung
+  // probe ladder (probe + cooldown ~= 5 s per rung) could climb there. The
+  // upgrade probe measures the encoder frame rate at the larger size and
+  // rolls back when it collapses, so jumping several rungs at once is no less
+  // safe than stepping one — the trial validates capacity either way. Gating
+  // this on balanced alone left frame-rate- and resolution-preferring sessions
+  // stuck at the startup rung for tens of seconds on fast paths.
   const bool initial_fast_recovery =
-      balanced_screen_content && context->initial_resolution_recovery &&
+      media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent &&
+      context->initial_resolution_recovery &&
       now_ms - context->source_resolution_initialized_ms <= 30000;
   // Native output skips scaling. Give it one direct trial even if bandwidth
   // confirmation arrives after the initial fast window or a smaller trial
@@ -1490,15 +1505,31 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   const bool fast_recovery = initial_fast_recovery || late_native_recovery ||
                              keyframe_recovery ||
                              context->resolution_upgrade_probe_fast;
-  const int kFrameRateWindowMs = fast_recovery ? 500 : 1000;
-  const int kFrameRateHealthyDurationMs = fast_recovery ? 500 : 2000;
+  // The probe cadence — measurement window, cooldown and protection — is keyed
+  // off the initial recovery *window* rather than the blind-jump flag. A failed
+  // optimistic jump clears `initial_resolution_recovery` to stop the blind
+  // re-jump, but the throughput ceiling already blocks the failed size, so the
+  // recovery afterwards is a careful climb inside the legal interval, not a
+  // leap. That climb must still be quick: the whole point of the fast-recovery
+  // window is that bandwidth is already confirmed, so each one-rung trial is
+  // cheap and almost always succeeds. Using the slow steady-state cooldown
+  // here would stretch the climb over tens of seconds for no additional
+  // safety — the small steps, not the long waits, are what keep the trials
+  // from failing.
+  const bool fast_cadence =
+      fast_recovery ||
+      (media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent &&
+       context->source_resolution_initialized_ms > 0 &&
+       now_ms - context->source_resolution_initialized_ms <= 30000);
+  const int kFrameRateWindowMs = fast_cadence ? 500 : 1000;
+  const int kFrameRateHealthyDurationMs = fast_cadence ? 500 : 2000;
   const int kUpgradeProbeMinDurationMs =
       context->resolution_upgrade_probe_fast ? 1000 : 2000;
   // A completed trial already observes output at the new size.
   const int kPostUpgradeProtectionMs =
-      fast_recovery ? 200 : (balanced_screen_content ? 1000 : 2000);
+      fast_cadence ? 200 : (balanced_screen_content ? 1000 : 2000);
   const int upgrade_cooldown_ms =
-      fast_recovery ? 200 : (balanced_screen_content ? 1000 : 3000);
+      fast_cadence ? 200 : (balanced_screen_content ? 1000 : 3000);
   context->last_encoder_quality_stats = encoded_frame.QualityStats();
   if (context->last_encoder_quality_stats.HasQp()) {
     const float normalized_qp = std::clamp(
@@ -1791,15 +1822,21 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   }
 #endif
   if (context->resolution_upgrade_probe_active &&
-      static_cast<int>(encoded_frame.EncodedWidth()) ==
-          context->resolution_upgrade_probe_target_width &&
-      static_cast<int>(encoded_frame.EncodedHeight()) ==
-          context->resolution_upgrade_probe_target_height) {
+      VideoAdaptationPolicy::IsProbeEncodedFrame(
+          context->source_width, context->source_height,
+          context->resolution_upgrade_probe_target_width,
+          context->resolution_upgrade_probe_target_height,
+          static_cast<int>(encoded_frame.EncodedWidth()),
+          static_cast<int>(encoded_frame.EncodedHeight()))) {
     if (context->resolution_upgrade_probe_measurement_started_ms == 0) {
       // Measure capture and output over the same interval, starting after the
       // encoder has applied the new size and produced its first key frame.
       context->resolution_upgrade_probe_measurement_started_ms = now_ms;
       context->resolution_upgrade_probe_capture_start = capture_input_total;
+      LOG_INFO(
+          "Resolution upgrade probe measurement started: channel={} "
+          "apply_latency_ms={}",
+          channel_name, now_ms - context->resolution_upgrade_probe_started_ms);
     } else {
       ++context->resolution_upgrade_probe_sample_count;
     }
@@ -1926,15 +1963,8 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
             ? capture_input_total -
                   context->resolution_upgrade_probe_capture_start
             : 0;
-    const int probe_frame_rate =
-        probe_duration_ms > 0
-            ? static_cast<int>(
-                  (static_cast<int64_t>(
-                       context->resolution_upgrade_probe_sample_count) *
-                       1000 +
-                   probe_duration_ms / 2) /
-                  probe_duration_ms)
-            : 0;
+    const int probe_frame_rate = VideoAdaptationPolicy::ProbeMeasuredFrameRate(
+        context->resolution_upgrade_probe_sample_count, probe_duration_ms);
     const bool probe_backlogged =
         sustained_severe_encode_backlog || sustained_critical_encode_backlog ||
         // A one-second trial finishes before the ordinary pressure sustain
@@ -1949,8 +1979,9 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         probe_capture_samples <
             VideoAdaptationPolicy::kMinimumPacerAdmissionSamples;
     const bool probe_frame_rate_too_low =
-        probe_duration_ms >= kUpgradeProbeMinDurationMs &&
-        !insufficient_capture && probe_frame_rate < minimum_upgrade_frame_rate;
+        VideoAdaptationPolicy::IsProbeFrameRateConclusivelyLow(
+            probe_duration_ms, insufficient_capture, probe_frame_rate,
+            minimum_upgrade_frame_rate);
     const bool probe_qp_too_high =
         probe_duration_ms >= kUpgradeProbeMinDurationMs &&
         context->normalized_qp_ewma >= 0.0f &&
@@ -1983,19 +2014,87 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
           context->p95_encode_queue_delay_ms,
           context->last_encoder_quality_stats.qp, failed_width, failed_height,
           rollback_width, rollback_height, backoff_ms);
+      // Roll back to the pre-probe base: the size the stream was just measured
+      // healthy at. Rolling back to the largest rung below the failed trial
+      // instead was rejected — for a multi-rung fast-recovery jump that rung
+      // can sit far above what the encoder sustains, so the stream lands in
+      // saturated territory and pays the saturation downgrade's walk down in
+      // degraded frame rate before it recovers. The failed trial incriminated
+      // only the size it ran at; the base below it is the last size with
+      // evidence. The throughput ceiling recorded below, not the rollback,
+      // carries the memory of how high the ladder may climb: it blocks the
+      // failed trial itself while leaving every skipped rung inside
+      // [base, ceiling base] free to be probed on their own evidence.
       context->target_width = rollback_width;
       context->target_height = rollback_height;
       // A probe that fails because the encoder cannot produce the configured
       // frame rate at the trial size has measured a hardware throughput
-      // ceiling, not a network condition. Remember it for the session so the
-      // same trial is not repeated on every backoff expiry; repeating it
-      // oscillates the output between the sustainable size and seconds of
-      // degraded frame rate at the unreachable one.
+      // ceiling, not a network condition. Remember it so the same trial is
+      // not repeated on every backoff expiry; repeating it oscillates the
+      // output between the sustainable size and seconds of degraded frame
+      // rate at the unreachable one. The ceiling is not permanent: a
+      // transient (thermal spike, a concurrent encode burst) can produce the
+      // same evidence, so the re-probe backoff re-examines it later.
+      const bool trial_was_at_or_above_ceiling =
+          VideoAdaptationPolicy::IsBlockedByEncoderThroughputCeiling(
+              static_cast<int64_t>(failed_width) * failed_height,
+              context->encoder_throughput_ceiling.BaseArea());
       if ((probe_frame_rate_too_low || probe_backlogged) &&
           !insufficient_capture) {
-        context->encoder_throughput_limited_width = failed_width;
-        context->encoder_throughput_limited_height = failed_height;
-        context->encoder_throughput_limited_fps = probe_frame_rate;
+        // The blocking boundary is the largest ladder rung strictly below the
+        // failed size. A failed trial only incriminates the size it ran at; it
+        // says nothing about the rungs below it that the trial skipped. When the
+        // probe stepped a single rung the rollback size is exactly one rung
+        // below the failed trial, but a fast-recovery jump can leap several
+        // rungs at once — recording the pre-jump startup rung as the safe
+        // boundary would pin the stream there, because every rung the jump
+        // skipped then sits above the ceiling base and is blocked from ordinary
+        // upgrade probes even though none of them was ever measured. The
+        // boundary must itself be a rung the upgrade ladder can step onto, or it
+        // can never be reached by probing: GetNextLower of the failed size is
+        // not that rung because the up and down ladders are not exact inverses
+        // (even rounding and the geometric area step differ), so
+        // GetNextLower(native) lands between two upward rungs and is never
+        // probed. Walking the upward ladder from the rollback size and taking
+        // the highest rung still strictly below the failed area yields a
+        // boundary that is reachable, strictly below the failed size (so the
+        // failed size and its rounding variants stay blocked), and leaves every
+        // skipped rung at or below it free to be probed on their own evidence.
+        int ceiling_base_width = rollback_width;
+        int ceiling_base_height = rollback_height;
+        if (resolution_adapter_) {
+          const int64_t failed_area =
+              static_cast<int64_t>(failed_width) * failed_height;
+          int step_w = rollback_width;
+          int step_h = rollback_height;
+          for (int guard = 0; guard < 64; ++guard) {
+            const auto up = resolution_adapter_->GetNextHigherResolution(
+                step_w, step_h, context->source_width, context->source_height);
+            if (up.first <= 0 || up.second <= 0) break;
+            if (static_cast<int64_t>(up.first) * up.second >= failed_area)
+              break;
+            step_w = up.first;
+            step_h = up.second;
+          }
+          ceiling_base_width = step_w;
+          ceiling_base_height = step_h;
+        }
+        context->encoder_throughput_ceiling.Set(
+            failed_width, failed_height, ceiling_base_width, ceiling_base_height,
+            probe_frame_rate, now_ms);
+        if (trial_was_at_or_above_ceiling) {
+          // This trial was launched because the ceiling's re-probe backoff
+          // expired (the throughput gate otherwise blocks targets at or above
+          // the ceiling). The ceiling is still real, so advance the
+          // exponential ladder; the rollback above has already bounded the
+          // degraded frame rate to the probe duration.
+          const int64_t reprobe_backoff_ms =
+              context->encoder_throughput_ceiling.BackoffReprobe(now_ms);
+          LOG_INFO(
+              "Encoder throughput ceiling retained: channel={} ceiling={}x{} "
+              "next_reprobe_backoff_ms={}",
+              channel_name, failed_width, failed_height, reprobe_backoff_ms);
+        }
       }
       context->last_resolution_change_ms = now_ms;
       context->encode_exceed_count = 0;
@@ -2034,6 +2133,23 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       if (context->target_width == context->source_width &&
           context->target_height == context->source_height) {
         context->initial_resolution_recovery = false;
+      }
+      // Sustaining the configured frame rate at this size disproves the
+      // learned ceiling once the trial reaches or exceeds it: the encoder
+      // capacity the ceiling remembered has returned. Reset the re-probe
+      // ladder so a later regression starts again from the shortest backoff.
+      if (context->encoder_throughput_ceiling.BaseArea() > 0 &&
+          static_cast<int64_t>(context->resolution_upgrade_probe_target_width) *
+                  context->resolution_upgrade_probe_target_height >=
+              context->encoder_throughput_ceiling.BaseArea()) {
+        LOG_INFO(
+            "Encoder throughput ceiling cleared: channel={} was={}x{} "
+            "sustained={}x{} fps={}",
+            channel_name, context->encoder_throughput_ceiling.Width(),
+            context->encoder_throughput_ceiling.Height(),
+            context->resolution_upgrade_probe_target_width,
+            context->resolution_upgrade_probe_target_height, probe_frame_rate);
+        context->encoder_throughput_ceiling.Clear();
       }
       context->ResetResolutionUpgradeProbe();
       context->last_resolution_change_ms = now_ms;
@@ -2174,19 +2290,66 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     }
     // The encoder has already demonstrated it cannot sustain the configured
     // frame rate at or above the remembered size. Higher network bandwidth
-    // does not change that hardware ceiling, so the trial is never repeated;
-    // the bound clears when the source or encoder configuration changes.
-    if (context->encoder_throughput_limited_width > 0 &&
-        static_cast<int64_t>(nw) * nh >=
-            static_cast<int64_t>(context->encoder_throughput_limited_width) *
-                context->encoder_throughput_limited_height) {
-      return;
+    // does not change that hardware ceiling, so the trial is not repeated on
+    // every backoff expiry. The ceiling is still re-examined with an
+    // exponential backoff: a transient overload (thermal spike, a concurrent
+    // encode burst, a ceiling learned while the UI was animating) must not
+    // pin the session at half resolution for its lifetime. The re-probe is
+    // the ordinary upgrade probe below, which measures the frame rate at the
+    // larger size for about a second and rolls back when it collapses.
+    bool ceiling_reprobe = false;
+    if (VideoAdaptationPolicy::IsBlockedByEncoderThroughputCeiling(
+            static_cast<int64_t>(nw) * nh,
+            context->encoder_throughput_ceiling.BaseArea())) {
+      if (!VideoAdaptationPolicy::IsEncoderThroughputReprobeDue(
+              now_ms, context->encoder_throughput_ceiling.ReprobeMs())) {
+        return;
+      }
+      // Launching a re-probe into a still-saturated encoder re-measures the
+      // overload it already lives in and costs a second of degraded frame
+      // rate for nothing. Treat saturation as a reason to defer the deadline
+      // by one backoff step instead of advancing the ladder: the probe never
+      // ran, so this says nothing about capacity. An encoder that stays
+      // saturated at the lower resolution is re-examined at most once per
+      // backoff interval, bounding the probe rate for a permanently slow
+      // encoder.
+      if (VideoAdaptationPolicy::IsEncoderSaturated(
+              sustained_encode_backlog, sustained_severe_encode_backlog,
+              sustained_critical_encode_backlog,
+              startup_critical_encode_backlog,
+              sustained_high_encode_queue_drop,
+              context->encoded_frame_rate_ready,
+              context->measured_encoded_frame_rate,
+              minimum_upgrade_frame_rate)) {
+        context->encoder_throughput_ceiling.DeferReprobe(now_ms);
+        return;
+      }
+      LOG_INFO(
+          "Encoder throughput re-probe: channel={} ceiling={}x{} "
+          "trial={}x{} step={}",
+          channel_name, context->encoder_throughput_ceiling.Width(),
+          context->encoder_throughput_ceiling.Height(), nw, nh,
+          context->encoder_throughput_ceiling.ReprobeStep());
+      ceiling_reprobe = true;
     }
+    // During the initial fast-recovery window the bandwidth ceiling is already
+    // confirmed — that is what makes the larger size the probe target at all.
+    // Requiring a further sustained-healthy ageing of the lower size on top of
+    // the first healthy measurement window adds no information in that case:
+    // the probe itself measures the encoder frame rate at the new size for a
+    // full second and rolls back cheaply if it collapses, so an optimistic
+    // trial costs little and a sound one saves the whole ageing delay. The
+    // measured healthy frame rate (the window that produced `healthy_since`)
+    // is still required — only the extra ageing is relaxed, and only for the
+    // initial recovery where the bandwidth confirmation is fresh. Steady-state
+    // probes keep the full sustained-healthy requirement.
+    const bool need_healthy_age = !initial_fast_recovery;
     if (!context->encoded_frame_rate_ready ||
         context->measured_encoded_frame_rate < minimum_upgrade_frame_rate ||
         context->encoded_frame_rate_healthy_since_ms == 0 ||
-        now_ms - context->encoded_frame_rate_healthy_since_ms <
-            kFrameRateHealthyDurationMs ||
+        (need_healthy_age &&
+         now_ms - context->encoded_frame_rate_healthy_since_ms <
+             kFrameRateHealthyDurationMs) ||
         context->normalized_qp_ewma > kMaxNormalizedQpForUpgrade ||
         now_ms < context->next_resolution_upgrade_probe_ms ||
         now_ms - context->last_resolution_change_ms < upgrade_cooldown_ms) {
@@ -2202,7 +2365,9 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       context->native_resolution_probe_attempted = true;
     }
     context->resolution_upgrade_probe_active = true;
-    context->resolution_upgrade_probe_fast = fast_recovery;
+    // A ceiling re-probe uses the fast measurement window so a failed trial
+    // costs at most about a second of degraded frame rate before rollback.
+    context->resolution_upgrade_probe_fast = fast_recovery || ceiling_reprobe;
     context->resolution_upgrade_probe_base_width = bw;
     context->resolution_upgrade_probe_base_height = bh;
     context->resolution_upgrade_probe_target_width = nw;
@@ -2286,10 +2451,12 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   if ((sustained_encode_backlog || startup_critical_encode_backlog ||
        sustained_high_encode_queue_drop) &&
       !capture_limited) {
-    context->encoder_throughput_limited_width = bw;
-    context->encoder_throughput_limited_height = bh;
-    context->encoder_throughput_limited_fps =
-        context->measured_encoded_frame_rate;
+    // The downgrade target is the size the stream is moving to because the
+    // larger one saturated: it is the largest size still considered safe, so
+    // it becomes the ceiling's blocking boundary.
+    context->encoder_throughput_ceiling.Set(bw, bh, nw, nh,
+                                         context->measured_encoded_frame_rate,
+                                         now_ms);
   }
   context->last_resolution_change_ms = now_ms;
   // A smaller output does not establish that the failed larger size works.
@@ -3497,10 +3664,9 @@ int IceTransportController::UpdateVideoSettings(
       context->keyframe_resolution_recovery.reset();
       // A new encoder instance and frame-rate target re-open the throughput
       // question: sizes the previous configuration could not sustain may now
-      // be feasible (or the reverse).
-      context->encoder_throughput_limited_width = 0;
-      context->encoder_throughput_limited_height = 0;
-      context->encoder_throughput_limited_fps = 0;
+      // be feasible (or the reverse). The re-probe backoff ladder resets with
+      // the ceiling.
+      context->encoder_throughput_ceiling.Clear();
       context->keyframe_limited_upgrade = false;
       context->keyframe_failed_pixels = 0;
       context->keyframe_failed_bytes = 0;
@@ -4757,6 +4923,14 @@ void IceTransportController::ApplyVideoBitrateUpdateOnEncodeQueue(
 
     if (result == 0) {
       context->applied_target_bitrate = target_bitrate;
+      // Measurement: emit the encoder target bitrate the moment it is applied
+      // so the ramp from the session-start value to steady state can be read
+      // off the controller log with exact timing. Sparse in steady state (the
+      // target rarely moves once settled), dense during the start-of-session
+      // ramp it exists to measure.
+      LOG_INFO(
+          "encoder_target_applied: channel={} target_bps={} at_ms={}",
+          channel_name, target_bitrate, clock_->CurrentTimeMs());
       // Keep the configured ceiling here. The adjuster already measures actual
       // inputs and accounts for CWND gaps; the codec's separate cadence hint
       // must not reduce that ceiling or apply intentional drops a second time.

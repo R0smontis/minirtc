@@ -48,6 +48,10 @@ class VideoToolboxEncoder::Impl {
   std::string GetEncoderName() const {
     return hevc_ ? "VideoToolbox (H.265)" : "VideoToolbox (H.264)";
   }
+  // Read back the live session configuration for the throughput-anomaly
+  // investigation: the request strings are identical across resolutions, so
+  // any divergence here is applied by VideoToolbox itself.
+  std::string DumpSessionConfiguration() const;
 
  private:
   struct FrameCallbackContext {
@@ -788,6 +792,132 @@ void VideoToolboxEncoder::Impl::NoteDroppedOutputFrame(uint64_t generation,
 }
 
 
+
+namespace {
+// Render one CF property value compactly: booleans/numbers as literals,
+// strings inline, arrays joined, everything else as its type description.
+std::string DescribeCFValue(CFTypeRef value) {
+  if (!value) return "<null>";
+  const CFTypeID type = CFGetTypeID(value);
+  if (type == CFBooleanGetTypeID()) {
+    return CFBooleanGetValue((CFBooleanRef)value) ? "true" : "false";
+  }
+  if (type == CFNumberGetTypeID()) {
+    double d = 0;
+    CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, &d);
+    char buf[64];
+    if (d == static_cast<double>(static_cast<long long>(d))) {
+      snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(d));
+    } else {
+      snprintf(buf, sizeof(buf), "%.4g", d);
+    }
+    return buf;
+  }
+  if (type == CFStringGetTypeID()) {
+    char buf[256];
+    if (CFStringGetCString((CFStringRef)value, buf, sizeof(buf),
+                           kCFStringEncodingUTF8)) {
+      return buf;
+    }
+    return "<string>";
+  }
+  if (type == CFArrayGetTypeID()) {
+    std::string out = "[";
+    const CFIndex count = CFArrayGetCount((CFArrayRef)value);
+    for (CFIndex i = 0; i < count; ++i) {
+      if (i) out += ",";
+      out += DescribeCFValue(CFArrayGetValueAtIndex((CFArrayRef)value, i));
+    }
+    out += "]";
+    return out;
+  }
+  CFStringRef desc = CFCopyTypeIDDescription(type);
+  std::string out = "<cf:";
+  if (desc) {
+    char buf[128];
+    if (CFStringGetCString(desc, buf, sizeof(buf), kCFStringEncodingUTF8))
+      out += buf;
+    CFRelease(desc);
+  }
+  out += ">";
+  return out;
+}
+
+std::string ReadSessionProperty(VTCompressionSessionRef session,
+                                CFStringRef key, const char* name) {
+  CFTypeRef value = nullptr;
+  const OSStatus status =
+      VTSessionCopyProperty(session, key, nullptr, &value);
+  std::string out = name;
+  out += "=";
+  if (status != noErr) {
+    out += "<err:";
+    out += std::to_string(static_cast<int>(status));
+    out += ">";
+  } else {
+    out += DescribeCFValue(value);
+  }
+  if (value) CFRelease(value);
+  return out;
+}
+}  // namespace
+
+std::string VideoToolboxEncoder::Impl::DumpSessionConfiguration() const {
+  // Encode() is the only writer of session_ and it runs on the encode queue;
+  // this diagnostic is invoked from probe tooling between submissions, so a
+  // const read without lock_ is race-free there.
+  VTCompressionSessionRef session = session_;
+  if (!session) return "";
+  std::string out;
+  auto append = [&](const std::string& field) {
+    if (!out.empty()) out += " ";
+    out += field;
+  };
+  append(ReadSessionProperty(session, kVTCompressionPropertyKey_ProfileLevel,
+                             "profile"));
+  append(ReadSessionProperty(session, kVTCompressionPropertyKey_RealTime,
+                             "realtime"));
+  append(ReadSessionProperty(session,
+                             kVTCompressionPropertyKey_ExpectedFrameRate,
+                             "expected_fps"));
+  append(ReadSessionProperty(session,
+                             kVTCompressionPropertyKey_MaxFrameDelayCount,
+                             "max_frame_delay"));
+  append(ReadSessionProperty(session,
+                             kVTCompressionPropertyKey_AllowFrameReordering,
+                             "frame_reorder"));
+  append(ReadSessionProperty(session, kVTCompressionPropertyKey_AverageBitRate,
+                             "avg_bitrate"));
+  append(ReadSessionProperty(session, kVTCompressionPropertyKey_DataRateLimits,
+                             "data_rate_limits"));
+  append(ReadSessionProperty(
+      session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+      "speed_over_quality"));
+  append(ReadSessionProperty(session,
+                             kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                             "max_keyframe_interval"));
+  append(ReadSessionProperty(session,
+                             kVTCompressionPropertyKey_MoreFramesBeforeStart,
+                             "more_frames_before_start"));
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 130000
+  append(ReadSessionProperty(session, kVTCompressionPropertyKey_ConstantBitRate,
+                             "constant_bitrate"));
+#endif
+#if TARGET_OS_OSX && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+  append(ReadSessionProperty(session,
+                             kVTCompressionPropertyKey_SpatialAdaptiveQPLevel,
+                             "spatial_aq"));
+#endif
+  append("low_latency_rc=" +
+         std::string(low_latency_active_ ? "requested" : "not_requested"));
+  // Encoder identity: which concrete encoder instance VideoToolbox selected.
+  append(ReadSessionProperty(session, kVTCompressionPropertyKey_EncoderID,
+                             "encoder_id"));
+  append(ReadSessionProperty(
+      session, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+      "hardware_accelerated"));
+  return out;
+}
 void VideoToolboxEncoder::Impl::NoteProducedOutputFrame() {
   consecutive_dropped_outputs_.store(0);
 }
@@ -1060,4 +1190,8 @@ int VideoToolboxEncoder::GetResolution(int* width, int* height) const {
 int VideoToolboxEncoder::FramesInFlight() const { return impl_->FramesInFlight(); }
 
 std::string VideoToolboxEncoder::GetEncoderName() const { return impl_->GetEncoderName(); }
+
+std::string VideoToolboxEncoder::DumpSessionConfiguration() const {
+  return impl_->DumpSessionConfiguration();
+}
 }  // namespace minirtc

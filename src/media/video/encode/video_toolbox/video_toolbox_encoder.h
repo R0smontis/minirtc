@@ -56,6 +56,13 @@ class VideoToolboxEncoder : public MediaCodec {
 
   std::string GetEncoderName() const override;
 
+  // Read back the properties VideoToolbox actually applied to the live
+  // compression session as a compact diagnostics string. This answers whether
+  // two sessions configured through the same code path diverged inside the
+  // hardware/driver (the resolution-throughput anomaly question); it never
+  // mutates state. Returns an empty string when no session exists yet.
+  std::string DumpSessionConfiguration() const;
+
  private:
   static void OutputCallback(void* outputCallbackRefCon,
                              void* sourceFrameRefCon, OSStatus status,

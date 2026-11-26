@@ -11,6 +11,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
+
+#include "video_resolution_limit.h"
 
 namespace minirtc {
 
@@ -205,6 +208,139 @@ public:
            IsBandwidthStartupGraceElapsed(now_ms, source_started_ms) &&
            now_ms >= last_resolution_change_ms &&
            now_ms - last_resolution_change_ms >= kBandwidthResolutionCooldownMs;
+  }
+
+  // Encoder-throughput ceiling re-probe decisions. The ceiling is a learned
+  // hardware property, but a transient overload can produce the same evidence,
+  // so the transport re-examines it with an exponential backoff instead of
+  // treating it as permanent for the session. Keep the three pure decisions
+  // here so the backoff/gating contract can be unit tested without an ICE
+  // transport.
+
+  // An upgrade-probe target is blocked by the ceiling when its area exceeds
+  // the largest size still considered safe — the rung below the failed size,
+  // remembered as the ceiling's base area. This boundary is exact, not a
+  // fixed fraction of the failed size: the even-sizing ladder produces a
+  // given rung with small rounding variation (the re-probe of the rung that
+  // just failed can come back a couple of pixels narrower, e.g. 1456x946 vs
+  // the remembered 1458x946), so a strict target_area >= ceiling comparison
+  // lets the re-probe slip just below the ceiling, bypass the backoff gate
+  // entirely, and re-fire on the short ordinary-upgrade cadence — the
+  // permanent undamped oscillation seen at 4K@144. A fixed-ratio threshold
+  // (e.g. 7/8 of the ceiling area) cannot fix that in general, because the
+  // ladder step is not a constant ratio: it compresses where the top rung is
+  // clamped at the source or a quality cap, and where the bottom rung is
+  // clamped at the smallest bitrate-limit size. At those compressed steps a
+  // fixed fraction either swallows the genuinely lower rung (blocking a size
+  // that is safe) or misses the step back up (letting the probe escape). The
+  // rung below the failed size is the exact boundary in every case: the
+  // failed rung and all its rounding variants exceed it, and every rung at or
+  // below it is free to run.
+  static bool IsBlockedByEncoderThroughputCeiling(int64_t target_area,
+                                                  int64_t ceiling_base_area) {
+    return ceiling_base_area > 0 && target_area > ceiling_base_area;
+  }
+
+  // A blocked target may still launch as a re-probe once the backoff deadline
+  // has passed.
+  static bool IsEncoderThroughputReprobeDue(int64_t now_ms,
+                                            int64_t reprobe_ms) {
+    return reprobe_ms > 0 && now_ms >= reprobe_ms;
+  }
+
+  // Re-probing into a still-saturated encoder re-measures the overload it
+  // already lives in and costs a sub-second degraded probe for nothing (the
+  // conclusive-failure window is kProbeFrameRateFailureWindowMs). Saturation
+  // defers the deadline rather than advancing the ladder, because a probe that
+  // never ran is not evidence about capacity.
+  static bool IsEncoderSaturated(bool sustained_encode_backlog,
+                                 bool sustained_severe_encode_backlog,
+                                 bool sustained_critical_encode_backlog,
+                                 bool startup_critical_encode_backlog,
+                                 bool sustained_high_encode_queue_drop,
+                                 bool encoded_frame_rate_ready,
+                                 int measured_encoded_frame_rate,
+                                 int minimum_upgrade_frame_rate) {
+    return sustained_encode_backlog || sustained_severe_encode_backlog ||
+           sustained_critical_encode_backlog ||
+           startup_critical_encode_backlog || sustained_high_encode_queue_drop ||
+           (encoded_frame_rate_ready &&
+            measured_encoded_frame_rate < minimum_upgrade_frame_rate);
+  }
+
+  // Resolution upgrade-probe lifecycle decisions, kept pure so the verdict
+  // contract can be unit tested without an ICE transport.
+
+  // The encoded dimensions a probe target actually produces end to end. The
+  // transport clamps every adaptation target with FitVideoResolution before
+  // scaling, re-deriving the scale from the source and re-rounding to even
+  // (video_resolution_limit.h). A ladder rung such as 2242x1456 therefore
+  // reaches the encoder as 2240x1456, NOT the rung value itself. The probe
+  // measurement must compare the encoder output against this fitted size:
+  // comparing against the raw rung never matches, the measurement never
+  // starts, and the probe can only end on the resolution-not-applied timeout
+  // (kUpgradeProbeInputWaitMs), which is what made every failed probe cost
+  // ~5 s regardless of how quickly the frame rate collapse was conclusive.
+  static std::pair<int, int> ProbeEncodedSize(int source_width,
+                                              int source_height,
+                                              int probe_target_width,
+                                              int probe_target_height) {
+    return FitVideoResolution(source_width, source_height, probe_target_width,
+                              probe_target_height);
+  }
+
+  // An encoded frame belongs to the probe measurement when it is produced at
+  // the size the probe target actually reaches end to end.
+  static bool IsProbeEncodedFrame(int source_width, int source_height,
+                                  int probe_target_width,
+                                  int probe_target_height, int encoded_width,
+                                  int encoded_height) {
+    const auto fitted =
+        ProbeEncodedSize(source_width, source_height, probe_target_width,
+                         probe_target_height);
+    return fitted.first > 0 && encoded_width == fitted.first &&
+           encoded_height == fitted.second;
+  }
+
+  // Frame rate a probe measures over its window, rounding half up. Returns 0
+  // before the measurement has started.
+  static int ProbeMeasuredFrameRate(int64_t sample_count,
+                                    int64_t probe_duration_ms) {
+    if (probe_duration_ms <= 0) return 0;
+    return static_cast<int>(
+        (sample_count * 1000 + probe_duration_ms / 2) / probe_duration_ms);
+  }
+
+  // The minimum frame-rate evidence window before a probe may be declared
+  // failed. This is deliberately much shorter than the success/acceptance
+  // window, and it is NOT a relaxation of the success criteria: acceptance
+  // still requires the full measurement window. The asymmetry is sound because
+  // of how the measurement is started. The measurement clock starts only when
+  // the encoder produces its first frame at the new size — a keyframe — so the
+  // reconfigure and keyframe stall at probe start are entirely BEFORE the
+  // window and never enter the rate statistics. Every frame inside the window
+  // is a steady-state delta frame. A healthy encoder therefore has no reason
+  // to sit below the upgrade bar for a sustained stretch of the window: if it
+  // can sustain the bar it is above it within a frame or two of the keyframe,
+  // and a shortfall that persists for half a second of clean delta-frame
+  // production is the encoder's real capacity, not a transient. Waiting longer
+  // only re-measures the same incapacity while the output stays degraded.
+  static constexpr int64_t kProbeFrameRateFailureWindowMs = 500;
+
+  // Whether a probe whose measurement is underway has conclusively failed on
+  // frame rate. The reconfigure/keyframe blip cannot be miscounted because it
+  // is before the measurement window (see above). Inside the window the
+  // shortfall is conclusive once kProbeFrameRateFailureWindowMs of clean
+  // delta-frame production has elapsed below the bar; a marginal probe at or
+  // above the bar never trips this and runs its full measurement before being
+  // accepted, so the success criteria are unchanged.
+  static bool IsProbeFrameRateConclusivelyLow(int64_t probe_duration_ms,
+                                              bool insufficient_capture,
+                                              int probe_frame_rate,
+                                              int minimum_upgrade_frame_rate) {
+    return probe_duration_ms >= kProbeFrameRateFailureWindowMs &&
+           !insufficient_capture &&
+           probe_frame_rate < minimum_upgrade_frame_rate;
   }
 };
 

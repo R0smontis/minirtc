@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <numeric>
 
 #include "libyuv.h"
 #include "log.h"
@@ -60,6 +59,37 @@ constexpr float kDownscaleStep = 0.88f;
 // jumping across multiple spatial steps at once.
 constexpr float kUpscaleStep = 1.0f / kDownscaleStep;
 
+int64_t ClampI64(int64_t value, int64_t min_v, int64_t max_v);
+
+// Aspect-preserving resize with plain even sizing. Given a target pixel area,
+// scale the source dimensions by sqrt(target_area / source_area) and round
+// width and height to the nearest even value (NV12 requires even dimensions),
+// which preserves the aspect ratio as exactly as even dimensions allow, then
+// clamp the result into the [min_area, max_area] window. Strictness of the
+// lower/higher step is NOT decided here: the callers pass a window already
+// bounded at current_area - 1 (GetNextLowerResolution) or current_area + 1
+// (GetNextHigherResolution), so the result is strictly below/above the
+// current size. Returns false when the rounded size cannot fit the window.
+bool BuildEvenAspectResolution(int src_w, int src_h, int64_t target_area,
+                               int64_t min_area, int64_t max_area, int* out_w,
+                               int* out_h) {
+  if (!out_w || !out_h || src_w <= 0 || src_h <= 0) return false;
+  const double scale = std::sqrt(static_cast<double>(ClampI64(
+                                     target_area, min_area, max_area)) /
+                                 (static_cast<double>(src_w) * src_h));
+  int w = static_cast<int>(std::llround(src_w * scale)) & ~1;
+  int h = static_cast<int>(std::llround(src_h * scale)) & ~1;
+  if (w < 2 || h < 2) return false;
+  // Clamp back inside the window if rounding pushed the area out.
+  while (static_cast<int64_t>(w) * h > max_area && w > 2 && h > 2) {
+    if (w >= h) w -= 2; else h -= 2;
+  }
+  if (static_cast<int64_t>(w) * h < min_area) return false;
+  *out_w = w;
+  *out_h = h;
+  return true;
+}
+
 libyuv::FilterMode ScaleFilterForContent(MiniRtcVideoContentType content_type) {
   return content_type == MiniRtcVideoContentType::ScreenContent
              ? libyuv::kFilterBox
@@ -76,98 +106,6 @@ int64_t ClampI64(int64_t value, int64_t min_v, int64_t max_v) {
   return value;
 }
 
-int SnapDownToMultiple(int value, int step) {
-  if (step <= 1) {
-    return value;
-  }
-  return value - (value % step);
-}
-
-int SnapUpToMultiple(int value, int step) {
-  if (step <= 1) {
-    return value;
-  }
-  return ((value + step - 1) / step) * step;
-}
-
-int ClampInt(int value, int min_v, int max_v) {
-  if (value < min_v) {
-    return min_v;
-  }
-  if (value > max_v) {
-    return max_v;
-  }
-  return value;
-}
-
-bool BuildStrictAspectResolution(int src_w, int src_h, int64_t target_area,
-                                 int min_area, int max_area, int* out_w,
-                                 int* out_h) {
-  if (!out_w || !out_h || src_w <= 0 || src_h <= 0 || min_area <= 0 ||
-      max_area <= 0 || min_area > max_area) {
-    return false;
-  }
-
-  const int gcd_wh = std::gcd(src_w, src_h);
-  const int unit_w = src_w / gcd_wh;
-  const int unit_h = src_h / gcd_wh;
-  const int64_t unit_area = static_cast<int64_t>(unit_w) * unit_h;
-  if (unit_area <= 0) {
-    return false;
-  }
-
-  // NV12 requires even dimensions. Keep strict aspect ratio by forcing
-  // the scaling factor k to be a multiple that makes both w/h even.
-  const int k_step = (unit_w % 2 != 0 || unit_h % 2 != 0) ? 2 : 1;
-
-  const int64_t clamped_target_area =
-      ClampI64(target_area, static_cast<int64_t>(min_area),
-               static_cast<int64_t>(max_area));
-
-  int min_k = static_cast<int>(std::ceil(std::sqrt(
-      static_cast<double>(min_area) / static_cast<double>(unit_area))));
-  int max_k = static_cast<int>(std::floor(std::sqrt(
-      static_cast<double>(max_area) / static_cast<double>(unit_area))));
-
-  min_k = std::max(1, SnapUpToMultiple(min_k, k_step));
-  max_k = SnapDownToMultiple(max_k, k_step);
-  if (max_k < min_k) {
-    return false;
-  }
-
-  int ideal_k = static_cast<int>(
-      std::round(std::sqrt(static_cast<double>(clamped_target_area) /
-                           static_cast<double>(unit_area))));
-  ideal_k = ClampInt(ideal_k, min_k, max_k);
-
-  int k_down = SnapDownToMultiple(ideal_k, k_step);
-  int k_up = SnapUpToMultiple(ideal_k, k_step);
-  if (k_down < min_k) {
-    k_down = min_k;
-  }
-  if (k_up > max_k) {
-    k_up = max_k;
-  }
-
-  auto area_from_k = [&](int k) -> int64_t {
-    return static_cast<int64_t>(unit_area) * k * k;
-  };
-
-  int chosen_k = k_down;
-  if (k_up >= min_k && k_up <= max_k) {
-    int64_t down_diff = std::llabs(area_from_k(k_down) -
-                                   static_cast<int64_t>(clamped_target_area));
-    int64_t up_diff = std::llabs(area_from_k(k_up) -
-                                 static_cast<int64_t>(clamped_target_area));
-    if (up_diff < down_diff) {
-      chosen_k = k_up;
-    }
-  }
-
-  *out_w = unit_w * chosen_k;
-  *out_h = unit_h * chosen_k;
-  return (*out_w > 0 && *out_h > 0);
-}
 }  // namespace
 
 ResolutionAdapter::ResolutionAdapter(MiniRtcVideoQuality video_quality,
@@ -262,9 +200,9 @@ int ResolutionAdapter::GetStartupResolution(int source_width, int source_height,
       static_cast<int64_t>(source_width) * source_height;
   const int max_pixels = static_cast<int>(std::min<int64_t>(
       source_pixels, std::min(1280 * 720, GetMaxPixelsForQuality())));
-  if (BuildStrictAspectResolution(source_width, source_height, max_pixels,
-                                  std::min(320 * 180, max_pixels), max_pixels,
-                                  target_width, target_height)) {
+  if (BuildEvenAspectResolution(source_width, source_height, max_pixels,
+                                std::min(320 * 180, max_pixels), max_pixels,
+                                target_width, target_height)) {
     return 0;
   }
   // Sizes such as 1366x768 cannot be reduced to exactly the same ratio with
@@ -307,9 +245,9 @@ int ResolutionAdapter::GetResolution(int target_bitrate, int current_width,
       std::max(static_cast<float>(min_pixels),
                std::min(estimated_pixels_f, static_cast<float>(max_pixels)))));
 
-  if (!BuildStrictAspectResolution(current_width, current_height,
-                                   estimated_pixels, min_pixels, max_pixels,
-                                   target_width, target_height)) {
+  if (!BuildEvenAspectResolution(current_width, current_height,
+                                 estimated_pixels, min_pixels, max_pixels,
+                                 target_width, target_height)) {
     *target_width = -1;
     *target_height = -1;
     return -1;
@@ -415,18 +353,16 @@ std::pair<int, int> ResolutionAdapter::GetNextLowerResolution(int current_w,
       std::llround(current_area * kDownscaleStep * kDownscaleStep));
   int next_w = -1;
   int next_h = -1;
-  // Always use the original source resolution for aspect ratio.
-  // Strictly-lower rungs only. Even-k quantization can otherwise round the
-  // 0.88x area step back onto the current rung for coarse aspect families
-  // (for 3024x1964 the only valid strict rungs are k=4 native and k=2 half),
-  // which made every ladder step a no-op and blocked encode-time adaptation.
+  // Always use the original source resolution for aspect ratio. Plain even
+  // sizing preserves the aspect ratio as exactly as even dimensions allow;
+  // the window below is bounded at current_area - 1 so the result is
+  // strictly smaller than the current size.
   const int max_area = static_cast<int>(
       std::min<int64_t>(current_area - 1, static_cast<int64_t>(source_area)));
-  if (!BuildStrictAspectResolution(source_w, source_h, target_area, min_area,
-                                   max_area, &next_w, &next_h)) {
-    return {-1, -1};
-  }
-  if (next_w >= current_w || next_h >= current_h) {
+  const bool resolved =
+      BuildEvenAspectResolution(source_w, source_h, target_area, min_area,
+                                max_area, &next_w, &next_h);
+  if (!resolved || next_w >= current_w || next_h >= current_h) {
     return {-1, -1};
   }
   return {next_w, next_h};
@@ -456,17 +392,20 @@ std::pair<int, int> ResolutionAdapter::GetNextHigherResolution(int current_w,
       std::llround(current_area * kUpscaleStep * kUpscaleStep));
   int next_w = -1;
   int next_h = -1;
-  // Always use the original source resolution for aspect ratio.
-  // Strictly-higher rungs only. Even-k quantization can otherwise round the
-  // 1/0.88x area step back onto the current rung for coarse aspect families
-  // (for 3024x1964 the only valid strict rungs are k=4 native and k=2 half),
-  // which made recovery probes impossible no matter how much headroom the
-  // encoder and network had.
-  if (!BuildStrictAspectResolution(source_w, source_h, target_area,
-                                   static_cast<int>(current_area + 1),
-                                   max_area, &next_w, &next_h)) {
+  // Always use the original source resolution for aspect ratio. Plain even
+  // sizing preserves the aspect ratio as exactly as even dimensions allow;
+  // the window below is bounded at current_area + 1 so the result is
+  // strictly larger than the current size. When the window reaches the
+  // native source area, the even scaling converges to the native size
+  // itself, so the top rung remains full source.
+  const bool resolved =
+      BuildEvenAspectResolution(source_w, source_h, target_area,
+                                static_cast<int>(current_area + 1), max_area,
+                                &next_w, &next_h);
+  if (!resolved) {
     return {-1, -1};
   }
   return {next_w, next_h};
 }
+
 }  // namespace minirtc

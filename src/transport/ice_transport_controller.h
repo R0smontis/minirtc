@@ -31,6 +31,7 @@
 #include "data_channel_receive.h"
 #include "data_channel_send.h"
 #include "encoder_input_timing.h"
+#include "encoder_throughput_ceiling.h"
 #include "ice_agent.h"
 #include "media_channel.h"
 #include "media_codec.h"
@@ -349,16 +350,10 @@ class IceTransportController
     uint64_t resolution_upgrade_probe_capture_start = 0;
     int resolution_upgrade_probe_failure_count = 0;
     int64_t next_resolution_upgrade_probe_ms = 0;
-    // Encoder-throughput ceiling learned by operating at a resolution. A
-    // failed upgrade probe or an encode-path downgrade at (width,height)
-    // proves the encoder cannot sustain the configured frame rate there.
-    // Unlike network conditions this is a hardware property that does not
-    // recover on its own, so the bound persists for the session and blocks
-    // later upgrade probes at the same or a larger size; it resets when the
-    // source geometry or encoder configuration changes.
-    int encoder_throughput_limited_width = 0;
-    int encoder_throughput_limited_height = 0;
-    int encoder_throughput_limited_fps = 0;
+    // Encoder-throughput ceiling learned by operating at a resolution; see
+    // encoder_throughput_ceiling.h. Re-probed with an exponential backoff so
+    // a transient overload cannot pin the session at half resolution forever.
+    EncoderThroughputCeiling encoder_throughput_ceiling;
     int64_t encoded_frame_rate_window_started_ms = 0;
     int encoded_frame_rate_window_frame_count = 0;
     int measured_encoded_frame_rate = 0;
