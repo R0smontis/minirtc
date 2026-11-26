@@ -3909,7 +3909,8 @@ int IceTransportController::ConfigureStreamCodecs(
       }
 
       if (context->type != StreamType::kAudio || context->codec) continue;
-      auto encoder = std::make_shared<AudioEncoder>(48000, 1, 480);
+      auto encoder = std::make_shared<AudioEncoder>(
+          48000, media_config_.audio_channels, 480);
       if (encoder->Init(media_config_) != 0) {
         LOG_ERROR("Audio encoder [{}] init failed", channel_name);
         return -1;
@@ -3930,7 +3931,8 @@ int IceTransportController::ConfigureStreamCodecs(
         return -1;
       }
       if (context->type != StreamType::kAudio || context->codec) continue;
-      auto decoder = std::make_shared<AudioDecoder>(48000, 1, 480);
+      auto decoder = std::make_shared<AudioDecoder>(
+          48000, media_config_.audio_channels, 480);
       if (decoder->Init() != 0) {
         LOG_ERROR("Audio decoder [{}] init failed", channel_name);
         return -1;

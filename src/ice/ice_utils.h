@@ -37,6 +37,23 @@ inline constexpr char kUdpPunchRetryAttribute[] =
 inline constexpr char kUdpPunchFingerprintAttribute[] =
     "a=x-minirtc-udp-punch-fingerprint:";
 
+// 48 kHz stereo Opus at 96 kbps with OPUS_APPLICATION_AUDIO and DTX. Both
+// the offer and the answer carry this in their audio media section when the
+// local build supports stereo; negotiated stereo requires BOTH sides to
+// advertise it. Legacy peers without the attribute keep the original mono
+// 32 kbps VOIP shape with no behavior change — the attribute is additive,
+// so negotiation is fully backward compatible.
+inline constexpr char kAudioStereoAttribute[] = "a=x-minirtc-audio-stereo";
+inline bool SupportsAudioStereo(const std::string& audio_media_section) {
+  std::istringstream lines(audio_media_section);
+  std::string line;
+  while (std::getline(lines, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line == kAudioStereoAttribute) return true;
+  }
+  return false;
+}
+
 // The entire SDP is the authority. Duplicates and unknown versions disable
 // this extension, including a conflicting declaration in a discarded section.
 inline bool SupportsUniqueIceAttribute(const std::string& sdp,

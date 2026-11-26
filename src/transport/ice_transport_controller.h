@@ -100,6 +100,14 @@ class IceTransportController
   // Receive-side adaptive video playout buffer. Set before or after Create();
   // applied to every video receive channel at construction and live here.
   void SetVideoJitterBufferDisabled(bool disabled);
+  // Negotiated once per session before Create() builds the codecs: true when
+  // both peers advertised a=x-minirtc-audio-stereo. Stereo selects 2-channel
+  // Opus at 96 kbps with OPUS_APPLICATION_AUDIO; false keeps the legacy mono
+  // 32 kbps VOIP shape. Applied to encoders and decoders alike.
+  void SetAudioStereoEnabled(bool stereo) {
+    media_config_.audio_channels = stereo ? 2 : 1;
+    media_config_.audio_bitrate = stereo ? 96000 : 32000;
+  }
   void SetSrtpEnabled(bool enable_srtp) { enable_srtp_ = enable_srtp; }
   void SetAudioDataSrtpEnabled(bool enabled) {
     audio_data_srtp_enabled_ = enable_srtp_ && enabled;

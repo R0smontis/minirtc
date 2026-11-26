@@ -1288,6 +1288,7 @@ int IceTransport::AppendLocalCapabilitiesToOffer() {
   video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n" +
                       "a=rtpmap:122 x-minirtc-rs/90000\r\n";
   audio_ssrc_lines += "a=fmtp:111 useinbandfec=1\r\n";
+  audio_ssrc_lines += std::string(kAudioStereoAttribute) + "\r\n";
   std::string data_ssrc_lines;
   AppendLocalSenderSsrcAttributes(true, video_ssrc_lines, audio_ssrc_lines,
                                   data_ssrc_lines);
@@ -1338,6 +1339,7 @@ int IceTransport::AppendLocalCapabilitiesToAnswer() {
     video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n" +
                         "a=rtpmap:122 x-minirtc-rs/90000\r\n";
   audio_ssrc_lines += "a=fmtp:111 useinbandfec=1\r\n";
+  audio_ssrc_lines += std::string(kAudioStereoAttribute) + "\r\n";
   std::string data_ssrc_lines;
   AppendLocalSenderSsrcAttributes(remote_video_capabilities.rtx,
                                   video_ssrc_lines, audio_ssrc_lines,
@@ -1645,12 +1647,17 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
 
     if (ice_transport_controller_) {
       const auto video_section = GetMediaSection(remote_sdp, "video");
+      const auto audio_section = GetMediaSection(remote_sdp, "audio");
       ice_transport_controller_->SetFecEnabled(
           SupportsRsFec(video_section) &&
               ParseVideoTransportCapabilities(video_section,
                                               negotiated_video_pt_)
                   .rtx,
-          SupportsOpusFec(GetMediaSection(remote_sdp, "audio")));
+          SupportsOpusFec(audio_section));
+      // Stereo requires both sides to advertise the capability; a legacy
+      // peer without it keeps the mono legacy shape on both directions.
+      ice_transport_controller_->SetAudioStereoEnabled(
+          SupportsAudioStereo(audio_section));
     }
     if (ice_transport_controller_ && offer_peer_) {
       const VideoTransportCapabilities remote_video_capabilities =

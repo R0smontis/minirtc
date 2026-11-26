@@ -319,12 +319,16 @@ typedef struct {
   const MiniRtcNativeVideoFrame* native_frame;
 } MiniRtcVideoFrame;
 
-/// Captured 10 ms of 48 kHz mono signed 16-bit PCM (480 samples / 960 bytes).
+/// 10 ms of 48 kHz signed 16-bit interleaved PCM. Stereo sessions (both peers
+/// advertising a=x-minirtc-audio-stereo) carry 2-channel frames of 960 samples
+/// (1920 bytes); mono sessions keep the legacy 480-sample (960-byte) shape.
+/// Senders may always pass stereo input: peers that negotiated mono downmix
+/// inside the encoder, so one capture fan-outs to mixed sessions unchanged.
 /// Keep the borrowed input buffer valid until the send call returns.
 typedef struct {
   /// PCM samples, not already encoded Opus packets.
   const char* data;
-  /// Byte count; current encoders require 960 bytes per frame.
+  /// Byte count; exactly 960 bytes (mono) or 1920 bytes (stereo) per frame.
   size_t size;
   /// Monotonic microseconds; zero uses fallback.
   uint64_t captured_timestamp;
@@ -455,6 +459,13 @@ typedef void (*MiniRtcOnLog)(const MiniRtcLogRecord* record, void* user_data);
  *
  * Buffer type depends on which MiniRtcParams callback holds this function. Copy bytes
  * and identifiers before dispatching them to another thread or storing them.
+ *
+ * For on_receive_audio_buffer, data is 48 kHz signed 16-bit interleaved PCM
+ * in whole 10 ms frames. The channel count is self-describing: a frame of
+ * 960 bytes is mono, 1920 bytes is stereo — in general channels =
+ * size / (480 * 2) per frame. Stereo sessions (both peers advertising
+ * a=x-minirtc-audio-stereo) deliver 2-channel frames; mono sessions keep
+ * the legacy 1-channel shape.
  */
 typedef void (*MiniRtcOnReceiveBuffer)(const char* data, size_t size, const char* remote_peer_id,
     const size_t remote_peer_id_size, const char* source_id, const size_t source_id_size,
@@ -974,7 +985,9 @@ MINIRTC_API int MiniRtcRequestAllVideoKeyFrames(MiniRtcPeerPtr* peer_ptr);
 
 /**
  * @brief Submit 10 ms of PCM audio to all current peer sessions.
- * @param audio_frame 48 kHz mono signed 16-bit PCM; exactly 960 bytes.
+ * @param audio_frame 48 kHz signed 16-bit interleaved PCM; 960 bytes mono or
+ * 1920 bytes stereo per 10 ms frame. Stereo input is always accepted: peers
+ * whose session negotiated mono downmix inside the encoder.
  * @param stream_id Non-null, NUL-terminated name registered by MiniRtcAddAudioStream.
  * @return -1 for an invalid peer or null/empty audio input; otherwise the
  * internal dispatch result. Zero does not confirm encoding or delivery and

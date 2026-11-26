@@ -84,6 +84,10 @@ void DataChannelTransport::SetVideoConfig(
       media_handler_->Budget().video_bps;
   media_config_.min_bitrate = 16000;
   media_config_.audio_fec_enabled = true;
+  // Browser sessions are mono-only: browsers decode whatever channel count the
+  // Opus stream carries, but MiniRTC never emits the stereo capability into
+  // browser SDP, so media_config_ stays at its mono default. Stereo input from
+  // host capture is downmixed inside AudioEncoder::Encode.
   // Quality priority lets large desktop updates drain while capture is paused.
   media_handler_->SetFrameDeadline(
       video_degradation_preference ==
@@ -795,7 +799,8 @@ int DataChannelTransport::CreateStreamCodecs(std::shared_ptr<SystemClock> clock,
       }
 
       if (!stream->codec_) {
-        stream->codec_ = std::make_shared<AudioEncoder>(48000, 1, 480);
+        stream->codec_ = std::make_shared<AudioEncoder>(
+            48000, media_config_.audio_channels, 480);
         if (!stream->codec_ || 0 != stream->codec_->Init(media_config_)) {
           LOG_ERROR("Audio encoder [{}] init failed", stream_id);
           return -1;

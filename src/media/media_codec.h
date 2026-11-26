@@ -131,10 +131,19 @@ class MediaCodecConfig {
   // RFC 7587. Decoders need no opt-in: opus_decode(..., decode_fec=1) simply
   // exploits LBRR data when present and transparently falls back to PLC when
   // absent, so a stock peer decoding our FEC-carrying stream is unaffected.
-  // The default stays false: enabling it doubles the encoder bitrate to the
-  // fixed 32 kbps of audio_encoder.cpp and the loss-recovery benefit only
+  // The default stays false: enabling it doubles the encoder bitrate of the
+  // mono legacy configuration and the loss-recovery benefit only
   // materializes when the remote end is a jitter-buffered MiniRTC peer.
   bool audio_fec_enabled = false;
+  // Opus channel count and bitrate negotiated through the
+  // a=x-minirtc-audio-stereo SDP capability (ice_utils.h). Both peers
+  // advertising it selects 48 kHz stereo at 96 kbps with
+  // OPUS_APPLICATION_AUDIO; a legacy peer without the attribute keeps the
+  // original mono VOIP shape, so negotiation is 100% backward compatible.
+  // The encoder/decoder constructors receive the negotiated channel count;
+  // audio_bitrate feeds the encoder's OPUS_SET_BITRATE.
+  int audio_channels = 1;
+  int audio_bitrate = 32000;
   int init_width;
   int init_height;
   int init_bitrate;
