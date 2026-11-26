@@ -1408,8 +1408,20 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
             &budget_width, &budget_height) == 0 &&
         budget_width >= recovery.width && budget_height >= recovery.height;
   }
+  // The initial recovery jump is useful for every screen-content degradation
+  // preference, not just balanced. The first-frame keyframe budget pins the
+  // startup resolution to whatever the (low) start bitrate affords; on an
+  // unconstrained path the confirmed bandwidth ceiling rises to the native
+  // size within a few hundred milliseconds, long before the slow one-rung
+  // probe ladder (probe + cooldown ~= 5 s per rung) could climb there. The
+  // upgrade probe measures the encoder frame rate at the larger size and
+  // rolls back when it collapses, so jumping several rungs at once is no less
+  // safe than stepping one — the trial validates capacity either way. Gating
+  // this on balanced alone left frame-rate- and resolution-preferring sessions
+  // stuck at the startup rung for tens of seconds on fast paths.
   const bool initial_fast_recovery =
-      balanced_screen_content && context->initial_resolution_recovery &&
+      media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent &&
+      context->initial_resolution_recovery &&
       now_ms - context->source_resolution_initialized_ms <= 30000;
   // Native output skips scaling. Give it one direct trial even if bandwidth
   // confirmation arrives after the initial fast window or a smaller trial
@@ -4696,6 +4708,14 @@ void IceTransportController::ApplyVideoBitrateUpdateOnEncodeQueue(
 
     if (result == 0) {
       context->applied_target_bitrate = target_bitrate;
+      // Measurement: emit the encoder target bitrate the moment it is applied
+      // so the ramp from the session-start value to steady state can be read
+      // off the controller log with exact timing. Sparse in steady state (the
+      // target rarely moves once settled), dense during the start-of-session
+      // ramp it exists to measure.
+      LOG_INFO(
+          "encoder_target_applied: channel={} target_bps={} at_ms={}",
+          channel_name, target_bitrate, clock_->CurrentTimeMs());
       // Keep the configured ceiling here. The adjuster already measures actual
       // inputs and accounts for CWND gaps; the codec's separate cadence hint
       // must not reduce that ceiling or apply intentional drops a second time.
