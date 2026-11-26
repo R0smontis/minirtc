@@ -47,6 +47,7 @@
 #include "video_encoder_rate_control.h"
 #include "video_frame_cadence.h"
 #include "video_send_diagnostics.h"
+#include "zero_hz_frame_detector.h"
 
 typedef void (*OnReceiveVideo)(const MiniRtcVideoFrame*, const char*, const size_t,
                                const char*, const size_t, void*);
@@ -406,6 +407,13 @@ class IceTransportController
     bool encode_queue_delay_window_ready = false;
     int average_encode_queue_delay_ms = 0;
     int p95_encode_queue_delay_ms = 0;
+    // 0 Hz screenshare: static-content suppression state. Only meaningful for
+    // screen content while the feature is enabled; access happens under the
+    // stream-senders lock on both the capture thread and controller ticks.
+    ZeroHzFrameDetector zero_hz_detector;
+    std::atomic<uint64_t> zero_hz_dropped_frame_total{0};
+    std::atomic<uint64_t> zero_hz_heartbeat_frame_total{0};
+    int p95_encode_queue_delay_ms = 0;
 
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
     // Encode-path stage timings in microseconds, sampled over the same window
@@ -738,6 +746,10 @@ class IceTransportController
 
  private:
   int video_bitrate_limit_bps_ = 0;  // Accessed only on the congestion queue.
+  // 0 Hz screenshare master switch, resolved once at construction from
+  // MINIRTC_ZERO_HZ_SCREENSHARE (default enabled; =0 kills it). The per-frame
+  // gate additionally requires ScreenContent in media_config_.
+  bool zero_hz_screenshare_enabled_ = true;
   int64_t target_bitrate_ = 0;
   int64_t available_transport_bitrate_ = 0;
 

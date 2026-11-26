@@ -108,6 +108,9 @@ IceTransportController::IceTransportController(
   media_config_.video_content_type = video_content_type;
   media_config_.video_degradation_preference =
       video_degradation_preference;
+  if (const char* v = std::getenv("MINIRTC_ZERO_HZ_SCREENSHARE")) {
+    zero_hz_screenshare_enabled_ = !(v[0] == '0' && v[1] == '\0');
+  }
   SetPeriod(std::chrono::milliseconds(25));
   SetThreadName("IceTransportController");
 }
@@ -1036,6 +1039,33 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       return 0;
     }
 
+    // 0 Hz screenshare: suppress pixel-identical frames BEFORE the RawFrame
+    // copy/allocation. Runs on the capture thread under stream_senders_mutex_,
+    // which is the same lock guarding every other StreamContext field the
+    // controller ticks read. A pending key-frame request always passes so
+    // FIR/PLI responses are never suppressed, including while idle.
+    if (zero_hz_screenshare_enabled_ &&
+        media_config_.video_content_type ==
+            MiniRtcVideoContentType::ScreenContent) {
+      bool keyframe_pending = b_force_i_frame_.load();
+      if (!keyframe_pending) {
+        std::lock_guard<std::mutex> keyframe_lock(force_i_frame_streams_mutex_);
+        keyframe_pending = force_i_frame_streams_.count(channel_name) != 0;
+      }
+      const auto verdict = context->zero_hz_detector.Evaluate(
+          video_frame, native_frame, clock_->CurrentTimeMs(),
+          keyframe_pending);
+      if (verdict == ZeroHzFrameDetector::Verdict::kDrop) {
+        context->zero_hz_dropped_frame_total.fetch_add(
+            1, std::memory_order_relaxed);
+        return 0;
+      }
+      if (verdict == ZeroHzFrameDetector::Verdict::kHeartbeat) {
+        context->zero_hz_heartbeat_frame_total.fetch_add(
+            1, std::memory_order_relaxed);
+      }
+    }
+
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
     using StageClock = std::chrono::steady_clock;
     const bool sample_timings = get_logger()->should_log(spdlog::level::debug);
@@ -1673,10 +1703,19 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     }
   }
 
+  // 0 Hz screenshare: an idle stream encodes only 2 fps heartbeat frames by
+  // design, so the raw encoded/capture frame-rate comparisons below would
+  // misread intentional suppression as encoder failure or a capture-limited
+  // source and trigger spurious resolution downgrades. While idle, both the
+  // low-frame-rate and capture-limited verdicts are masked; pacer/queue
+  // pressure signals stay live because heartbeats still exercise them.
+  const bool zero_hz_idle = zero_hz_screenshare_enabled_ &&
+                            context->zero_hz_detector.idle();
   const bool encoded_frame_rate_below_minimum =
-      context->encoded_frame_rate_ready &&
+      !zero_hz_idle && context->encoded_frame_rate_ready &&
       context->measured_encoded_frame_rate < minimum_frame_rate;
   const bool encoded_frame_rate_persistently_low =
+      !zero_hz_idle &&
       VideoAdaptationPolicy::IsEncodedFrameRatePersistentlyLow(
           media_config_.max_frame_rate, context->encoded_frame_rate_windows,
           context->encoded_frame_rate_valid_window_count, balanced);
@@ -1687,10 +1726,12 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       context->frame_admission_capture_samples,
       context->frame_admission_pacer_rejected_samples,
       context->frame_admission_encode_queue_dropped_samples, balanced);
-  const bool capture_limited = VideoAdaptationPolicy::IsCaptureLimited(
-      media_config_.max_frame_rate, context->frame_admission_metrics_ready,
-      context->measured_capture_input_frame_rate,
-      context->measured_encoded_frame_rate, balanced);
+  const bool capture_limited =
+      !zero_hz_idle &&
+      VideoAdaptationPolicy::IsCaptureLimited(
+          media_config_.max_frame_rate, context->frame_admission_metrics_ready,
+          context->measured_capture_input_frame_rate,
+          context->measured_encoded_frame_rate, balanced);
   const bool startup_critical_encode_backlog_candidate =
       queue_delay_ms >= kCriticalQueueDelayMs &&
       (!context->encoded_frame_rate_ready ||
