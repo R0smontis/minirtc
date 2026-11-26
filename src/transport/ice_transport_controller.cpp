@@ -1742,15 +1742,21 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   }
 #endif
   if (context->resolution_upgrade_probe_active &&
-      static_cast<int>(encoded_frame.EncodedWidth()) ==
-          context->resolution_upgrade_probe_target_width &&
-      static_cast<int>(encoded_frame.EncodedHeight()) ==
-          context->resolution_upgrade_probe_target_height) {
+      VideoAdaptationPolicy::IsProbeEncodedFrame(
+          context->source_width, context->source_height,
+          context->resolution_upgrade_probe_target_width,
+          context->resolution_upgrade_probe_target_height,
+          static_cast<int>(encoded_frame.EncodedWidth()),
+          static_cast<int>(encoded_frame.EncodedHeight()))) {
     if (context->resolution_upgrade_probe_measurement_started_ms == 0) {
       // Measure capture and output over the same interval, starting after the
       // encoder has applied the new size and produced its first key frame.
       context->resolution_upgrade_probe_measurement_started_ms = now_ms;
       context->resolution_upgrade_probe_capture_start = capture_input_total;
+      LOG_INFO(
+          "Resolution upgrade probe measurement started: channel={} "
+          "apply_latency_ms={}",
+          channel_name, now_ms - context->resolution_upgrade_probe_started_ms);
     } else {
       ++context->resolution_upgrade_probe_sample_count;
     }
@@ -1877,15 +1883,8 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
             ? capture_input_total -
                   context->resolution_upgrade_probe_capture_start
             : 0;
-    const int probe_frame_rate =
-        probe_duration_ms > 0
-            ? static_cast<int>(
-                  (static_cast<int64_t>(
-                       context->resolution_upgrade_probe_sample_count) *
-                       1000 +
-                   probe_duration_ms / 2) /
-                  probe_duration_ms)
-            : 0;
+    const int probe_frame_rate = VideoAdaptationPolicy::ProbeMeasuredFrameRate(
+        context->resolution_upgrade_probe_sample_count, probe_duration_ms);
     const bool probe_backlogged =
         sustained_severe_encode_backlog || sustained_critical_encode_backlog ||
         // A one-second trial finishes before the ordinary pressure sustain
@@ -1900,8 +1899,9 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         probe_capture_samples <
             VideoAdaptationPolicy::kMinimumPacerAdmissionSamples;
     const bool probe_frame_rate_too_low =
-        probe_duration_ms >= kUpgradeProbeMinDurationMs &&
-        !insufficient_capture && probe_frame_rate < minimum_upgrade_frame_rate;
+        VideoAdaptationPolicy::IsProbeFrameRateConclusivelyLow(
+            probe_duration_ms, insufficient_capture, probe_frame_rate,
+            minimum_upgrade_frame_rate);
     const bool probe_qp_too_high =
         probe_duration_ms >= kUpgradeProbeMinDurationMs &&
         context->normalized_qp_ewma >= 0.0f &&

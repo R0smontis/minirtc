@@ -19,13 +19,21 @@ namespace minirtc {
 // transient (thermal spike, another application's encode burst, a UI
 // animation) must not pin the session at half resolution forever: the
 // transport re-probes the ceiling with an exponential backoff
-// (30s -> 60s -> 120s, capped) using the ordinary upgrade-probe machinery,
-// which rolls back within about a second when the frame rate collapses. A
-// successful re-probe clears the ceiling and resets the backoff; the backoff
-// also resets when the source geometry or encoder configuration changes.
-// While the encoder is saturated no re-probe launches and the backoff
-// deadline is pushed out, so a permanently slow encoder pays at most one
-// one-second degraded probe per backoff interval.
+// (30s -> 60s -> 120s, capped) using the ordinary upgrade-probe machinery.
+// A failed probe rolls back once its measured frame rate is conclusively
+// below the upgrade bar: the measurement starts after the first key frame at
+// the trial size, so the reconfigure/keyframe stall never counts as evidence,
+// and a sustained shortfall is conclusive after
+// VideoAdaptationPolicy::kProbeFrameRateFailureWindowMs (500 ms) of clean
+// measurement. The end-to-end degraded cost of one failed probe is therefore
+// roughly the encoder apply latency (~70 ms) plus that half-second window —
+// well under a second of degraded frame rate, not the several seconds the
+// resolution-not-applied timeout used to cost when the probe target never
+// matched the fitted encode size. A successful re-probe clears the ceiling
+// and resets the backoff; the backoff also resets when the source geometry or
+// encoder configuration changes. While the encoder is saturated no re-probe
+// launches and the backoff deadline is pushed out, so a permanently slow
+// encoder pays at most one sub-second degraded probe per backoff interval.
 //
 // The pure state machine lives here, separate from the transport controller,
 // so the backoff/gating contract can be unit tested without an ICE transport.

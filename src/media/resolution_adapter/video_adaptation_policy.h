@@ -11,6 +11,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
+
+#include "video_resolution_limit.h"
 
 namespace minirtc {
 
@@ -244,9 +247,10 @@ public:
   }
 
   // Re-probing into a still-saturated encoder re-measures the overload it
-  // already lives in and costs a second of degraded frame rate for nothing.
-  // Saturation defers the deadline rather than advancing the ladder, because
-  // a probe that never ran is not evidence about capacity.
+  // already lives in and costs a sub-second degraded probe for nothing (the
+  // conclusive-failure window is kProbeFrameRateFailureWindowMs). Saturation
+  // defers the deadline rather than advancing the ladder, because a probe that
+  // never ran is not evidence about capacity.
   static bool IsEncoderSaturated(bool sustained_encode_backlog,
                                  bool sustained_severe_encode_backlog,
                                  bool sustained_critical_encode_backlog,
@@ -260,6 +264,81 @@ public:
            startup_critical_encode_backlog || sustained_high_encode_queue_drop ||
            (encoded_frame_rate_ready &&
             measured_encoded_frame_rate < minimum_upgrade_frame_rate);
+  }
+
+  // Resolution upgrade-probe lifecycle decisions, kept pure so the verdict
+  // contract can be unit tested without an ICE transport.
+
+  // The encoded dimensions a probe target actually produces end to end. The
+  // transport clamps every adaptation target with FitVideoResolution before
+  // scaling, re-deriving the scale from the source and re-rounding to even
+  // (video_resolution_limit.h). A ladder rung such as 2242x1456 therefore
+  // reaches the encoder as 2240x1456, NOT the rung value itself. The probe
+  // measurement must compare the encoder output against this fitted size:
+  // comparing against the raw rung never matches, the measurement never
+  // starts, and the probe can only end on the resolution-not-applied timeout
+  // (kUpgradeProbeInputWaitMs), which is what made every failed probe cost
+  // ~5 s regardless of how quickly the frame rate collapse was conclusive.
+  static std::pair<int, int> ProbeEncodedSize(int source_width,
+                                              int source_height,
+                                              int probe_target_width,
+                                              int probe_target_height) {
+    return FitVideoResolution(source_width, source_height, probe_target_width,
+                              probe_target_height);
+  }
+
+  // An encoded frame belongs to the probe measurement when it is produced at
+  // the size the probe target actually reaches end to end.
+  static bool IsProbeEncodedFrame(int source_width, int source_height,
+                                  int probe_target_width,
+                                  int probe_target_height, int encoded_width,
+                                  int encoded_height) {
+    const auto fitted =
+        ProbeEncodedSize(source_width, source_height, probe_target_width,
+                         probe_target_height);
+    return fitted.first > 0 && encoded_width == fitted.first &&
+           encoded_height == fitted.second;
+  }
+
+  // Frame rate a probe measures over its window, rounding half up. Returns 0
+  // before the measurement has started.
+  static int ProbeMeasuredFrameRate(int64_t sample_count,
+                                    int64_t probe_duration_ms) {
+    if (probe_duration_ms <= 0) return 0;
+    return static_cast<int>(
+        (sample_count * 1000 + probe_duration_ms / 2) / probe_duration_ms);
+  }
+
+  // The minimum frame-rate evidence window before a probe may be declared
+  // failed. This is deliberately much shorter than the success/acceptance
+  // window, and it is NOT a relaxation of the success criteria: acceptance
+  // still requires the full measurement window. The asymmetry is sound because
+  // of how the measurement is started. The measurement clock starts only when
+  // the encoder produces its first frame at the new size — a keyframe — so the
+  // reconfigure and keyframe stall at probe start are entirely BEFORE the
+  // window and never enter the rate statistics. Every frame inside the window
+  // is a steady-state delta frame. A healthy encoder therefore has no reason
+  // to sit below the upgrade bar for a sustained stretch of the window: if it
+  // can sustain the bar it is above it within a frame or two of the keyframe,
+  // and a shortfall that persists for half a second of clean delta-frame
+  // production is the encoder's real capacity, not a transient. Waiting longer
+  // only re-measures the same incapacity while the output stays degraded.
+  static constexpr int64_t kProbeFrameRateFailureWindowMs = 500;
+
+  // Whether a probe whose measurement is underway has conclusively failed on
+  // frame rate. The reconfigure/keyframe blip cannot be miscounted because it
+  // is before the measurement window (see above). Inside the window the
+  // shortfall is conclusive once kProbeFrameRateFailureWindowMs of clean
+  // delta-frame production has elapsed below the bar; a marginal probe at or
+  // above the bar never trips this and runs its full measurement before being
+  // accepted, so the success criteria are unchanged.
+  static bool IsProbeFrameRateConclusivelyLow(int64_t probe_duration_ms,
+                                              bool insufficient_capture,
+                                              int probe_frame_rate,
+                                              int minimum_upgrade_frame_rate) {
+    return probe_duration_ms >= kProbeFrameRateFailureWindowMs &&
+           !insufficient_capture &&
+           probe_frame_rate < minimum_upgrade_frame_rate;
   }
 };
 
