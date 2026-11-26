@@ -1,6 +1,7 @@
 #include "rtp_video_receiver.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <iterator>
 #include <vector>
 
@@ -1630,23 +1631,32 @@ bool RtpVideoReceiver::SendKeyFrameRequest(
   const int64_t fir_retry_interval_ms =
       measured_rtt_ms > 0 ? std::max<int64_t>(300, 3 * measured_rtt_ms) : 600;
   constexpr int64_t kFailedFirRetryIntervalMs = 500;
+  // Hard floor on the keyframe-request cadence, independent of the RTT-scaled
+  // interval and of which trigger path asked; the pure decision lives in
+  // video_recovery_timing.h so it is unit-testable without a receiver.
   // A keyframe received after the latest FIR has now been explicitly
   // abandoned. Retry it without waiting for the normal in-flight allowance.
   // Recheck under the send lock: an older failure must not bypass a newer
   // request's cooldown or a completed request. IsReceivingKeyFrame above
-  // still protects any newer keyframe making forward progress.
+  // still protects any newer keyframe making forward progress. The bypass
+  // itself is bounded at half the hard floor: it exists to recover quickly
+  // from a corrupted keyframe, not to exempt the stream from the storm
+  // throttle that every other trigger path obeys.
   const bool retry_failed_keyframe =
       failed_keyframe &&
       keyframe_request_in_flight_.load(std::memory_order_relaxed) &&
       failed_keyframe->request_generation ==
           keyframe_request_generation_.load(std::memory_order_relaxed) &&
       failed_keyframe->arrival_ms >= last_keyframe_request_ms_ &&
+      video_recovery::FailedKeyFrameBypassTimingOpen(now_ms,
+                                                     last_keyframe_request_ms_) &&
       (!keyframe_request_timestamp_floor_ ||
        !webrtc::AheadOf(*keyframe_request_timestamp_floor_,
                        failed_keyframe->timestamp));
-  if (now_ms <
-          next_keyframe_request_ms_.load(std::memory_order_relaxed) &&
-      !retry_failed_keyframe) {
+  if (!video_recovery::MaySendKeyFrameRequest(
+          now_ms, last_keyframe_request_ms_,
+          next_keyframe_request_ms_.load(std::memory_order_relaxed),
+          retry_failed_keyframe)) {
     recovery_fir_suppressed_.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
