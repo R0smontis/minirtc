@@ -313,6 +313,19 @@ void VideoChannelSend::OnRttUpdate(int64_t rtt_ms) {
   });
 }
 
+void VideoChannelSend::OnLossUpdate(float fraction_loss, int64_t jitter_ms) {
+  // Serialized onto the history queue exactly like SetRtt: RtpPacketHistory
+  // is not thread-safe and both signals are consumed inside VerifyRtt.
+  if (!task_queue_history_ || history_shutdown_.load()) {
+    return;
+  }
+  task_queue_history_->PostTask([this, fraction_loss, jitter_ms] {
+    if (!history_shutdown_.load()) {
+      rtp_packet_history_.SetLossSignals(fraction_loss, jitter_ms);
+    }
+  });
+}
+
 void VideoChannelSend::ProcessPendingNacks() {
   constexpr size_t kMaxNacksPerTask = 512;
   std::vector<uint16_t> packet_ids;

@@ -95,6 +95,10 @@ class MediaChannel {
   }
 
   virtual void OnRttUpdate(int64_t rtt_ms) {}
+  // RTCP receiver-report loss/jitter evidence for this channel's media SSRC.
+  // fraction_loss in [0, 1]; jitter in milliseconds. Video senders use it for
+  // loss-aware RTX duplicate suppression; other channels ignore it.
+  virtual void OnLossUpdate(float fraction_loss, int64_t jitter_ms) {}
   virtual void OnClockOffset(int64_t offset_us, int64_t rtt_us) {}
   virtual void ResetClockOffset() {}
 

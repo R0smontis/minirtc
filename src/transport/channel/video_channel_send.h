@@ -56,6 +56,8 @@ class VideoChannelSend : public MediaChannel {
     return padding_packetizer_ != nullptr;
   }
 
+  void OnLossUpdate(float fraction_loss, int64_t jitter_ms) override;
+
  public:
   void Initialize(rtp::PAYLOAD_TYPE payload_type,
                   std::shared_ptr<PacedSender> packet_sender) override;

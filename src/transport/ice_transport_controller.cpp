@@ -4085,6 +4085,23 @@ void IceTransportController::OnReceiverReport(
   {
     std::shared_lock lock(stream_senders_mutex_);
     for (const RtcpReportBlock& report_block : report_block_datas) {
+      for (const auto& [_, context] : stream_senders_) {
+        if (context && context->type == StreamType::kVideo &&
+            context->transceiver &&
+            context->ssrc.value_or(0) == report_block.SourceSsrc()) {
+          // Loss/jitter evidence feeds loss-aware RTX suppression even when
+          // the block carries no usable RTT sample. Jitter arrives in RTP
+          // timestamp units of the media clock (90 kHz for video).
+          context->transceiver->OnLossUpdate(
+              report_block.FractionLost() / 255.0f,
+              static_cast<int64_t>(report_block.Jitter()) / 90);
+          if (report_block.HasRtt() && report_block.LastRtt() > 0 &&
+              report_block.LastRtt() <= 2000) {
+            context->transceiver->OnRttUpdate(report_block.LastRtt());
+          }
+          break;
+        }
+      }
       if (!report_block.HasRtt() || report_block.LastRtt() <= 0 ||
           report_block.LastRtt() > 2000) {
         continue;
@@ -4094,14 +4111,6 @@ void IceTransportController::OnReceiverReport(
           transport_rtt_ms.has_value()
               ? std::min(*transport_rtt_ms, report_block.LastRtt())
               : report_block.LastRtt();
-      for (const auto& [_, context] : stream_senders_) {
-        if (context && context->type == StreamType::kVideo &&
-            context->transceiver &&
-            context->ssrc.value_or(0) == report_block.SourceSsrc()) {
-          context->transceiver->OnRttUpdate(report_block.LastRtt());
-          break;
-        }
-      }
     }
   }
 

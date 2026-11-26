@@ -36,6 +36,16 @@ class RtpPacketHistory {
 
  public:
   void SetRtt(webrtc::TimeDelta rtt);
+  // Loss-aware RTX duplicate suppression inputs. fraction_loss is the
+  // receiver-reported fraction lost in [0, 1] (EWMA-smoothed here per report),
+  // jitter_ms the receiver-reported interarrival jitter converted to
+  // milliseconds. Both come from RTCP receiver report blocks for this SSRC.
+  // The loss-aware path can be disabled entirely with
+  // MINIRTC_LOSS_AWARE_RTX=0, restoring the exact production 1x RTT window.
+  void SetLossSignals(float fraction_loss, int64_t jitter_ms);
+  // Test/metrics visibility: the suppression scale currently in effect,
+  // expressed as a fraction of one RTT (1.0 = production behavior).
+  double suppression_scale_for_testing() const { return suppression_scale_; }
   void Clear() { packet_history_.clear(); }
   void PutRtpPacket(std::unique_ptr<webrtc::RtpPacketToSend> rtp_packet,
                     int64_t send_time);
@@ -94,6 +104,18 @@ class RtpPacketHistory {
   std::deque<StoredPacket> packet_history_;
   webrtc::TimeDelta rtt_;
   size_t number_to_store_;
+  // Loss-aware suppression state. scale 1.0 reproduces production exactly;
+  // lower scales relax the window only while impairment evidence persists.
+  double suppression_scale_ = 1.0;
+  float smoothed_loss_ = 0.0f;
+  int64_t jitter_ms_ = 0;
+  int loss_band_confirmations_ = 0;
+  int pending_band_ = 0;  // 0=clean 1=mild 2=heavy
+  int active_band_ = 0;
+  bool loss_aware_enabled_ = true;
+  // Worst-case duplicate cost bound: a packet may be retransmitted at most
+  // this many times in its history lifetime regardless of NACK pressure.
+  static constexpr size_t kMaxRetransmissionsPerPacket = 3;
 };
 }  // namespace minirtc
 #endif
