@@ -1085,22 +1085,14 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     const uint64_t settings_generation = context->video_settings_generation;
     // Clamp even the first frame and any stale adaptation target after a
     // display/viewport change. Scaling happens once, on the encode queue.
-    // The even-only clamp strips the height alignment the resolution ladder
-    // deliberately selects (2094x1360 would clamp to 2094x1358, moving the
-    // encoder from its fast aligned path to the slow unaligned one at the
-    // same pixel count), so re-fit the clamped size back onto the alignment
-    // grid in a small neighborhood. RefitEncodeAligned is a no-op for
-    // already-aligned or native sizes.
-    const auto clamped_resolution = FitVideoResolution(
+    // FitVideoResolution already produces even dimensions that preserve the
+    // source aspect as exactly as even sizing allows, which is what the
+    // resolution ladder selects as well, so the clamped size is used
+    // directly with no further adjustment.
+    const auto target_resolution = FitVideoResolution(
         source_width, source_height,
         context->target_width.value_or(source_width),
         context->target_height.value_or(source_height));
-    const auto target_resolution =
-        resolution_adapter_
-            ? resolution_adapter_->RefitEncodeAligned(
-                  source_width, source_height, clamped_resolution.first,
-                  clamped_resolution.second)
-            : clamped_resolution;
     const int target_width = target_resolution.first;
     const int target_height = target_resolution.second;
     encode_queue->PostTask([weak_self, weak_context, encode_queue, channel_name,

@@ -45,15 +45,6 @@ class ResolutionAdapter {
   std::pair<int, int> GetNextHigherResolution(int current_w, int current_h,
                                               int source_w, int source_h);
 
-  // Re-fit a clamped target size onto the encoder's fast alignment grid
-  // without changing it materially: a viewport/even-parity clamp can strip
-  // the height alignment the ladder deliberately chose, silently moving the
-  // encoder onto its slow unaligned path. Returns the input unchanged when
-  // already aligned, when no aligned size exists nearby, or when the input
-  // is invalid.
-  std::pair<int, int> RefitEncodeAligned(int source_w, int source_h,
-                                         int target_w, int target_h) const;
-
  public:
   std::vector<ResolutionBitrateLimits> GetBitrateLimits() const;
 
