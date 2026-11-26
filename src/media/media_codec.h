@@ -86,6 +86,19 @@ inline bool IsValidVideoFrameRate(int frame_rate) {
   return false;
 }
 
+// Human-readable wire codec family for session observability lines.
+inline const char* VideoCodecTypeName(VideoCodecType type) {
+  switch (type) {
+    case VideoCodecType::H264:
+      return "H264";
+    case VideoCodecType::AV1:
+      return "AV1";
+    case VideoCodecType::H265:
+      return "H265";
+  }
+  return "unknown";
+}
+
 class MediaCodecConfig {
  public:
   MediaCodecConfig()

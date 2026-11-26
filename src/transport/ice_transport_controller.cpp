@@ -100,6 +100,7 @@ IceTransportController::IceTransportController(
       native_video_output_(false),
       is_running_(true),
       congestion_window_size_(DataSize::PlusInfinity()) {
+  creation_time_us_ = clock_ ? clock_->CurrentTimeUs() : 0;
   starting_bitrates_ = starting_bitrates;
   disable_receiver_padding_probing_ = disable_receiver_padding_probing;
   media_config_.desktop_realtime_rate_control = desktop_realtime_rate_control;
@@ -359,6 +360,34 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
           }
 
           self->OnSentPacket(*packet, feedback_registration, pacing_info);
+
+          if (packet->packet_type() == webrtc::RtpPacketMediaType::kVideo &&
+              packet->is_first_packet_of_frame()) {
+            if (self->frames_sent_total_.fetch_add(1, std::memory_order_acq_rel) == 0)
+              self->first_sent_time_us_.store(self->clock_->CurrentTimeUs(),
+                                              std::memory_order_release);
+            if (!self->first_frame_sent_logged_.exchange(
+                    true, std::memory_order_acq_rel)) {
+              const int64_t first_encode_us =
+                  self->first_encode_time_us_.load(std::memory_order_acquire);
+              if (first_encode_us != 0) {
+                LOG_INFO(
+                    "First encoded frame sent: remote={} codec={} "
+                    "since_ready_ms={} since_encode_ms={}",
+                    self->remote_user_id_,
+                    VideoCodecTypeName(self->video_codec_type_),
+                    self->MediaReadyElapsedMs(),
+                    (self->clock_->CurrentTimeUs() - first_encode_us) / 1000);
+              } else {
+                LOG_INFO(
+                    "First encoded frame sent: remote={} codec={} "
+                    "since_ready_ms={}",
+                    self->remote_user_id_,
+                    VideoCodecTypeName(self->video_codec_type_),
+                    self->MediaReadyElapsedMs());
+              }
+            }
+          }
 
           if (packet->packet_type().has_value()) {
             switch (packet->packet_type().value()) {
@@ -1204,6 +1233,14 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
       const auto encode_start = sample_timings ? StageClock::now() : StageClock::time_point{};
 #endif
+      if (!self->first_encode_logged_.exchange(true, std::memory_order_acq_rel)) {
+        const int64_t now_us = self->clock_->CurrentTimeUs();
+        self->first_encode_time_us_.store(now_us, std::memory_order_release);
+        LOG_INFO(
+            "First frame handed to encoder: remote={} channel={} "
+            "since_ready_ms={}",
+            self->remote_user_id_, channel_name, self->MediaReadyElapsedMs());
+      }
       [[maybe_unused]] const int encode_result = context->codec->Encode(
           std::move(frame),
           [weak_self, weak_context, channel_name, queue_delay_ms,
@@ -2306,6 +2343,16 @@ int IceTransportController::OnVideoEncoded(
     return -1;
   }
 
+  frames_encoded_total_.fetch_add(1, std::memory_order_acq_rel);
+  if (!first_encoded_output_logged_.exchange(true, std::memory_order_acq_rel)) {
+    LOG_INFO(
+        "First encoded frame output: remote={} codec={} resolution={}x{} "
+        "since_ready_ms={}",
+        remote_user_id_, VideoCodecTypeName(video_codec_type_),
+        encoded_frame.EncodedWidth(), encoded_frame.EncodedHeight(),
+        MediaReadyElapsedMs());
+  }
+
   // Asynchronous encoders can finish after the transport has stopped. Avoid
   // putting their output into a paused pacer or continuing its reference chain.
   if (!media_transport_ready_.load()) {
@@ -2640,6 +2687,10 @@ void IceTransportController::UpdateMediaTransportState() {
   if (transport_ready && !media_transport_ready_.load()) {
     // Arm every video stream before publishing readiness to capture threads.
     // Repeated ICE READY notifications must not request extra key frames.
+    if (clock_) {
+      media_ready_time_us_.store(clock_->CurrentTimeUs(),
+                                 std::memory_order_release);
+    }
     FullIntraRequestAllVideoStreams();
   }
   const bool was_transport_ready =
@@ -2675,6 +2726,30 @@ void IceTransportController::UpdateMediaTransportState() {
           }
         });
   }
+}
+
+int64_t IceTransportController::MediaReadyElapsedMs() const {
+  const int64_t ready_us = media_ready_time_us_.load(std::memory_order_acquire);
+  if (ready_us == 0 || !clock_) {
+    return -1;
+  }
+  return (clock_->CurrentTimeUs() - ready_us) / 1000;
+}
+
+IceTransportController::SessionFrameStats
+IceTransportController::GetSessionFrameStats() const {
+  SessionFrameStats stats;
+  stats.frames_encoded = frames_encoded_total_.load(std::memory_order_acquire);
+  stats.frames_sent = frames_sent_total_.load(std::memory_order_acquire);
+  stats.frames_decoded = frames_decoded_total_.load(std::memory_order_acquire);
+  stats.creation_time_us = creation_time_us_;
+  stats.first_sent_time_us = first_sent_time_us_.load(std::memory_order_acquire);
+  stats.first_decoded_time_us = first_decoded_time_us_.load(std::memory_order_acquire);
+  stats.media_ready_time_us =
+      media_ready_time_us_.load(std::memory_order_acquire);
+  stats.codec_type = video_codec_type_;
+  stats.max_frame_rate = media_config_.max_frame_rate;
+  return stats;
 }
 
 std::function<int(const char*, size_t)>
@@ -2921,9 +2996,25 @@ void IceTransportController::OnReceiveCompleteFrame(
         std::move(received_frame),
         [on_receive_video, remote_user_id, channel_name,
          user_data, weak_context = std::weak_ptr<StreamContext>(stream_context),
+         weak_self,
          reservation = std::move(reservation)](const DecodedFrame* decoded_frame) {
           auto stream_context = weak_context.lock();
           if (!decoded_frame || !stream_context) return;
+          if (auto self = weak_self.lock()) {
+            if (self->frames_decoded_total_.fetch_add(1, std::memory_order_acq_rel) == 0)
+              self->first_decoded_time_us_.store(self->clock_->CurrentTimeUs(),
+                                                 std::memory_order_release);
+            if (!self->first_frame_decoded_logged_.exchange(
+                    true, std::memory_order_acq_rel)) {
+              LOG_INFO(
+                  "First frame decoded: remote={} codec={} resolution={}x{} "
+                  "since_ready_ms={}",
+                  self->remote_user_id_,
+                  VideoCodecTypeName(self->video_codec_type_),
+                  decoded_frame->DecodedWidth(), decoded_frame->DecodedHeight(),
+                  self->MediaReadyElapsedMs());
+            }
+          }
           // Asynchronous decoders deliver here on their own thread, so keep
           // the reset atomic rather than tied to the Decode call.
           stream_context->decode_inputs_without_output.store(0, std::memory_order_relaxed);
