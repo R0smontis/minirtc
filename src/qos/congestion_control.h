@@ -45,9 +45,11 @@ class CongestionControl {
   void OnProbeAborted(int cluster_id, Timestamp at_time, const char* reason);
   void OnVideoSendPaused(bool paused, Timestamp at_time);
   // Raise the target-rate ceiling when the application video budget exceeds
-  // the compile-time default. Without this the estimate is clamped to
-  // kDefaultMaxNetworkBitrateBps no matter how capable the path is, which
-  // makes a raised bitrate limit useless on fast LANs.
+  // the process cap. Without this the estimate is clamped to
+  // MaxNetworkBitrateCap() no matter how capable the path is, which makes a
+  // raised bitrate limit useless on fast LANs. Runtime updates propagate to
+  // max_data_rate_, the bandwidth estimator's min/max, and the probe
+  // controller's max — see the implementation.
   void SetMaxTargetBitrate(DataRate bitrate);
   void SetMaxTotalAllocatedBitrate(DataRate bitrate);
 
@@ -56,6 +58,10 @@ class CongestionControl {
 
   void MaybeTriggerOnNetworkChanged(NetworkControlUpdate* update,
                                     Timestamp at_time);
+  // Read-only view of the active target-rate ceiling, exposed so unit tests
+  // can verify that SetMaxTargetBitrate actually reaches max_data_rate_ (the
+  // D2 regression this guards: a setter that touched only probe allocation).
+  DataRate max_data_rate_for_testing() const { return max_data_rate_; }
 
  private:
   void ClampConstraints();

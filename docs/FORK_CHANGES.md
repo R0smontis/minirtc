@@ -65,6 +65,23 @@ The fork extends upstream minirtc in these independent areas:
   (`hevc_sps_chroma.h`) to verify the effective chroma format with a fallback
   chain, and the VideoToolbox encoder/decoder plus the CVPixelBuffer scaler carry
   the extended pixel formats. Default remains 4:2:0.
+- **High-bitrate ceiling (D2)** — the network/encoder bitrate ceilings are
+  raised from 20/30 Mbps to 80/100 Mbps so crisp 4K60, high-frame-rate and
+  4:4:4 10-bit sessions are no longer throttled below what a clean LAN or
+  fast WAN can carry. The ceiling is a limit, not a target: congestion control
+  still discovers the real path capacity, so constrained links are unaffected.
+  Every consumer of the retired compile-time constants — the congestion-control
+  initial `TargetRateConstraints.max_data_rate`, the probe controller's
+  fallback maximum, the web QoS estimator clamps, the encoder backends'
+  default max bitrate, and the `MiniRtcUpdateVideoBitrateLimit` acceptance
+  bound — now resolves one process-wide value. Exact same-binary A/B of the
+  old and new ceilings is available through the
+  `MINIRTC_MAX_NETWORK_BITRATE_BPS` / `MINIRTC_MAX_ENCODER_BITRATE_BPS`
+  environment overrides (values in [1M, 500M] replace the default; anything
+  else keeps it). The direct/relay start-bitrate validation range follows the
+  same ceiling, and `CongestionControl::SetMaxTargetBitrate` is pinned by a
+  unit test to propagate into the live `max_data_rate_` rather than only the
+  probe allocation.
 
 ## Modified upstream files
 
@@ -84,9 +101,11 @@ The fork extends upstream minirtc in these independent areas:
 | `src/media/video/encode/video_toolbox/video_toolbox_encoder.mm` | High-frame-rate encode, in-flight admission, and hardware encoder priming. |
 | `src/pc/direct_peer.cpp` | Direct-peer signaling for new capabilities. |
 | `src/pc/peer_connection.cpp` | Frame-rate normalization generalization. |
-| `src/qos/congestion_control.cpp` | Congestion-control adjustments for high frame-rate. |
+| `src/qos/congestion_control.cpp` | Congestion-control adjustments for high frame-rate, and the D2 ceiling resolution for the initial target-rate constraints. |
+| `src/qos/web/web_qos_controller.cpp` | D2 ceiling resolution for the web estimator clamps. |
+| `src/common/bitrate_limits.h` | D2 raised network/encoder ceilings (80/100 Mbps), process-wide env-overridable cap resolution, and start-bitrate validation against the resolved cap. |
 | `src/qos/congestion_control.h` | Declarations for the above. |
-| `src/qos/probe_controller.cc` | Probe/start-bitrate adjustments. |
+| `src/qos/probe_controller.cc` | Probe/start-bitrate adjustments; the fallback probing maximum resolves the D2 process ceiling. |
 | `src/qos/probe_controller.h` | Declarations for the above. |
 | `src/rtc/minirtc_inner.cpp` | API glue for new capabilities. |
 | `src/statistics/io_statistics.cpp` | Per-cause drop-counter plumbing. |
@@ -97,7 +116,7 @@ The fork extends upstream minirtc in these independent areas:
 | `src/transport/datachannel_transport.cpp` | Datachannel transport adjustments. |
 | `src/transport/ice_transport.cpp` | ICE transport adjustments. |
 | `src/transport/ice_transport.h` | Declarations for the above. |
-| `src/transport/ice_transport_controller.cpp` | Encode admission, per-cause counters, scaler integration, encoder-throughput-ceiling recovery, resolution-upgrade probing, and the dynamic FPS-cap degradation ladder (D6a). |
+| `src/transport/ice_transport_controller.cpp` | Encode admission, per-cause counters, scaler integration, encoder-throughput-ceiling recovery, resolution-upgrade probing, the dynamic FPS-cap degradation ladder (D6a), and the D2-ceiling-bound bitrate-limit acceptance. |
 | `src/transport/ice_transport_controller.h` | Declarations for the above. |
 | `xmake.lua` | Build wiring for scaler/jitter sources. |
 | `src/media/video/decode/video_toolbox/video_toolbox_decoder.mm` | 4:4:4 10-bit HEVC decode and pixel-format handling (D10). |

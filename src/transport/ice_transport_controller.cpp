@@ -3718,27 +3718,35 @@ bool IceTransportController::InstallSrtpSessions() {
 }
 
 int IceTransportController::UpdateVideoBitrateLimit(int max_bitrate_bps) {
+  // The acceptance range is a stable API contract — [0, 100M] before and after
+  // D2 — so a gallery demand at the top tier never invalidates the whole
+  // settings batch. The applied budget is clamped to the process network
+  // ceiling (env-overridable): a demand above the ceiling cannot be realized
+  // on the wire anyway, and an env-capped control arm degrades gracefully
+  // instead of rejecting what the default build accepts.
   if (!is_running_.load() || !task_queue_cc_ || max_bitrate_bps < 0 ||
       max_bitrate_bps > 100'000'000) return -1;
+  const int effective_bitrate_bps =
+      std::min(max_bitrate_bps, MaxNetworkBitrateCap());
   std::weak_ptr<IceTransportController> weak = shared_from_this();
-  return task_queue_cc_->PostTask([weak, max_bitrate_bps] {
+  return task_queue_cc_->PostTask([weak, effective_bitrate_bps] {
     auto self = weak.lock();
     if (!self || !self->is_running_.load()) return;
-    if (self->video_bitrate_limit_bps_ == max_bitrate_bps) return;
-    self->video_bitrate_limit_bps_ = max_bitrate_bps;
+    if (self->video_bitrate_limit_bps_ == effective_bitrate_bps) return;
+    self->video_bitrate_limit_bps_ = effective_bitrate_bps;
     if (self->controller_) {
       self->controller_->SetMaxTotalAllocatedBitrate(
-          DataRate::BitsPerSec(max_bitrate_bps));
-      // The congestion-control target is otherwise clamped to the 20 Mbps
-      // compile-time default, so an application budget above that could never
-      // be reached even on a perfect LAN. Let the estimate ramp toward the
-      // configured budget; values at or below the default keep the safer
-      // compile-time ceiling.
+          DataRate::BitsPerSec(effective_bitrate_bps));
+      // The congestion-control target is otherwise clamped to the process
+      // ceiling, so an application budget above that could never be reached
+      // even on a perfect LAN. Let the estimate ramp toward the configured
+      // budget; values at or below the ceiling keep the ceiling as the bound.
+      // A zero budget means "no application cap" and keeps the ceiling too.
       self->controller_->SetMaxTargetBitrate(DataRate::BitsPerSec(
-          std::max(max_bitrate_bps, kDefaultMaxNetworkBitrateBps)));
+          std::max(effective_bitrate_bps, MaxNetworkBitrateCap())));
     }
     if (self->paced_sender_)
-      self->paced_sender_->SetProbeBitrateLimit(max_bitrate_bps);
+      self->paced_sender_->SetProbeBitrateLimit(effective_bitrate_bps);
     self->UpdateFecProtection();
     self->UpdateVideoBitrateAllocation();
   }) ? 0 : -1;

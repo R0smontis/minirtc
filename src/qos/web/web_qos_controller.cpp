@@ -19,7 +19,7 @@ WebQosController::WebQosController(int64_t now_ms)
     : started_ms_(now_ms), last_feedback_ms_(now_ms), last_update_ms_(now_ms) {
   estimator_.SetBitrates(DataRate::BitsPerSec(budget_.network_bps),
                          DataRate::BitsPerSec(kMinNetworkBps),
-                         DataRate::BitsPerSec(kDefaultMaxNetworkBitrateBps),
+                         DataRate::BitsPerSec(MaxNetworkBitrateCap()),
                          Timestamp::Millis(now_ms));
 }
 
@@ -83,7 +83,7 @@ void WebQosController::ApplyReceiverLimit(int64_t now_ms) {
       DataRate::BitsPerSec(
           std::clamp(std::max({budget_.receiver_bps, probe_floor_bps_,
                               acknowledged_bps_}),
-                     kMinNetworkBps, kDefaultMaxNetworkBitrateBps)));
+                     kMinNetworkBps, MaxNetworkBitrateCap())));
 }
 
 void WebQosController::OnReceiverReport(int64_t lost, int64_t expected,
@@ -292,7 +292,7 @@ WebQosController::Budget WebQosController::Update(int64_t now_ms,
       static_cast<int>((budget_.network_bps * 0.15 + 10000) * seconds);
   budget_.network_bps =
       std::clamp(std::min(desired, budget_.network_bps + increase),
-                 kMinNetworkBps, kDefaultMaxNetworkBitrateBps);
+                 kMinNetworkBps, MaxNetworkBitrateCap());
   if (recovery_probe)
     budget_.network_bps = std::max(budget_.network_bps, kRecoveryProbeBps);
   // Ten-millisecond Opus packets include substantial per-packet overhead.

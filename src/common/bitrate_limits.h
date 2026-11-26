@@ -4,20 +4,62 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <cstdlib>
 #include <string_view>
 
 namespace minirtc {
 
-inline constexpr int kDefaultMaxNetworkBitrateBps = 20'000'000;
-inline constexpr int kDefaultMaxEncoderBitrateBps = 30'000'000;
+// D2 high-bitrate ceiling: 80 Mbps network / 100 Mbps encoder. The previous
+// 20/30 Mbps ceiling predates the adaptive playout buffer (D4), the 4 MiB UDP
+// socket buffers (D7a) and the fps-cap ladder (D6a) that make high-rate
+// operation safe; it capped crisp 4K60/144fps and HEVC 4:4:4 10-bit sessions
+// well below what a clean LAN or fast WAN can carry. The cap is a *ceiling*,
+// not a target: congestion control still discovers the real path capacity, so
+// constrained links are unaffected.
+inline constexpr int kDefaultMaxNetworkBitrateBps = 80'000'000;
+inline constexpr int kDefaultMaxEncoderBitrateBps = 100'000'000;
 inline constexpr int kMaxEncoderOvershootPercent = 50;
+
+// Runtime cap override so an exact A/B of e.g. 20M vs 80M can run against the
+// same binary: when MINIRTC_MAX_NETWORK_BITRATE_BPS /
+// MINIRTC_MAX_ENCODER_BITRATE_BPS parses as an integer in [1M, 500M] it
+// replaces the compile-time ceiling entirely — 20M reproduces the pre-D2
+// control arm, higher values buy experiment headroom. Unset, empty, or
+// out-of-range values keep the compile-time default. The result is cached at
+// first use so every consumer agrees on one value for the process lifetime.
+inline int ParseBitrateCapEnv(const char* value, int fallback) {
+  if (!value || !*value) return fallback;
+  int bps = 0;
+  const std::string_view view(value);
+  const auto result =
+      std::from_chars(view.data(), view.data() + view.size(), bps);
+  if (result.ec != std::errc{} || result.ptr != view.data() + view.size() ||
+      bps < 1'000'000 || bps > 500'000'000) {
+    return fallback;
+  }
+  return bps;
+}
+
+inline int MaxNetworkBitrateCap() {
+  static const int cap = ParseBitrateCapEnv(
+      std::getenv("MINIRTC_MAX_NETWORK_BITRATE_BPS"),
+      kDefaultMaxNetworkBitrateBps);
+  return cap;
+}
+
+inline int MaxEncoderBitrateCap() {
+  static const int cap = ParseBitrateCapEnv(
+      std::getenv("MINIRTC_MAX_ENCODER_BITRATE_BPS"),
+      kDefaultMaxEncoderBitrateBps);
+  return cap;
+}
 
 struct StartingBitrates {
   int direct_bps = 2'500'000;
   int relay_bps = 1'500'000;
 
   static bool IsValid(int bps) {
-    return bps >= 300'000 && bps <= kDefaultMaxNetworkBitrateBps;
+    return bps >= 300'000 && bps <= MaxNetworkBitrateCap();
   }
 
   static StartingBitrates Normalize(int direct_bps, int relay_bps) {

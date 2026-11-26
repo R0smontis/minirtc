@@ -45,7 +45,7 @@ class SvtAv1Encoder : public MediaCodec {
   uint32_t frame_height_ = 720;
   int key_frame_interval_ = 3000;
   int target_bitrate_ = MINIRTC_AVERAGE_BITRATE;
-  int max_bitrate_ = kDefaultMaxEncoderBitrateBps;
+  int max_bitrate_ = MaxEncoderBitrateCap();
   int max_payload_size_ = 1150;
   int max_fps_ = 60;
   MiniRtcVideoContentType video_content_type_ = MiniRtcVideoContentType::ScreenContent;

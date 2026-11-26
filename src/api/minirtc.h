@@ -626,11 +626,12 @@ typedef struct {
   MiniRtcOnReceiveEncodedVideo on_receive_encoded_video;
 
   /// Native P2P/direct-IP congestion-control starting estimate in bps.
-  /// Zero or values outside [300000, 20000000] use the default 2500000.
+  /// Zero or values outside [300000, cap] use the default 2500000, where cap
+  /// is the process network ceiling (80 Mbps since D2, env-overridable).
   /// INI mode reads [bandwidth] direct_start_bitrate_bps instead.
   int direct_start_bitrate_bps;
   /// Native TURN congestion-control starting estimate in bps.
-  /// Zero or values outside [300000, 20000000] use the default 1500000.
+  /// Zero or values outside [300000, cap] use the default 1500000.
   /// INI mode reads [bandwidth] relay_start_bitrate_bps instead.
   int relay_start_bitrate_bps;
   /// Suppress native padding probes until the first local video packet is queued.
@@ -951,8 +952,10 @@ MINIRTC_API int MiniRtcUpdateVideoSettings(MiniRtcPeerPtr* peer_ptr, const char*
     MiniRtcVideoDegradationPreference preference);
 
 /** Set the combined video bandwidth budget for one peer, including FEC/RTX.
- * 0 removes the limit; otherwise accepts [1, 100000000] bits per second.
- * Congestion control may allocate less. This is a sustained video target,
+ * 0 removes the limit; otherwise accepts [1, ceiling] bits per second, where
+ * the ceiling is the process cap (80 Mbps by default since D2, overridable at
+ * process start with MINIRTC_MAX_NETWORK_BITRATE_BPS). Congestion control may
+ * allocate less. This is a sustained video target,
  * not a packet shaper; audio and data are independent. Returns 0 when queued,
  * -1 for invalid input, an unknown peer or an unsupported transport.
  */

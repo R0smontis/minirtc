@@ -29,8 +29,11 @@ namespace minirtc {
 namespace webrtc {
 namespace {
 constexpr TimeDelta kMaxWaitingTimeForProbingResult = TimeDelta::Seconds(1);
-constexpr DataRate kDefaultMaxProbingBitrate =
-    DataRate::BitsPerSec(kDefaultMaxNetworkBitrateBps);
+// Probing falls back to the D2 ceiling (env-overridable) when the session
+// carries no explicit max — the ceiling is what a perfect path may reach.
+inline DataRate DefaultMaxProbingBitrate() {
+  return DataRate::BitsPerSec(MaxNetworkBitrateCap());
+}
 constexpr double kBitrateDropThreshold = 0.66;
 constexpr TimeDelta kBitrateDropTimeout = TimeDelta::Seconds(5);
 constexpr double kProbeFractionAfterDrop = 0.85;
@@ -62,7 +65,7 @@ std::vector<ProbeClusterConfig> ProbeController::SetBitrates(
   // need to set `max_bitrate_` before we call InitiateProbing.
   DataRate old_max_bitrate = max_bitrate_;
   max_bitrate_ =
-      max_bitrate.IsFinite() ? max_bitrate : kDefaultMaxProbingBitrate;
+      max_bitrate.IsFinite() ? max_bitrate : DefaultMaxProbingBitrate();
 
   switch (state_) {
     case State::kInit:
@@ -491,7 +494,7 @@ void ProbeController::Reset(Timestamp at_time) {
   time_last_probing_initiated_ = Timestamp::Zero();
   estimated_bitrate_ = DataRate::Zero();
   start_bitrate_ = DataRate::Zero();
-  max_bitrate_ = kDefaultMaxProbingBitrate;
+  max_bitrate_ = DefaultMaxProbingBitrate();
   Timestamp now = at_time;
   last_bwe_drop_probing_time_ = Timestamp::MinusInfinity();
   alr_end_time_.reset();

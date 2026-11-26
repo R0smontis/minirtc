@@ -107,7 +107,7 @@ class MediaCodecConfig {
         init_bitrate(MINIRTC_INIT_BITRATE),
         min_bitrate(MINIRTC_MIN_BITRATE),
         average_bitrate(MINIRTC_AVERAGE_BITRATE),
-        max_bitrate(kDefaultMaxEncoderBitrateBps),
+        max_bitrate(MaxEncoderBitrateCap()),
         min_frame_rate(MINIRTC_MIN_FRAME_RATE),
         max_frame_rate(MINIRTC_MAX_FRAME_RATE),
         key_frame_interval(MINIRTC_KEY_FRAME_INTERVAL),

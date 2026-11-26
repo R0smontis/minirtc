@@ -62,8 +62,9 @@ CongestionControl::CongestionControl(StartingBitrates starting_bitrates,
   starting_bitrates_ = starting_bitrates;
   TargetRateConstraints constraints;
   constraints.min_data_rate = DataRate::BitsPerSec(300000);
-  constraints.max_data_rate =
-      DataRate::BitsPerSec(kDefaultMaxNetworkBitrateBps);
+  // The D2 ceiling is resolved once per process (env override included) so a
+  // runtime-capped control arm and the default 80 Mbps ceiling share a binary.
+  constraints.max_data_rate = DataRate::BitsPerSec(MaxNetworkBitrateCap());
   constraints.starting_rate =
       DataRate::BitsPerSec(starting_bitrates_.direct_bps);
   initial_constraints_ = constraints;

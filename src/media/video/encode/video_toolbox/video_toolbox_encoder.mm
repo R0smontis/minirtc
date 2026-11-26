@@ -110,7 +110,7 @@ class VideoToolboxEncoder::Impl {
   std::atomic<int> verified_chroma_idc_{-1};
   std::atomic<bool> chroma_verification_logged_{false};
   int average_bitrate_ = MINIRTC_AVERAGE_BITRATE;
-  int max_bitrate_ = kDefaultMaxEncoderBitrateBps;
+  int max_bitrate_ = MaxEncoderBitrateCap();
   int keyframe_interval_ = 30;
   int seq_ = 0;
   bool prioritize_encoding_speed_ = false;
