@@ -1052,9 +1052,20 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         std::lock_guard<std::mutex> keyframe_lock(force_i_frame_streams_mutex_);
         keyframe_pending = force_i_frame_streams_.count(channel_name) != 0;
       }
+      const bool was_idle = context->zero_hz_detector.idle();
       const auto verdict = context->zero_hz_detector.Evaluate(
           video_frame, native_frame, clock_->CurrentTimeMs(),
           keyframe_pending);
+      if (was_idle && !context->zero_hz_detector.idle()) {
+        // Wake transition: the encoded frame-rate windows still hold
+        // heartbeat-rate (~2 fps) samples from the idle period. Without a
+        // reset they would read as encoder failure for up to three seconds
+        // after wake and trigger a spurious resolution downgrade exactly
+        // when interactive content returns. The reset only clears rate
+        // measurements; bitrate, resolution and keyframe state survive.
+        context->ResetEncodedFrameRateTracking();
+        context->post_upgrade_protection_until_ms = 0;
+      }
       if (verdict == ZeroHzFrameDetector::Verdict::kDrop) {
         context->zero_hz_dropped_frame_total.fetch_add(
             1, std::memory_order_relaxed);
