@@ -1946,43 +1946,19 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
           context->p95_encode_queue_delay_ms,
           context->last_encoder_quality_stats.qp, failed_width, failed_height,
           rollback_width, rollback_height, backoff_ms);
-      // Roll back to the largest ladder rung below the failed trial, not to
-      // the pre-probe base. For a one-rung step the two are the same size, but
-      // a fast-recovery jump can leap several rungs at once; the failed trial
-      // only incriminated the size it ran at, never the rungs it skipped.
-      // Returning to the pre-jump startup rung would throw away every rung in
-      // between and force the recovery to climb them again from the bottom.
-      // Rolling back just below the failed trial instead matches what a
-      // one-rung probe would have fallen back to. It cannot oscillate: the
-      // throughput ceiling recorded below blocks the failed trial itself, so
-      // the next upgrade probe can only target the rungs in between, and the
-      // saturation downgrade still catches a genuine overload if even this
-      // rung is too much for the encoder right now. The walk that computes it
-      // is shared with the ceiling below.
-      int recovery_width = rollback_width;
-      int recovery_height = rollback_height;
-      if (resolution_adapter_) {
-        const int64_t failed_area_rb =
-            static_cast<int64_t>(failed_width) * failed_height;
-        int step_w = rollback_width;
-        int step_h = rollback_height;
-        for (int guard = 0; guard < 64; ++guard) {
-          const auto up = resolution_adapter_->GetNextHigherResolution(
-              step_w, step_h, context->source_width, context->source_height);
-          if (up.first <= 0 || up.second <= 0) break;
-          if (static_cast<int64_t>(up.first) * up.second >= failed_area_rb)
-            break;
-          step_w = up.first;
-          step_h = up.second;
-        }
-        if (static_cast<int64_t>(step_w) * step_h >=
-            static_cast<int64_t>(rollback_width) * rollback_height) {
-          recovery_width = step_w;
-          recovery_height = step_h;
-        }
-      }
-      context->target_width = recovery_width;
-      context->target_height = recovery_height;
+      // Roll back to the pre-probe base: the size the stream was just measured
+      // healthy at. Rolling back to the largest rung below the failed trial
+      // instead was rejected — for a multi-rung fast-recovery jump that rung
+      // can sit far above what the encoder sustains, so the stream lands in
+      // saturated territory and pays the saturation downgrade's walk down in
+      // degraded frame rate before it recovers. The failed trial incriminated
+      // only the size it ran at; the base below it is the last size with
+      // evidence. The throughput ceiling recorded below, not the rollback,
+      // carries the memory of how high the ladder may climb: it blocks the
+      // failed trial itself while leaving every skipped rung inside
+      // [base, ceiling base] free to be probed on their own evidence.
+      context->target_width = rollback_width;
+      context->target_height = rollback_height;
       // A probe that fails because the encoder cannot produce the configured
       // frame rate at the trial size has measured a hardware throughput
       // ceiling, not a network condition. Remember it so the same trial is
@@ -1997,33 +1973,28 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
               context->encoder_throughput_ceiling.BaseArea());
       if ((probe_frame_rate_too_low || probe_backlogged) &&
           !insufficient_capture) {
-        // A failed trial only incriminates the size it ran at; it says nothing
-        // about the rungs below it that the trial skipped. When the probe
-        // stepped a single rung the rollback size is exactly one rung below the
-        // failed trial, but a fast-recovery jump can leap several rungs at
-        // once — rolling back to the pre-jump startup rung and remembering that
-        // as the safe boundary would pin the stream there, because every rung
-        // the jump skipped then sits above the ceiling base and is blocked from
-        // ordinary upgrade probes even though none of them was ever measured.
-        // Use the largest ladder rung below the failed size as the safe
-        // boundary instead: it is the rung the trial would have stepped to next
-        // had it climbed one at a time, it is still strictly below the failed
-        // size (so the failed size and its rounding variants stay blocked),
-        // and it leaves every skipped rung at or below it free to be probed on
-        // their own evidence.
+        // The blocking boundary is the largest ladder rung strictly below the
+        // failed size. A failed trial only incriminates the size it ran at; it
+        // says nothing about the rungs below it that the trial skipped. When the
+        // probe stepped a single rung the rollback size is exactly one rung
+        // below the failed trial, but a fast-recovery jump can leap several
+        // rungs at once — recording the pre-jump startup rung as the safe
+        // boundary would pin the stream there, because every rung the jump
+        // skipped then sits above the ceiling base and is blocked from ordinary
+        // upgrade probes even though none of them was ever measured. The
+        // boundary must itself be a rung the upgrade ladder can step onto, or it
+        // can never be reached by probing: GetNextLower of the failed size is
+        // not that rung because the up and down ladders are not exact inverses
+        // (even rounding and the geometric area step differ), so
+        // GetNextLower(native) lands between two upward rungs and is never
+        // probed. Walking the upward ladder from the rollback size and taking
+        // the highest rung still strictly below the failed area yields a
+        // boundary that is reachable, strictly below the failed size (so the
+        // failed size and its rounding variants stay blocked), and leaves every
+        // skipped rung at or below it free to be probed on their own evidence.
         int ceiling_base_width = rollback_width;
         int ceiling_base_height = rollback_height;
         if (resolution_adapter_) {
-          // The blocking boundary must itself be a rung the upgrade ladder can
-          // step onto, or it can never be reached by probing. GetNextLower of
-          // the failed size is not that rung: the up and down ladders are not
-          // exact inverses (even rounding and the geometric area step differ),
-          // so GetNextLower(native) lands between two upward rungs and is never
-          // probed. Walk the upward ladder from the rollback size instead and
-          // take the highest rung still strictly below the failed area. That
-          // rung is reachable, it is the size the stream would have sat on had
-          // it climbed one rung at a time, and everything above it — the failed
-          // size and its rounding variants — stays blocked.
           const int64_t failed_area =
               static_cast<int64_t>(failed_width) * failed_height;
           int step_w = rollback_width;
@@ -2037,11 +2008,8 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
             step_w = up.first;
             step_h = up.second;
           }
-          if (static_cast<int64_t>(step_w) * step_h >=
-              static_cast<int64_t>(rollback_width) * rollback_height) {
-            ceiling_base_width = step_w;
-            ceiling_base_height = step_h;
-          }
+          ceiling_base_width = step_w;
+          ceiling_base_height = step_h;
         }
         context->encoder_throughput_ceiling.Set(
             failed_width, failed_height, ceiling_base_width, ceiling_base_height,
@@ -2102,10 +2070,10 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       // learned ceiling once the trial reaches or exceeds it: the encoder
       // capacity the ceiling remembered has returned. Reset the re-probe
       // ladder so a later regression starts again from the shortest backoff.
-      if (VideoAdaptationPolicy::IsBlockedByEncoderThroughputCeiling(
-              static_cast<int64_t>(context->resolution_upgrade_probe_target_width) *
-                  context->resolution_upgrade_probe_target_height,
-              context->encoder_throughput_ceiling.BaseArea())) {
+      if (context->encoder_throughput_ceiling.BaseArea() > 0 &&
+          static_cast<int64_t>(context->resolution_upgrade_probe_target_width) *
+                  context->resolution_upgrade_probe_target_height >=
+              context->encoder_throughput_ceiling.BaseArea()) {
         LOG_INFO(
             "Encoder throughput ceiling cleared: channel={} was={}x{} "
             "sustained={}x{} fps={}",
@@ -2251,6 +2219,60 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     }
     if (nw * nh <= bw * bh) {
       return;
+    }
+    // When the bandwidth-confirmed target sits above the remembered throughput
+    // ceiling, the trial the network would like is at or beyond the trial that
+    // already failed. The recovery must not re-run that failed size, nor climb
+    // the unmeasured interval one rung per cooldown. The ceiling base is the
+    // largest ladder rung still strictly below the failed size, so the legal
+    // interval is [base, ceiling base]: every rung in it is unmeasured, and
+    // probing just under the failed size is pointless because that size is
+    // almost certainly unsustainable too — it is one rounding step below a
+    // trial that already collapsed. Probe the geometric middle of the interval
+    // instead: a success halves the unknown region upward and a failure halves
+    // it downward, so the sustainable rung is bracketed in a logarithmic
+    // number of trials rather than linearly. Each trial still measures the
+    // encoder frame rate for about a second and rolls back to the base — the
+    // last size measured healthy — so a failed trial costs only its own
+    // duration of degraded output. The desire is keyed off the
+    // bandwidth-mapped target rather than the one-rung-up default so the
+    // interval is still searched after the initial fast-recovery window has
+    // expired; the keyframe and mapped caps above have already bounded the
+    // desire to what the network can carry.
+    const bool bandwidth_wants_above_ceiling =
+        context->mapped_target_width && context->mapped_target_height &&
+        VideoAdaptationPolicy::IsBlockedByEncoderThroughputCeiling(
+            static_cast<int64_t>(*context->mapped_target_width) *
+                *context->mapped_target_height,
+            context->encoder_throughput_ceiling.BaseArea());
+    if (resolution_adapter_ && bandwidth_wants_above_ceiling) {
+      const int64_t ceiling_base_area =
+          context->encoder_throughput_ceiling.BaseArea();
+      // Collect the ladder rungs inside (base, ceiling base].
+      int rung_w[64];
+      int rung_h[64];
+      int rung_count = 0;
+      int step_w = bw;
+      int step_h = bh;
+      for (int guard = 0; guard < 64; ++guard) {
+        const auto up = resolution_adapter_->GetNextHigherResolution(
+            step_w, step_h, context->source_width, context->source_height);
+        if (up.first <= 0 || up.second <= 0) break;
+        if (static_cast<int64_t>(up.first) * up.second > ceiling_base_area)
+          break;
+        rung_w[rung_count] = up.first;
+        rung_h[rung_count] = up.second;
+        ++rung_count;
+        step_w = up.first;
+        step_h = up.second;
+      }
+      if (rung_count > 0) {
+        const int mid = (rung_count - 1) / 2;
+        if (rung_w[mid] * rung_h[mid] > nw * nh) {
+          nw = rung_w[mid];
+          nh = rung_h[mid];
+        }
+      }
     }
     // The encoder has already demonstrated it cannot sustain the configured
     // frame rate at or above the remembered size. Higher network bandwidth
