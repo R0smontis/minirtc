@@ -127,6 +127,42 @@ The fork extends upstream minirtc in these independent areas:
     +4.4 dB early-static H.264 PSNR, +1.3 dB HEVC.
   - Decoder: `kVTDecompressionPropertyKey_RealTime` on the decode session and a
     single-pass zero-intermediate-copy `CMBlockBuffer` assembly path.
+- **Wave-6A zero-hop inline decode & zero-copy reassembly** — the video decode
+  pipeline loses its remaining queue hop and its last redundant copy:
+  - Inline VideoToolbox decode admission: steady-state frames submit directly
+    into the VT decode session from the network thread
+    (`CanDecodeInline`/`TryDecodeInline`, try_lock-gated, parameter-set byte
+    comparison; session creation/recovery stays on `task_queue_decode_`),
+    removing the task-queue hop entirely for the common path. Exact
+    `kMaxDecodeBacklog=2` admission with keyframe-recovery bypass, a per-stream
+    `on_worker` ordering counter, and playout-burst release-time re-admission
+    through `deferred_playout_` (a new keyframe supersedes leading deferred
+    deltas). `MINIRTC_INLINE_DECODE=0` forces the legacy hop for same-binary A/B.
+  - Single-copy RTP reassembly: H.265 single/FU, H.264 single-NAL/FU-A and AV1
+    assemble directly into one capacity-allocated `ReceivedFrame` write buffer
+    instead of a copy chain (`Size()==0` until the `SetSize` seal; dead
+    `nv12_data_`/`EnsureFrameBufferCapacity`/`incomplete_frame_list_` removed).
+  - End-to-end BT.709 color: the decoder natively requests `420f` full-range
+    output, and the encoder propagates the input matrix onto the
+    VTCompressionSession color properties once per session (input attachments
+    never reach the VUI; session properties emit primaries/transfer/matrix),
+    so BT.709 capture round-trips Y=0/2/253/255 unclamped in both H.264 and HEVC.
+- **Wave-6B wide-block RS-FEC & FEC-aware NACK** — loss recovery scales to
+  keyframe-sized bursts:
+  - Wide-block NEON GF(256) Reed-Solomon: fast-path caps raised to
+    `k <= 48, r <= 16` (credit/burst ceilings 4800 → 24000 bytes), negotiated
+    via a new `a=x-minirtc-fec-wide:48-16` SDP attribute echoed in the answer
+    only when offered. The coefficient matrix is width-independent, so legacy
+    `rs-v1` blocks (`k <= 16, r <= 4`) produce bit-for-bit identical repair
+    bytes regardless of wide mode — legacy peers fall back losslessly.
+    Measured on Apple Silicon: a 45-packet keyframe burst unrecoverable under
+    legacy 16/4 (0/10 trials) is recovered 10/10 bit-exact under wide 48/16,
+    hot-cache encode ~36 µs / decode ~41 µs per block.
+  - FEC-aware NACK hold-off: `NackRequester::SetFecActive` (wired from
+    `RtpVideoReceiver::SetFecEnabled`) extends the first-NACK hold-off to
+    clamp(rtt/3, 6, 12) ms for isolated 1–2 packet gaps while FEC is active so
+    in-flight repairs satisfy the loss before a redundant RTX fires, while
+    burst losses (missing run >= 3) bypass the hold-off entirely.
 
 ## Modified upstream files
 
@@ -186,6 +222,22 @@ The fork extends upstream minirtc in these independent areas:
 | `src/media/video/decode/video_toolbox/video_toolbox_decoder.mm` | Wave-5B `RealTime` decode session and single-pass zero-intermediate-copy `CMBlockBuffer` assembly. |
 | `src/transport/zero_hz_frame_detector.h` | Wave-5B `kQualityRefresh` crisp-static-refresh verdict. |
 | `src/transport/ice_transport_controller.cpp` | Wave-5A direct-burst interval derivation, Wave-5B crisp-refresh verdict dispatch and infinite-GOP wiring. |
+| `src/frame/video_frame.cpp` | Wave-6A capacity-constructor semantics (`Size()==0` until the `SetSize` seal) for single-copy reassembly. |
+| `src/frame/video_frame.h` | Wave-6A `Capacity()` accessor and constructor declarations. |
+| `src/frame/received_frame.h` | Wave-6A `IsKeyFrame`/`SetKeyFrame` plumbing for decode admission. |
+| `src/common/copy_on_write_buffer.h` | Wave-6A zero-size null-data fix underlying the capacity frames. |
+| `src/transport/channel/rtp_video_receiver.cpp` | Wave-6A single-copy direct-write RTP frame reassembly, `on_worker` ordering counter, exact `kMaxDecodeBacklog` admission and deferred-playout re-admission; Wave-6B `SetFecActive` wiring into the NACK requester. |
+| `src/transport/channel/rtp_video_receiver.h` | Declarations for the above. |
+| `src/media/video/decode/video_toolbox/video_toolbox_decoder.mm` | Wave-6A zero-hop inline decode (`CanDecodeInline`/`TryDecodeInline`), native `420f` full-range output, CPU-fallback `SetSize` publish fix. |
+| `src/media/video/decode/video_toolbox/video_toolbox_decoder.h` | Declarations for the above. |
+| `src/media/video/encode/video_toolbox/video_toolbox_encoder.mm` | Wave-6A input-matrix propagation onto VTCompressionSession color properties (once per session). |
+| `src/media/media_codec.h` | Wave-6A decode-admission/backlog metadata plumbing. |
+| `src/fec/rs_small.h` | Wave-6B wide fast-path caps `k <= 48, r <= 16` (width-independent coefficient matrix keeps legacy blocks bit-exact). |
+| `src/fec/rtp_fec.cpp` | Wave-6B wide-block scaling of source/repair caps, credit ceiling and FecRateBudget burst ceiling under `a=x-minirtc-fec-wide:48-16` negotiation. |
+| `src/fec/rtp_fec.h` | Declarations for the above. |
+| `src/transport/ice_transport.cpp` | Wave-6B wide-FEC SDP attribute emission/echo and process-wide negotiation flag. |
+| `src/qos/nack_requester.cc` | Wave-6B FEC-aware isolated-gap first-NACK hold-off with burst bypass. |
+| `src/qos/nack_requester.h` | Declarations for the above. |
 
 ## Added files
 
@@ -211,3 +263,5 @@ The fork extends upstream minirtc in these independent areas:
 | `tests/fec_parity_floor_test.cpp` | Wave-5A minimum-parity-floor test for the RS-v1 FEC sender. |
 | `tests/shim/log.h` | Self-contained log shim keeping FEC tests free of the spdlog dependency. |
 | `tests/vt_crisp_refresh_quality_test.mm` | Wave-5B VideoToolbox crisp-refresh PSNR/latency verification on real Apple Silicon (HEVC and H.264). |
+| `tests/inline_decode_and_reassembly_test.mm` | Wave-6A hardware test: capacity contract, 420f BT.709 round-trip extremes unclamped (H.264 + HEVC), inline-decode classification matrix, recovery queued-decode. |
+| `tests/wide_fec_and_nack_test.cpp` | Wave-6B NEON wide-block codec stress, wire-level sustained-credit recovery, legacy rs-v1 bit-exactness, SDP fallback, keyframe-burst comparison, NACK timing contract. |

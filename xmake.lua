@@ -498,6 +498,11 @@ target("wide_fec_and_nack_test")
         "src/common/api/units/time_delta.cc")
     add_includedirs("tests/shim", "src", "src/api", "src/common", "src/fec",
         "src/qos")
+    -- nack_requester.cc quote-includes "log.h"; the root-scope src/log
+    -- includedir precedes target-local ones, so only -iquote (searched
+    -- before -I for quote-includes) lets the shim win over the real
+    -- spdlog-backed header.
+    add_cxflags("-iquote", "tests/shim")
     add_packages("openfec")
 -- ZeroHzFrameDetector unit test + microbenchmark: state machine coverage
 -- (armed/idle/heartbeat/keyframe/geometry) plus the Wave-5B crisp-refresh
