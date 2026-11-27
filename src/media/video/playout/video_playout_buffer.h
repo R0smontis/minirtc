@@ -132,11 +132,17 @@ class VideoPlayoutBuffer {
     // Which jitter estimator drives the target delay.
     Estimator estimator = Estimator::kWindow;
     // Multiplier applied to the observed jitter estimate (ms) to obtain the
-    // target delay. For the window estimator the observed quantity is the
-    // p95 frame arrival offset, which already reflects the late tail, so a
-    // smaller multiplier than the EWMA's covers the residual tail without
-    // over-buffering.
-    double jitter_k = 1.15;
+    // target delay. The window estimator's observed quantity — the frame
+    // completion arrival offset — is inherently max-biased: a frame completes
+    // when its LAST packet arrives, so the offset measures the maximum of the
+    // per-packet jitter draws, not the per-packet jitter itself (measured in
+    // the wave-4D harness: p95 of offsets runs ~2-3x the presentation jitter
+    // the buffer actually needs to absorb). 0.5 corrects that statistical
+    // inflation empirically: at +-20ms WAN jitter it converges to the same
+    // ~14ms mean target the tuned EWMA arm held, with the same cadence
+    // benefit, while never collapsing across quiet gaps. See
+    // wan/D4_V2_WINDOW_AB.md for the measurement.
+    double jitter_k = 0.5;
     // Hard cap on the target delay. Interactive remote desktop cannot afford
     // unbounded buffering; beyond this the buffer prefers accelerated release
     // over additional latency.
@@ -149,6 +155,10 @@ class VideoPlayoutBuffer {
     double zero_jitter_threshold_ms = 2.0;
     // Sliding window over which frame arrival offsets are kept (ms).
     int window_ms = 2000;
+    // Percentile of the windowed arrival offsets taken as the observed
+    // jitter. 95 is the WebRTC-style upper tail; lower values cheapen the
+    // estimate at the cost of tail coverage — measured in the wave-4D sweep.
+    int window_percentile = 95;
     // Minimum frame samples inside the window before the percentile estimate
     // is trusted; below this the estimator is in warmup and reports zero
     // observed jitter.

@@ -34,6 +34,15 @@ VideoPlayoutBuffer::VideoPlayoutBuffer()
     : VideoPlayoutBuffer([] {
         Config c;
         c.estimator = EstimatorFromEnv();
+        // Tuning overrides for same-binary harness sweeps. These exist so the
+        // wave-4D estimator constants can be measured against reality without
+        // a rebuild per data point; production runs leave them unset.
+        if (const char* v = std::getenv("MINIRTC_PLAYOUT_WINDOW_K")) {
+          c.jitter_k = std::atof(v);
+        }
+        if (const char* v = std::getenv("MINIRTC_PLAYOUT_WINDOW_PERCENTILE")) {
+          c.window_percentile = std::atoi(v);
+        }
         return c;
       }()) {}
 
@@ -111,9 +120,11 @@ int VideoPlayoutBuffer::WindowP95Ms(int64_t now_ms) {
   if (static_cast<int>(live) < config_.min_samples) {
     return -1;  // warmup: not enough evidence to trust a percentile
   }
-  // Nearest-rank p95: the smallest value at least 95% of samples are <=.
+  // Nearest-rank percentile: the smallest value at least P% of samples are
+  // <=, with P the configured window percentile (95 by default).
+  const int p = std::max(1, std::min(100, config_.window_percentile));
   const size_t rank =
-      (95 * live + 99) / 100 - 1;  // ceil(0.95*live) - 1, 0-indexed
+      (static_cast<size_t>(p) * live + 99) / 100 - 1;  // ceil - 1, 0-indexed
   std::nth_element(values.begin(), values.begin() + rank,
                    values.begin() + live);
   return static_cast<int>(values[rank]);
