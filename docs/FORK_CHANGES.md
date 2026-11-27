@@ -93,6 +93,40 @@ The fork extends upstream minirtc in these independent areas:
   2.5 Mbps start on a constrained 4 Mbps WAN across every aggregate metric,
   while ending the low-quality opening seconds on fast LANs; the relay start
   stays at the conservative 1.5 Mbps.
+- **Wave-5A low-latency data path** — the interactive/transport latency overhaul:
+  - `RingBuffer` is now a mutex-guarded MPMC bounded queue (upstream had zero
+    synchronization across producer/consumer threads — an MPMC stress lost
+    29225/40000 packets with 401 duplicates) plus a `Data` type-punning UB fix
+    and rule-of-five correctness; TSan-clean.
+  - KCP data channels flush immediately: `ikcp_flush` right after `ikcp_send`
+    and after `ikcp_input`/`ikcp_recv`, nodelay interval tightened to 5 ms, and
+    `KcpUpdateTimer::ProcessDelayHintMs` feeds `ikcp_check` deadlines into the
+    run loop (try_lock, never blocking). `RtpDataSender::Enqueue` wakes the
+    sender thread via `RequestProcess`, so datagrams hit the socket in ~15 µs
+    instead of up to 5 ms of poll latency (drain cap 10 → 256).
+  - The pacer runs at sub-millisecond precision: hold-back tightened
+    5 ms/3 pkts → 500 µs/1 pkt, microsecond process scheduling with a 100 µs
+    spin floor, a direct-path burst interval of half the frame interval
+    (8 ms @60fps, clamped 5–10, `MINIRTC_DIRECT_BURST_MS` override) replacing
+    the fixed 40 ms batching, an RTX fast lane capping debt-imposed wait at one
+    burst interval, and a Sunshine-derived FEC minimum-parity floor
+    (ratio > 0 ⇒ ≥ 1 repair per flushed block, ≥ 2 at implied loss ≳ 3%).
+  - Measured on an in-process loopback link (`tests/data_channel_latency_test`):
+    reliable one-way p50 9309 µs → 15–24 µs, RTT p50 18285 µs → 40–69 µs, with
+    500/500 in-order delivery under 20 ms RTT + 2% loss.
+- **Wave-5B visual quality & decoder** — the crisp-static-frame and
+  encode/decode-quality overhaul:
+  - Crisp Static Frame Refresh: a new `ZeroHzFrameDetector::Verdict::kQualityRefresh`
+    issued exactly once per settle (never looping while static, re-arming only on
+    fresh motion) drives a high-budget P-frame refinement pass so static text/sharp
+    UI converges to near-lossless quality without a keyframe storm.
+  - Sunshine-derived VideoToolbox rate control: `DataRateLimits` is omitted
+    entirely under `EnableLowLatencyRateControl` (the hard per-frame ceiling
+    starved static-content refinement), GOP is infinite with on-demand keyframes
+    for screen content, `EnableLTR=false`. Measured `tests/vt_crisp_refresh_quality_test`:
+    +4.4 dB early-static H.264 PSNR, +1.3 dB HEVC.
+  - Decoder: `kVTDecompressionPropertyKey_RealTime` on the decode session and a
+    single-pass zero-intermediate-copy `CMBlockBuffer` assembly path.
 
 ## Modified upstream files
 
@@ -135,6 +169,23 @@ The fork extends upstream minirtc in these independent areas:
 | `src/pc/minirtc_connection.cpp` | Chroma-format connection wiring (D10). |
 | `src/ice/ice_utils.h` | SDP attribute helpers for chroma negotiation (D10). |
 | `thirdparty/libnice/xmake.lua` | libnice build config for the socket-buffer patch (D7a). |
+| `src/ringbuffer/ringbuffer.h` | Wave-5A mutex-guarded MPMC bounded queue and `Data` type-punning UB / rule-of-five fixes. |
+| `src/transport/channel/rtp_data_sender.cpp` | Wave-5A event-driven sender wakeup via `RequestProcess` and drain cap 10 → 256. |
+| `src/transport/channel/data_channel_send.cpp` | Wave-5A immediate `ikcp_flush` after `ikcp_send`, tightened nodelay interval, deadline-driven `KcpUpdateTimer` (`ProcessDelayHintMs` from `ikcp_check`, try_lock). |
+| `src/transport/channel/data_channel_send.h` | Declarations for the above. |
+| `src/transport/channel/data_channel_receive.cpp` | Wave-5A immediate `ikcp_flush` after `ikcp_input`/`ikcp_recv` so ACKs never wait out the update poll. |
+| `src/transport/channel/data_channel_receive.h` | Declarations for the above. |
+| `src/transport/paced_sender/paced_sender.cpp` | Wave-5A sub-ms pacing (500 µs/1 pkt holdback, µs-precision scheduling with 100 µs spin floor), 8 ms @60fps direct-burst interval, RTX fast lane. |
+| `src/qos/pacing_controller.cc` | Wave-5A direct-burst interval plumbing into the pacing budget. |
+| `src/fec/rtp_fec.cpp` | Wave-5A Sunshine-derived minimum-parity floor inside the existing credit/rate budget caps and RS-v1 wire format. |
+| `src/media/video/encode/video_toolbox/video_toolbox_encoder.mm` | Wave-5B Sunshine-derived `DataRateLimits` omission under LowLatencyRC, infinite on-demand screen-content GOP, `EnableLTR=false`, high-budget crisp-refresh encode. |
+| `src/media/video/encode/video_toolbox/video_toolbox_encoder.h` | Declarations for the above. |
+| `src/media/video/encode/openh264/openh264_encoder.cpp` | Wave-5B crisp-refresh high-budget pass for the software encoder. |
+| `src/media/video/encode/openh264/openh264_encoder.h` | Declarations for the above. |
+| `src/media/media_codec.h` | Wave-5B crisp-refresh encode-hint plumbing. |
+| `src/media/video/decode/video_toolbox/video_toolbox_decoder.mm` | Wave-5B `RealTime` decode session and single-pass zero-intermediate-copy `CMBlockBuffer` assembly. |
+| `src/transport/zero_hz_frame_detector.h` | Wave-5B `kQualityRefresh` crisp-static-refresh verdict. |
+| `src/transport/ice_transport_controller.cpp` | Wave-5A direct-burst interval derivation, Wave-5B crisp-refresh verdict dispatch and infinite-GOP wiring. |
 
 ## Added files
 
@@ -156,3 +207,7 @@ The fork extends upstream minirtc in these independent areas:
 | `src/media/hevc_sps_chroma.h` | Runtime HEVC Sequence Parameter Set chroma-format parser and fallback chain (D10). |
 | `tests/hevc_sps_chroma_test.cpp` | Unit test for the HEVC SPS chroma parser (D10). |
 | `thirdparty/libnice/patches/socket_buffer_0.1.24.patch` | Patch raising libnice UDP socket buffers to 4 MiB (D7a). |
+| `tests/data_channel_latency_test.cpp` | Wave-5A RingBuffer MPMC stress plus loopback data-channel latency/loss harness. |
+| `tests/fec_parity_floor_test.cpp` | Wave-5A minimum-parity-floor test for the RS-v1 FEC sender. |
+| `tests/shim/log.h` | Self-contained log shim keeping FEC tests free of the spdlog dependency. |
+| `tests/vt_crisp_refresh_quality_test.mm` | Wave-5B VideoToolbox crisp-refresh PSNR/latency verification on real Apple Silicon (HEVC and H.264). |
