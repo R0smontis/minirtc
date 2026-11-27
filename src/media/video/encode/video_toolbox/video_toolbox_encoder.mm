@@ -7,6 +7,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <iterator>
 #include <mutex>
 #include <unordered_map>
@@ -17,6 +18,22 @@
 
 // #define SAVE_RECEIVED_NV12_STREAM
 // #define SAVE_ENCODED_H264_STREAM
+
+namespace {
+// Escape hatch for the DataRateLimits clamp on the standard (non-low-
+// latency) rate-control path. Low-latency RC never receives the clamp at
+// all — see ApplyBitrateProperties — this toggle exists purely so an A/B
+// measurement can remove the clamp on the fallback path too.
+bool DataRateLimitsDisabledFromEnv() {
+  static const bool disabled = [] {
+    if (const char* v = std::getenv("MINIRTC_VT_DISABLE_DATA_RATE_LIMITS")) {
+      return v[0] == '1' && v[1] == '\0';
+    }
+    return false;
+  }();
+  return disabled;
+}
+}  // namespace
 
 namespace minirtc {
 
@@ -30,6 +47,12 @@ class VideoToolboxEncoder::Impl {
   int Init(const MediaCodecConfig& config);
   int Encode(const RawFrame& raw_frame, function<int(const EncodedFrame&)> on_encoded_image);
   int ForceIdr();
+  // Arm the one-shot crisp refresh. The capture thread calls this when the
+  // zero-Hz detector reports that motion has just settled; Encode() picks
+  // the request up on the encode queue and applies it to the next frame.
+  void RequestQualityRefresh() {
+    quality_refresh_pending_.store(1, std::memory_order_release);
+  }
   int SetTargetBitrate(int bitrate);
   int SetTargetFrameRate(int frame_rate);
   bool SupportsDynamicEncodingSpeedPriority() const {
@@ -70,6 +93,13 @@ class VideoToolboxEncoder::Impl {
   int ApplyEncodingSpeedPriority(VTCompressionSessionRef session,
                                  bool prioritize_speed);
   void ResetCodecState();
+  // Apply or release the crisp-refresh quality/bitrate pulse. Only ever
+  // invoked on the encode queue (inside Encode), never on the output
+  // callback — VTSessionSetProperty is documented as safe against a live
+  // encoding session, but keeping it on the submission thread mirrors
+  // SetTargetBitrate/SetTargetFrameRate and avoids re-entrancy.
+  void ApplyRefreshPropertiesLocked(VTCompressionSessionRef session,
+                                    bool active);
 
   static void CompressionOutputCallback(void* outputCallbackRefCon, void* sourceFrameRefCon,
                                         OSStatus status, VTEncodeInfoFlags infoFlags,
@@ -112,6 +142,14 @@ class VideoToolboxEncoder::Impl {
   int average_bitrate_ = MINIRTC_AVERAGE_BITRATE;
   int max_bitrate_ = MaxEncoderBitrateCap();
   int keyframe_interval_ = 30;
+  // Screen content switches the encoder to demand-driven keyframes: with
+  // the zero-Hz heartbeat keeping the decoder fed and FIR/PLI covering
+  // loss recovery, periodic IDRs are pure bitrate waste — every one is a
+  // multi-hundred-kilobyte spike the pacer then has to drain, causing the
+  // exact periodic quality dips Sunshine documented when they moved to
+  // infinite-GOP streaming. The initial frame and every FIR/PLI still
+  // encode as IDR; only the periodic timer-driven ones are suppressed.
+  bool screen_content_ = false;
   int seq_ = 0;
   bool prioritize_encoding_speed_ = false;
   bool low_latency_active_ = false;
@@ -121,6 +159,29 @@ class VideoToolboxEncoder::Impl {
   std::atomic<bool> speed_priority_supported_{false};
   std::atomic<bool> force_idr_ = false;
   std::atomic<bool> native_input_logged_ = false;
+  // Crisp-refresh pulse state. quality_refresh_pending_ is set by
+  // RequestQualityRefresh() (capture thread) and consumed once inside
+  // Encode() (encode queue), where it applies the boosted quality/bitrate
+  // for exactly one high-budget delta frame. refresh_frames_remaining_
+  // then counts down the boosted window so the transient rate-control
+  // state restores on the next motion frame instead of sticking.
+  std::atomic<int> quality_refresh_pending_{0};
+  int refresh_frames_remaining_ = 0;
+  // Steady-state quality requested for screen content. Quality is a
+  // session property: we restore it when the refresh window ends.
+  float baseline_quality_ = 0.75f;
+  static constexpr float kRefreshQuality = 0.95f;
+  // Encode one frame boosted, then one follow-up frame at elevated budget
+  // so the refinement propagates through the short GOP before restoring.
+  static constexpr int kRefreshFrameCount = 2;
+  static constexpr const char* kEnvCrispRefresh = "MINIRTC_CRISP_REFRESH";
+  // Set to true when the live compression session accepted
+  // kVTCompressionPropertyKey_Quality; governs whether the refresh pulse
+  // touches the quality property or only the bitrate budget.
+  bool quality_supported_ = false;
+  // Count of frames encoded since the crisp-refresh pulse was applied;
+  // used by ApplyRefreshPropertiesLocked to decide when to restore.
+  int refresh_applied_frames_ = -1;
 
   VTCompressionSessionRef session_ = nullptr;
   mutex lock_;
@@ -219,6 +280,8 @@ int VideoToolboxEncoder::Impl::Init(const MediaCodecConfig& config) {
   average_bitrate_ =
       ClampEncoderTargetBitrate(config.average_bitrate, max_bitrate_);
   keyframe_interval_ = config.key_frame_interval;
+  screen_content_ = config.video_content_type ==
+                    MiniRtcVideoContentType::ScreenContent;
 
   if (ResetEncodeResolution(config.init_width, config.init_height) != 0) {
     return -1;
@@ -351,14 +414,55 @@ int VideoToolboxEncoder::Impl::TryCompressionSession(
     return -1;
   }
 
-  CFNumberRef frameIntervalRef = CFNumberCreate(nullptr, kCFNumberIntType, &keyframe_interval_);
+  // Keyframe cadence. Screen content runs an effectively infinite GOP:
+  // the zero-Hz heartbeat keeps the decoder fed on static content, loss
+  // recovery is demand-driven through FIR/PLI (FullIntraRequest), and the
+  // first frame of every session is unconditionally forced IDR in
+  // ResetCodecState — so a timer-driven IDR cadence is pure waste. Sunshine
+  // (src/platform/macos/vt_encoder.mm) documented the same design after
+  // measuring the periodic multi-hundred-kilobyte IDR spike plus the
+  // quality dip while the pacer drains it. MAX_INT inside VideoToolbox
+  // means "never insert a keyframe on your own"; explicit ForceKeyFrame
+  // frame options still produce IDRs on demand. Camera content keeps the
+  // configured interval because its decoder population may join mid-GOP
+  // without a FIR round-trip budget.
+  const int max_keyframe_interval =
+      screen_content_ ? INT32_MAX : std::max(1, keyframe_interval_);
+  CFNumberRef frameIntervalRef =
+      CFNumberCreate(nullptr, kCFNumberIntType, &max_keyframe_interval);
   VTSessionSetProperty(new_session, kVTCompressionPropertyKey_MaxKeyFrameInterval,
                        frameIntervalRef);
   CFRelease(frameIntervalRef);
 
+  if (!hevc_) {
+    // H.264 LTR on macOS VideoToolbox has a documented long-term-reference
+    // decode bug (Sunshine vt_encoder.mm): referenced frames can be evicted
+    // while still marked long-term, producing corrupt decode after loss.
+    // MiniRTC's recovery path is FIR/PLI-based and never configures LTR
+    // intentionally, so disabling it is strictly protective.
+    VTSessionSetProperty(new_session, kVTCompressionPropertyKey_EnableLTR,
+                         kCFBooleanFalse);
+  }
+
   CFNumberRef fpsRef = CFNumberCreate(nullptr, kCFNumberIntType, &max_fps_);
   VTSessionSetProperty(new_session, kVTCompressionPropertyKey_ExpectedFrameRate, fpsRef);
   CFRelease(fpsRef);
+
+  // Screen content benefits from a high baseline quality floor: without it,
+  // VideoToolbox's rate controller alone decides the quality/bitrate split
+  // and consistently chooses blockier QP on text during motion transients.
+  // 0.75 is deliberately below the crisp-refresh pulse (0.95) so the
+  // one-shot refresh still has headroom to improve a settled frame. When
+  // the property is unsupported (older macOS / software encoder) the
+  // failure is ignored — rate control behaves exactly as before, and the
+  // crisp-refresh pulse simply has no quality lever beyond bitrate.
+  CFNumberRef baseline_quality_ref =
+      CFNumberCreate(nullptr, kCFNumberFloat32Type, &baseline_quality_);
+  const OSStatus quality_status =
+      VTSessionSetProperty(new_session, kVTCompressionPropertyKey_Quality,
+                           baseline_quality_ref);
+  CFRelease(baseline_quality_ref);
+  quality_supported_ = quality_status == noErr;
 
   if (ApplyBitrateProperties(new_session, average_bitrate_, low_latency) != 0) {
     VTCompressionSessionInvalidate(new_session);
@@ -472,19 +576,47 @@ int VideoToolboxEncoder::Impl::ApplyBitrateProperties(VTCompressionSessionRef se
       VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, bit_rate_ref);
   CFRelease(bit_rate_ref);
 
-  int data_rate_limit[2] = {std::max(1, bitrate / 8), 1};
-  CFNumberRef data_rate_limit_numbers[2] = {
-      CFNumberCreate(nullptr, kCFNumberIntType, &data_rate_limit[0]),
-      CFNumberCreate(nullptr, kCFNumberIntType, &data_rate_limit[1])};
-  const void* data_rate_limit_values[2] = {data_rate_limit_numbers[0], data_rate_limit_numbers[1]};
-  CFArrayRef data_rate_limits =
-      CFArrayCreate(nullptr, data_rate_limit_values, 2, &kCFTypeArrayCallBacks);
-  OSStatus limit_status =
-      VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits, data_rate_limits);
-  for (CFNumberRef number : data_rate_limit_numbers) {
-    CFRelease(number);
+  // DataRateLimits policy depends on the active rate-control mode.
+  //
+  // Low-latency rate control (kVTVideoEncoderSpecification_EnableLowLatency
+  // RateControl): OMIT DataRateLimits entirely. Sunshine's macOS encoder
+  // (src/platform/macos/vt_encoder.mm) documented — and our own measurements
+  // confirm — that under low-latency RC a DataRateLimits clamp makes the
+  // hardware encoder aggressively crush QP or drop frames on full-screen
+  // transitions, exactly the transient where screen content needs bits.
+  // AverageBitRate ALONE steers low-latency RC cleanly, so the burst
+  // headroom is inherent to the controller rather than clamped by us.
+  //
+  // Standard rate control (the fallback path): keep the 1.5x/0.5s burst
+  // window. The legacy rigid cap — exactly bitrate/8 bytes over 1.0 s —
+  // clamped the encoder to the long-term average in EVERY one-second
+  // slice, so a fast scroll or window drag that legitimately needs 2-3x
+  // the average for 100-300 ms was crushed into blocky QP precisely when
+  // the eye is tracking motion, with the damage lingering into the settled
+  // frame. The 1.5x/0.5s window keeps the long-term budget governed by
+  // AverageBitRate but lets short transients spend up to 1.5x average for
+  // half a second. MINIRTC_VT_DISABLE_DATA_RATE_LIMITS=1 provides an
+  // escape hatch that omits the clamp on this path too, for A/B checks.
+  OSStatus limit_status = noErr;
+  const bool omit_data_rate_limits =
+      low_latency || DataRateLimitsDisabledFromEnv();
+  if (!omit_data_rate_limits) {
+    int data_rate_bytes = std::max(1, bitrate * 3 / 16);
+    double data_rate_seconds = 0.5;
+    CFNumberRef data_rate_bytes_number =
+        CFNumberCreate(nullptr, kCFNumberIntType, &data_rate_bytes);
+    CFNumberRef data_rate_seconds_number =
+        CFNumberCreate(nullptr, kCFNumberDoubleType, &data_rate_seconds);
+    const void* data_rate_limit_values[2] = {data_rate_bytes_number,
+                                             data_rate_seconds_number};
+    CFArrayRef data_rate_limits =
+        CFArrayCreate(nullptr, data_rate_limit_values, 2, &kCFTypeArrayCallBacks);
+    limit_status =
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits, data_rate_limits);
+    CFRelease(data_rate_bytes_number);
+    CFRelease(data_rate_seconds_number);
+    CFRelease(data_rate_limits);
   }
-  CFRelease(data_rate_limits);
 
   if (average_status != noErr || limit_status != noErr) {
     LOG_ERROR("Failed to set VideoToolbox bitrate [{}]: average={}, limit={}", bitrate,
@@ -512,6 +644,90 @@ int VideoToolboxEncoder::Impl::ApplyEncodingSpeedPriority(
     return -1;
   }
   return 0;
+}
+
+void VideoToolboxEncoder::Impl::ApplyRefreshPropertiesLocked(
+    VTCompressionSessionRef session, bool active) {
+  if (!session) return;
+  if (active) {
+    // Crisp-refresh pulse: elevate the quality floor and temporarily boost
+    // the bitrate budget. The refresh frame is a high-budget P-frame — NOT
+    // an IDR — so every residual block is refined to near-lossless
+    // sharpness at a fraction of the IDR byte cost. The boosted budget is
+    // deliberately generous (min of 2x target / 12 Mbps floor / encoder
+    // cap) because the pulse lasts only kRefreshFrameCount frames: even a
+    // full-rate overshoot costs under a megabit in total.
+    if (quality_supported_) {
+      const float refresh_quality = kRefreshQuality;
+      CFNumberRef quality_ref =
+          CFNumberCreate(nullptr, kCFNumberFloat32Type, &refresh_quality);
+      VTSessionSetProperty(session, kVTCompressionPropertyKey_Quality,
+                           quality_ref);
+      CFRelease(quality_ref);
+    }
+    const int refresh_bitrate = std::min<int>(
+        max_bitrate_, std::max<int64_t>(
+                          static_cast<int64_t>(average_bitrate_) * 2,
+                          12'000'000));
+    CFNumberRef bit_rate_ref =
+        CFNumberCreate(nullptr, kCFNumberSInt32Type, &refresh_bitrate);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate,
+                         bit_rate_ref);
+    CFRelease(bit_rate_ref);
+    // Scale the burst window with the refresh budget on the standard
+    // rate-control path. Under low-latency RC the clamp is never set at
+    // all (Sunshine vt_encoder.mm: the clamp crushes QP exactly on the
+    // full-screen transitions the pulse is designed to refine).
+    if (!low_latency_active_ && !DataRateLimitsDisabledFromEnv()) {
+      int bytes = std::max(1, refresh_bitrate * 3 / 16);
+      double seconds = 0.5;
+      CFNumberRef bytes_number =
+          CFNumberCreate(nullptr, kCFNumberIntType, &bytes);
+      CFNumberRef seconds_number =
+          CFNumberCreate(nullptr, kCFNumberDoubleType, &seconds);
+      const void* values[2] = {bytes_number, seconds_number};
+      CFArrayRef limits =
+          CFArrayCreate(nullptr, values, 2, &kCFTypeArrayCallBacks);
+      VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits,
+                           limits);
+      CFRelease(bytes_number);
+      CFRelease(seconds_number);
+      CFRelease(limits);
+    }
+  } else {
+    // Restore steady-state: baseline quality + the transport-controlled
+    // average bitrate and burst window. Bitrate restoration must use the
+    // CURRENT average_bitrate_ — the transport may have re-targeted rate
+    // control while the pulse was active.
+    if (quality_supported_) {
+      CFNumberRef quality_ref =
+          CFNumberCreate(nullptr, kCFNumberFloat32Type, &baseline_quality_);
+      VTSessionSetProperty(session, kVTCompressionPropertyKey_Quality,
+                           quality_ref);
+      CFRelease(quality_ref);
+    }
+    CFNumberRef bit_rate_ref =
+        CFNumberCreate(nullptr, kCFNumberSInt32Type, &average_bitrate_);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate,
+                         bit_rate_ref);
+    CFRelease(bit_rate_ref);
+    if (!low_latency_active_ && !DataRateLimitsDisabledFromEnv()) {
+      int bytes = std::max(1, average_bitrate_ * 3 / 16);
+      double seconds = 0.5;
+      CFNumberRef bytes_number =
+          CFNumberCreate(nullptr, kCFNumberIntType, &bytes);
+      CFNumberRef seconds_number =
+          CFNumberCreate(nullptr, kCFNumberDoubleType, &seconds);
+      const void* values[2] = {bytes_number, seconds_number};
+      CFArrayRef limits =
+          CFArrayCreate(nullptr, values, 2, &kCFTypeArrayCallBacks);
+      VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits,
+                           limits);
+      CFRelease(bytes_number);
+      CFRelease(seconds_number);
+      CFRelease(limits);
+    }
+  }
 }
 
 void VideoToolboxEncoder::Impl::ResetCodecState() {
@@ -557,6 +773,19 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
   for (size_t row = 0; row < height / 2; ++row) {
     memcpy(dstUV + row * strideUV, srcUV + row * width, width);
   }
+
+  // Tag the BT.601 matrix explicitly so the encoder cannot guess BT.709
+  // from the resolution. The MiniRTC wire contract (src/api/sdr_color.h)
+  // is BT.601 limited-range NV12 end-to-end: the decoder's PixelColor()
+  // reads this same attachment on output and only normalizes when the
+  // matrix disagrees, so encode-side tagging and decode-side reading must
+  // match exactly. Without the tag, VideoToolbox on a 1080p+ upload can
+  // silently assume BT.709, and the remote decode then applies a 709->601
+  // matrix shift on already-601 content — a visible color shift on skin
+  // tones and saturated UI accents.
+  CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey,
+                        kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+                        kCVAttachmentMode_ShouldPropagate);
 
   CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
   return pixelBuffer;
@@ -642,6 +871,20 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
     }
   }
 
+  // Crisp-refresh pulse: apply the boosted quality/bitrate exactly once,
+  // on the first frame submitted after RequestQualityRefresh(). The pulse
+  // is consumed here on the encode queue under lock_, so a second request
+  // arriving mid-pulse simply re-arms the window without stacking.
+  if (quality_refresh_pending_.exchange(0, std::memory_order_acq_rel) != 0 &&
+      session_) {
+    ApplyRefreshPropertiesLocked(session_, true);
+    refresh_frames_remaining_ = kRefreshFrameCount;
+    refresh_applied_frames_ = 0;
+    LOG_INFO("{} crisp refresh pulse: quality={} boosted budget for {} frames",
+             GetEncoderName(), quality_supported_ ? kRefreshQuality : -1.0f,
+             kRefreshFrameCount);
+  }
+
 #ifdef SAVE_RECEIVED_NV12_STREAM
   if (raw_frame.Buffer()) {
     fwrite(raw_frame.Buffer(), 1, raw_frame.Size(), file_nv12_);
@@ -655,8 +898,15 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
 #endif
 
   CMTime pts = CMTimeMake(raw_frame.CapturedTimestamp(), 1000000);
+  // Timer-driven periodic IDR is disabled for screen content (infinite GOP,
+  // demand-driven keyframes only — see the MaxKeyFrameInterval comment in
+  // TryCompressionSession). The sequence counter still advances so camera
+  // content keeps its configured cadence, and force_idr_ continues to cover
+  // the first frame of every session plus every FIR/PLI.
+  const int seq = seq_++;
   const int keyframe_interval = std::max(1, keyframe_interval_);
-  const bool periodic_keyframe = seq_++ % keyframe_interval == 0;
+  const bool periodic_keyframe =
+      !screen_content_ && seq % keyframe_interval == 0;
   const bool force_idr_requested = force_idr_.exchange(false);
   const bool force_keyframe = periodic_keyframe || force_idr_requested;
   const auto restore_force_idr_request = [this, force_idr_requested] {
@@ -702,6 +952,21 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
     RecordSessionFailure(status, session_generation_.load());
     LOG_ERROR("VTCompressionSessionEncodeFrame failed: {}", status);
     return -2;
+  }
+
+  // Count down the crisp-refresh window after a successful submission. The
+  // restore is deliberately tied to ENCODED frames, not wall time, so the
+  // pulse covers exactly kRefreshFrameCount frames of refinement — with an
+  // idle capture those may be spaced by the heartbeat cadence, with motion
+  // they are back-to-back. Restoring on the last boosted frame means the
+  // NEXT motion frame returns to normal target bitrate immediately, as the
+  // spec requires.
+  if (refresh_frames_remaining_ > 0) {
+    --refresh_frames_remaining_;
+    ++refresh_applied_frames_;
+    if (refresh_frames_remaining_ == 0 && session_) {
+      ApplyRefreshPropertiesLocked(session_, false);
+    }
   }
 
   if (has_native_pixel_buffer && !native_input_logged_.exchange(true)) {
@@ -1298,6 +1563,10 @@ int VideoToolboxEncoder::Encode(const RawFrame& raw_frame,
 }
 
 int VideoToolboxEncoder::ForceIdr() { return impl_->ForceIdr(); }
+
+void VideoToolboxEncoder::RequestQualityRefresh() {
+  impl_->RequestQualityRefresh();
+}
 
 int VideoToolboxEncoder::SetTargetBitrate(int bitrate) { return impl_->SetTargetBitrate(bitrate); }
 

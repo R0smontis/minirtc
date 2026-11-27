@@ -46,6 +46,12 @@ class VideoToolboxEncoder : public MediaCodec {
 
   int ForceIdr() override;
 
+  // Crisp static-frame refresh: pulse the encoder to high quality +
+  // elevated bitrate budget for the next couple of frames when the zero-Hz
+  // detector reports that motion has settled. The pulse never forces an
+  // IDR — refinement rides ordinary P-frames.
+  void RequestQualityRefresh() override;
+
   int SetTargetBitrate(int bitrate) override;
 
   int SetTargetFrameRate(int frame_rate) override;

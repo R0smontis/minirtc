@@ -216,6 +216,16 @@ class MediaCodec {
 
   virtual int ForceIdr() { return 0; }
 
+  // One-shot quality refinement request issued when screen motion has just
+  // settled (ZeroHzFrameDetector::Verdict::kQualityRefresh). The encoder
+  // should encode the NEXT admitted frame as a high-budget delta frame —
+  // never an IDR — so the static text/UI the user stopped to read converges
+  // to near-lossless sharpness at a fraction of the keyframe byte cost, then
+  // restore normal rate control on subsequent motion. The default no-op is
+  // correct for encoders without runtime quality control; the transport
+  // treats this purely as a hint.
+  virtual void RequestQualityRefresh() {}
+
   virtual int SetTargetBitrate(int bitrate) { return 0; }
 
   // Keep encoder rate control aligned with admission when a transport adapts

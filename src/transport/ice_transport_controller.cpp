@@ -1084,6 +1084,20 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         context->zero_hz_heartbeat_frame_total.fetch_add(
             1, std::memory_order_relaxed);
       }
+      if (verdict == ZeroHzFrameDetector::Verdict::kQualityRefresh) {
+        // Motion just settled: hand the encoder a one-shot hint so the
+        // first frame the user actually stops to read encodes at crisp
+        // quality. The hint itself is thread-safe by contract (implement-
+        // ations arm an atomic consumed inside Encode), so calling it on
+        // the capture thread adds no queue hop and no encode-queue work —
+        // the very next admitted frame is the refined one. The frame still
+        // encodes through the normal admission path below; only the hint
+        // rides along.
+        if (context->codec) {
+          std::shared_ptr<MediaCodec> codec = context->codec;
+          codec->RequestQualityRefresh();
+        }
+      }
     }
 
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG

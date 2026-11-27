@@ -12,6 +12,7 @@
 #include <wels/codec_def.h>
 #include <wels/codec_ver.h>
 
+#include <atomic>
 #include <functional>
 #include <vector>
 
@@ -31,6 +32,12 @@ class OpenH264Encoder : public MediaCodec {
                  on_encoded_image) override;
 
   int ForceIdr() override;
+
+  // Crisp static-frame refresh: arm a one-shot high-quality pulse for the
+  // next admitted frame when motion has just settled. Implemented as a
+  // temporary bitrate boost + QP ceiling clamp (never an IDR), restored on
+  // the frame after the pulse window ends.
+  void RequestQualityRefresh() override;
 
   int SetTargetBitrate(int bitrate) override;
 
@@ -89,6 +96,11 @@ class OpenH264Encoder : public MediaCodec {
   uint8_t* encoded_frame_ = nullptr;
   size_t encoded_frame_capacity_ = 0;
   size_t encoded_frame_size_ = 0;
+  // Crisp-refresh pulse state. RequestQualityRefresh() may run on the
+  // capture thread while Encode() runs on the encode queue, so the pending
+  // flag is atomic; the countdown below is touched only inside Encode().
+  std::atomic<bool> refresh_pending_{false};
+  int refresh_frames_remaining_ = 0;
 };
 }  // namespace minirtc
 
