@@ -94,20 +94,27 @@ class ReceivedFrame;
 // fast that a brief quiet window collapses the target to zero — re-exposing
 // the very next burst — and it oscillates frame-to-frame because packet-level
 // interarrival noise is only loosely coupled to the frame-level lateness the
-// buffer actually has to absorb. The default estimator is therefore the
-// WebRTC-style sliding window over the exact quantity the scheduler cares
-// about: each completing frame's arrival_offset_ms, which UpdateAnchor already
-// computes as a byproduct of anchor maintenance. Positive offsets (late
-// frames) are pushed into a fixed-size ring covering the last window_ms; the
-// observed jitter is the p95 of the live samples, so a single outlier can
-// never dominate, the estimate never collapses inside a 2 s quiet gap, and
-// the numbers have a direct physical meaning: the queuing-plus-jitter delay
-// the late 5% of frames actually suffered. The target then applies asymmetric
+// buffer actually has to absorb. The wave-4D sliding-window estimator
+// therefore tracks the exact quantity the scheduler cares about: each
+// completing frame's arrival_offset_ms, which UpdateAnchor already computes
+// as a byproduct of anchor maintenance. Positive offsets (late frames) are
+// pushed into a fixed-size ring covering the last window_ms; the observed
+// jitter is the p95 of the live samples, so a single outlier can never
+// dominate, the estimate never collapses inside a 2 s quiet gap, and the
+// numbers have a direct physical meaning: the queuing-plus-jitter delay the
+// late 5% of frames actually suffered. The target then applies asymmetric
 // smoothing — fast attack (jitter spikes raise the target within a few
-// frames) and slow decay (the target steps down by at most decay_step_ms per
-// decay_interval_ms once jitter subsides). MINIRTC_PLAYOUT_ESTIMATOR=ewma
-// selects the legacy estimator in the exact same binary for A/B measurement;
-// any other value (or unset) selects the window estimator.
+// frames) and slow decay (the target steps down by at most decay_step_ms
+// per decay_interval_ms once jitter subsides).
+//
+// Estimator selection — measured, not speculative. The wave-4D end-to-end
+// A/B on the real codec path (wan/D4_V2_WINDOW_AB.md) measured cadence
+// PARITY between the two estimators at equal mean target, with the windowed
+// estimator costing +3-6 ms more median latency — the honest price of its
+// never-collapse stability. Parity is not a net win, so the DEFAULT remains
+// the legacy EWMA and the window estimator is strictly opt-in:
+// MINIRTC_PLAYOUT_ESTIMATOR=window selects it in the exact same binary, any
+// other value (or unset) keeps the legacy default.
 //
 // Zero-jitter passthrough. When the observed jitter is negligible (< 2 ms) —
 // in window mode, BOTH the windowed p95 and the RFC 3550 EWMA — the target
@@ -122,15 +129,22 @@ class ReceivedFrame;
 // owned by the caller's unique_ptr and moved straight through.
 class VideoPlayoutBuffer {
  public:
-  // Jitter estimator the target delay derives from. kWindow (the default) is
-  // the frame arrival-offset sliding-window percentile estimator described at
-  // the top of this file; kEwma is the legacy RFC 3550 EWMA path kept for
-  // exact same-binary A/B measurement (see MINIRTC_PLAYOUT_ESTIMATOR).
+  // Jitter estimator the target delay derives from. kEwma is the legacy
+  // RFC 3550 EWMA path — the shipping default, because the wave-4D harness
+  // A/B measured parity rather than a net win for the windowed estimator.
+  // kWindow is the frame arrival-offset sliding-window percentile estimator
+  // described at the top of this file, opt-in via
+  // MINIRTC_PLAYOUT_ESTIMATOR=window (see the .cpp).
   enum class Estimator { kWindow, kEwma };
 
   struct Config {
-    // Which jitter estimator drives the target delay.
-    Estimator estimator = Estimator::kWindow;
+    // Which jitter estimator drives the target delay. The DEFAULT is the
+    // legacy EWMA: the wave-4D harness A/B (wan/D4_V2_WINDOW_AB.md) measured
+    // end-to-end parity, not a net win, for the windowed estimator on the
+    // real codec path — so the window estimator ships opt-in via
+    // MINIRTC_PLAYOUT_ESTIMATOR=window rather than as a silent behaviour
+    // change. Explicitly-constructed Configs still choose freely.
+    Estimator estimator = Estimator::kEwma;
     // Multiplier applied to the observed jitter estimate (ms) to obtain the
     // target delay. The window estimator's observed quantity — the frame
     // completion arrival offset — is inherently max-biased: a frame completes

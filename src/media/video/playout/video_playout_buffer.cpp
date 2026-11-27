@@ -16,16 +16,20 @@ namespace minirtc {
 
 namespace {
 
-// Same-binary A/B switch for the jitter estimator. Unset or any value other
-// than "ewma" selects the default sliding-window percentile estimator;
-// "ewma" selects the legacy RFC 3550 EWMA target exactly as shipped in
-// wave-4 D4, so frame_rate_harness measures both arms with one binary.
+// Same-binary A/B switch for the jitter estimator. The wave-4D harness A/B
+// measured end-to-end PARITY — not a net win — for the windowed estimator
+// on the real codec path (wan/D4_V2_WINDOW_AB.md), so the default remains
+// the legacy RFC 3550 EWMA target exactly as shipped in wave-4 D4, and the
+// sliding-window percentile estimator is strictly opt-in:
+// MINIRTC_PLAYOUT_ESTIMATOR=window selects it, any other value (or unset)
+// keeps the legacy default. Explicitly-constructed Configs bypass this
+// entirely — the unit tests pin their estimator explicitly either way.
 VideoPlayoutBuffer::Estimator EstimatorFromEnv() {
   const char* v = std::getenv("MINIRTC_PLAYOUT_ESTIMATOR");
-  if (v && std::strcmp(v, "ewma") == 0) {
-    return VideoPlayoutBuffer::Estimator::kEwma;
+  if (v && std::strcmp(v, "window") == 0) {
+    return VideoPlayoutBuffer::Estimator::kWindow;
   }
-  return VideoPlayoutBuffer::Estimator::kWindow;
+  return VideoPlayoutBuffer::Estimator::kEwma;
 }
 
 }  // namespace
