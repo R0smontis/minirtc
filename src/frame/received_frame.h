@@ -15,6 +15,12 @@ class ReceivedFrame : public VideoFrame {
  public:
   ReceivedFrame(const uint8_t *buffer, size_t size)
       : VideoFrame(buffer, size) {}
+  // Zero-copy reassembly contract: allocates the writable payload storage
+  // once with logical Size() == 0. MutableBuffer() addresses that storage
+  // directly; contiguous writes plus SetSize(actual) seal the frame without
+  // relocating, copying, or changing the backing allocation. A zero capacity
+  // is a valid empty frame with null storage.
+  explicit ReceivedFrame(size_t capacity) : VideoFrame(capacity) {}
   ReceivedFrame() = default;
   ~ReceivedFrame() = default;
 
@@ -30,7 +36,12 @@ class ReceivedFrame : public VideoFrame {
     captured_timestamp_us_ = captured_timestamp_us;
   }
 
+  bool IsKeyFrame() const { return is_keyframe_; }
+
+  void SetKeyFrame(bool is_keyframe) { is_keyframe_ = is_keyframe; }
+
  private:
+  bool is_keyframe_ = false;
   int64_t received_timestamp_us_ = 0;
   int64_t captured_timestamp_us_ = 0;
 };

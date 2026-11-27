@@ -41,10 +41,6 @@ constexpr int64_t kDesktopFrameAdmissionQueueMs = 80;
 // below. File scope so the capture-side copy, which is measured before the
 // frame reaches the encode queue, can use the same window.
 constexpr int64_t kQueueDelayWindowMs = 1000;
-// Completed frames allowed to wait for the decoder before the receiver holds
-// new ones back. Two keeps the added delay to roughly two decode intervals
-// while still absorbing normal arrival jitter.
-constexpr int kMaxDecodeBacklog = 2;
 constexpr int64_t kVideoCodecRetryIntervalMs = 1000;
 constexpr int64_t kRelayPacerBurstIntervalMs = 5;
 // Direct paths pace in short bursts sized to the frame interval. A coarse
@@ -113,6 +109,9 @@ IceTransportController::IceTransportController(
       video_degradation_preference;
   if (const char* v = std::getenv("MINIRTC_ZERO_HZ_SCREENSHARE")) {
     zero_hz_screenshare_enabled_ = !(v[0] == '0' && v[1] == '\0');
+  }
+  if (const char* v = std::getenv("MINIRTC_INLINE_DECODE")) {
+    inline_decode_enabled_ = !(v[0] == '0' && v[1] == '\0');
   }
   fps_cap_ladder_enabled_ =
       VideoAdaptationPolicy::IsFpsCapLadderEnabledFromEnv();
@@ -786,13 +785,18 @@ uint32_t IceTransportController::AddVideoReceiveChannel(
         });
     video_channel->SetFrameAdmissionFunc([weak_self, backlog](bool keyframe) {
       auto self = weak_self.lock();
-      if (!self || !self->task_queue_decode_) return false;
-      const int queued = self->task_queue_decode_->PendingTasks();
+      if (!self || !self->is_running_.load() || !self->task_queue_decode_) return false;
+      // Hardware submissions outlive the task that submitted them. Count
+      // reservations per stream until callback delivery or cancellation.
+      const int pending = backlog->pending.load(std::memory_order_acquire);
+      const int queued = self->inline_decode_enabled_
+          ? backlog->on_worker.load(std::memory_order_acquire)
+          : self->task_queue_decode_->PendingTasks();
       if (queued >= kMaxDecodeBacklog) return false;
-      if (backlog->pending < kMaxDecodeBacklog) return true;
+      if (pending < kMaxDecodeBacklog) return true;
       // A decoder which lost its output callbacks needs a fresh IDR to
       // reset. Allow one recovery task after the normal output timeout.
-      return keyframe && queued == 0 && backlog->pending == kMaxDecodeBacklog &&
+      return keyframe && queued == 0 && pending == kMaxDecodeBacklog &&
              self->clock_->CurrentTimeMs() - backlog->last_submission_ms >=
                  video_recovery::kDecodeOutputTimeoutMs;
     });
@@ -3430,16 +3434,12 @@ void IceTransportController::OnReceiveCompleteFrame(
     return;
   }
 
-  std::weak_ptr<IceTransportController> weak_self = shared_from_this();
-  task_queue_decode_->PostTask([weak_self, received_frame = std::move(received_frame),
-                                queued = std::move(reservation), channel_name]() mutable {
-    // The task queue can retain its last callable while idle.
-    auto reservation = std::move(queued);
-    auto self = weak_self.lock();
-    if (!self) {
-      return;
-    }
-
+  if (!received_frame || !is_running_.load()) return;
+  const std::weak_ptr<IceTransportController> weak_self = shared_from_this();
+  const auto backlog = reservation->backlog;
+  auto submit = [weak_self, channel_name, received_frame = std::move(received_frame),
+                 reservation = std::move(reservation), encoded_delivered = false](
+                    IceTransportController* self, bool inline_only) mutable {
     std::shared_ptr<MediaCodec> codec;
     std::shared_ptr<MediaChannel> transceiver;
     std::shared_ptr<StreamContext> stream_context;
@@ -3452,12 +3452,12 @@ void IceTransportController::OnReceiveCompleteFrame(
       auto it = self->stream_receivers_.find(channel_name);
       if (it == self->stream_receivers_.end() || !it->second) {
         LOG_ERROR("Failed to find stream receiver [{}]", channel_name);
-        return;
+        return true;
       }
 
       auto& context = it->second;
       if (!self->CheckStreamContext(channel_name, context, StreamType::kVideo)) {
-        return;
+        return true;
       }
 
       codec = context->codec;
@@ -3468,8 +3468,12 @@ void IceTransportController::OnReceiveCompleteFrame(
       user_data = self->user_data_;
     }
 
-    if (self->on_receive_encoded_video_ &&
-        self->video_codec_type_ == VideoCodecType::H264 && received_frame &&
+    if (inline_only && (!codec || reservation->previously_pending >= kMaxDecodeBacklog))
+      return false;
+    // The encoded observer borrows the bytes before decoding and may request
+    // an IDR. A cold/recovery fallback must not deliver this frame twice.
+    if (!encoded_delivered && self->on_receive_encoded_video_ &&
+        self->video_codec_type_ == VideoCodecType::H264 &&
         self->on_receive_encoded_video_(
             received_frame->Buffer(), received_frame->Size(),
             received_frame->CapturedTimestamp(), remote_user_id.data(),
@@ -3477,24 +3481,22 @@ void IceTransportController::OnReceiveCompleteFrame(
             user_data) != 0 && transceiver) {
       transceiver->RequestKeyFrame();
     }
+    encoded_delivered = true;
     if (!codec) {
       const bool missed_frames = stream_context->next_codec_attempt_ms != 0;
       codec = self->CreateVideoCodec(stream_context);
-      if (!codec) return;
+      if (!codec) return true;
       if (missed_frames) transceiver->RequestKeyFrame();
     }
-    stream_context->decode_inputs_without_output.fetch_add(
-        1, std::memory_order_relaxed);
     if (reservation->previously_pending >= kMaxDecodeBacklog &&
         reservation->backlog->pending > kMaxDecodeBacklog) {
       codec->RecoverAtKeyFrame();
     }
-    int num_frame_returned = codec->Decode(
-        std::move(received_frame),
-        [on_receive_video, remote_user_id, channel_name,
+    std::function<void(const DecodedFrame*)> on_decoded =
+        [on_receive_video, remote_user_id = std::move(remote_user_id), channel_name,
          user_data, weak_context = std::weak_ptr<StreamContext>(stream_context),
          weak_self,
-         reservation = std::move(reservation)](const DecodedFrame* decoded_frame) {
+         reservation](const DecodedFrame* decoded_frame) {
           auto stream_context = weak_context.lock();
           if (!decoded_frame || !stream_context) return;
           if (auto self = weak_self.lock()) {
@@ -3552,7 +3554,24 @@ void IceTransportController::OnReceiveCompleteFrame(
                 channel_name, capture_to_decode_us,
                 decoded_frame->DecodedWidth(), decoded_frame->DecodedHeight());
           }
-        });
+        };
+    auto& inputs = stream_context->decode_inputs_without_output;
+    inputs.fetch_add(1, std::memory_order_relaxed);
+    int num_frame_returned;
+    if (inline_only) {
+      // Probe and submit in one pass. A declined frame has not been consumed
+      // and cannot have created or drained a session on the RTP thread.
+      const auto result = codec->TryDecodeInline(*received_frame, on_decoded);
+      if (!result) {
+        int count = inputs.load(std::memory_order_relaxed);
+        while (count > 0 && !inputs.compare_exchange_weak(
+                   count, count - 1, std::memory_order_relaxed)) {}
+        return false;
+      }
+      num_frame_returned = *result;
+    } else {
+      num_frame_returned = codec->Decode(std::move(received_frame), std::move(on_decoded));
+    }
     if (num_frame_returned < 0 && transceiver) {
       LOG_WARN("Decoder failed for stream [{}], requesting key frame",
                channel_name);
@@ -3569,9 +3588,10 @@ void IceTransportController::OnReceiveCompleteFrame(
               std::memory_order_relaxed);
       if (inputs_without_output >= kInputsWithoutDecodedOutput) {
         const int64_t now_ms = self->clock_->CurrentTimeMs();
-        if (now_ms - stream_context->last_decode_stall_request_ms >=
-            kDecodeStallRequestIntervalMs) {
-          stream_context->last_decode_stall_request_ms = now_ms;
+        auto& last = stream_context->last_decode_stall_request_ms;
+        int64_t previous = last.load(std::memory_order_relaxed);
+        if (now_ms - previous >= kDecodeStallRequestIntervalMs &&
+            last.compare_exchange_strong(previous, now_ms, std::memory_order_relaxed)) {
           stream_context->decode_inputs_without_output.store(
               0, std::memory_order_relaxed);
           LOG_WARN("Decoder delivered no frame for {} inputs on stream [{}]; "
@@ -3581,6 +3601,21 @@ void IceTransportController::OnReceiveCompleteFrame(
         }
       }
     }
+    return true;
+  };
+
+  // Do not overtake an older fallback on this stream, even once it has
+  // left the task queue. Other streams and accepted asynchronous submissions
+  // are independent of that queue.
+  if (inline_decode_enabled_ && backlog->on_worker.load(std::memory_order_acquire) == 0 &&
+      submit(this, true)) return;
+  backlog->on_worker.fetch_add(1, std::memory_order_release);
+  task_queue_decode_->PostTask([weak_self, backlog, task = std::move(submit)]() mutable {
+    // WorkerThread retains its last callable while idle. Move out all frame
+    // state so even a dropped decode releases its reservation on this exit.
+    auto submit = std::move(task);
+    if (auto self = weak_self.lock()) submit(self.get(), false);
+    backlog->on_worker.fetch_sub(1, std::memory_order_release);
   });
 }
 

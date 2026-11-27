@@ -15,6 +15,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <thread>
@@ -195,6 +196,16 @@ class MediaCodec {
       std::function<void(const DecodedFrame*)> on_receive_decoded_frame) {
     LOG_INFO("Not implemented");
     return 0;
+  }
+
+  // Only asynchronous decoders with a ready session opt in. The query is a
+  // snapshot; TryDecodeInline rechecks and submits atomically with respect to
+  // session changes. nullopt leaves frame and callback untouched for the
+  // decode queue; an engaged result is the ordinary Decode status.
+  virtual bool CanDecodeInline(const ReceivedFrame&) const { return false; }
+  virtual std::optional<int> TryDecodeInline(
+      const ReceivedFrame&, std::function<void(const DecodedFrame*)>&) {
+    return std::nullopt;
   }
 
   virtual int Encode(const uint8_t* data, size_t size,

@@ -491,25 +491,29 @@ target("zero_hz_detector_test")
         add_frameworks("CoreVideo")
     end
 
--- VideoToolbox crisp-refresh quality verification on real Apple Silicon:
--- encodes a scroll-then-settle sequence twice (crisp refresh off/on),
--- decodes through the real VideoToolboxDecoder, and measures exact
--- Y-plane PSNR against the ground-truth text frame plus per-frame decode
--- latency. macOS-only. `xmake b vt_crisp_refresh_quality_test`.
-if is_os("macosx") then
-    target("vt_crisp_refresh_quality_test")
+-- Shared recipe for the macOS-only VideoToolbox hardware tests. Each test
+-- binary is self-contained: it compiles the real encoder/decoder objects
+-- plus the frame/clock support they pull in, so no minirtc library target
+-- is needed. Not built by default; `xmake b <name>` builds one.
+local vt_hardware_test_sources = {
+    "src/media/video/encode/video_toolbox/video_toolbox_encoder.mm",
+    "src/media/video/decode/video_toolbox/video_toolbox_decoder.mm",
+    "src/media/video/encode/h264_bitstream_parser.cpp",
+    "src/frame/video_frame.cpp",
+    "src/frame/raw_frame.cpp",
+    "src/frame/native_nv12_frame.cpp",
+    "src/frame/audio_frame.cpp",
+    "src/common/clock/system_clock.cpp",
+    "src/log/log.cpp"}
+
+local function vt_hardware_test(name)
+    target(name)
         set_kind("binary")
         set_default(false)
-        add_files("tests/vt_crisp_refresh_quality_test.mm",
-            "src/media/video/encode/video_toolbox/video_toolbox_encoder.mm",
-            "src/media/video/decode/video_toolbox/video_toolbox_decoder.mm",
-            "src/media/video/encode/h264_bitstream_parser.cpp",
-            "src/frame/video_frame.cpp",
-            "src/frame/raw_frame.cpp",
-            "src/frame/native_nv12_frame.cpp",
-            "src/frame/audio_frame.cpp",
-            "src/common/clock/system_clock.cpp",
-            "src/log/log.cpp")
+        add_files("tests/" .. name .. ".mm")
+        for _, source in ipairs(vt_hardware_test_sources) do
+            add_files(source)
+        end
         add_includedirs("src", "src/api", "src/log", "src/frame",
             "src/common", "src/media",
             "src/media/video/encode",
@@ -523,4 +527,22 @@ if is_os("macosx") then
         add_packages("spdlog", "openh264", "libyuv")
         add_frameworks("VideoToolbox", "CoreMedia", "CoreVideo",
             "Foundation")
+    target_end()
+end
+
+if is_os("macosx") then
+    -- VideoToolbox crisp-refresh quality verification on real Apple Silicon:
+    -- encodes a scroll-then-settle sequence twice (crisp refresh off/on),
+    -- decodes through the real VideoToolboxDecoder, and measures exact
+    -- Y-plane PSNR against the ground-truth text frame plus per-frame decode
+    -- latency. `xmake b vt_crisp_refresh_quality_test`.
+    vt_hardware_test("vt_crisp_refresh_quality_test")
+
+    -- Inline-decode capability probing and zero-copy reassembly contract
+    -- verification: ReceivedFrame(capacity) contiguous-write/SetSize
+    -- semantics, full-range BT.709 native 420f encode/decode round trip
+    -- preserving extremes beyond [16,235], and CanDecodeInline
+    -- classification (fresh/steady/IDR/param-change/recovery) for H.264
+    -- and H.265. `xmake b inline_decode_and_reassembly_test`.
+    vt_hardware_test("inline_decode_and_reassembly_test")
 end

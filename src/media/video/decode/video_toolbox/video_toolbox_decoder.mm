@@ -1,12 +1,14 @@
 #include "video_toolbox_decoder.h"
 
 #include "hevc_sps_chroma.h"
+#include "inlined_vector.h"
 #include <CoreMedia/CoreMedia.h>
 #include <TargetConditionals.h>
 #include <VideoToolbox/VideoToolbox.h>
 #include <arpa/inet.h>
 #include <algorithm>
 #include <atomic>
+#include <array>
 #include <climits>
 #include <cstring>
 #include <memory>
@@ -93,11 +95,25 @@ int CopyPixelBufferToNv12(void* owner, uint8_t* destination,
 struct NaluUnit {
   const uint8_t* data;
   size_t size;
+  bool Matches(const std::vector<uint8_t>& bytes) const {
+    return bytes.size() == size && std::memcmp(data, bytes.data(), size) == 0;
+  }
 };
 
-std::vector<NaluUnit> ExtractNalUnits(const uint8_t* buffer, size_t size) {
-  std::vector<NaluUnit> nalus;
-
+// Visit spans in place. Both the readiness probe and submission recognize the
+// same Annex-B access units; neither allocates or copies a list of NALs.
+template <class Visitor>
+bool VisitNalUnits(const ReceivedFrame& frame, bool hevc, Visitor visit) {
+  const uint8_t* buffer = frame.Buffer();
+  const size_t size = frame.Size();
+  if (!buffer || !size) return false;
+  auto emit = [&](size_t begin, size_t end) {
+    const NaluUnit nal{buffer + begin, end - begin};
+    if (nal.size > UINT32_MAX ||
+        (hevc && (nal.size < 2 || (nal.data[0] & 0x80) || !(nal.data[1] & 7))))
+      return false;
+    return visit(nal, hevc ? (nal.data[0] >> 1) & 63 : nal.data[0] & 31);
+  };
   size_t payload = size;
   for (size_t i = 0; i + 2 < size;) {
     if (buffer[i] || buffer[i + 1]) {
@@ -113,12 +129,24 @@ std::vector<NaluUnit> ExtractNalUnits(const uint8_t* buffer, size_t size) {
       ++i;
       continue;
     }
-    if (i > payload) nalus.push_back({buffer + payload, i - payload});
+    if (i > payload && !emit(payload, i)) return false;
     i += prefix;
     payload = i;
   }
-  if (payload < size) nalus.push_back({buffer + payload, size - payload});
-  return nalus;
+  return payload == size || emit(payload, size);
+}
+
+enum { kVps, kSps, kPps, kNotParameterSet };
+
+int ParameterSetIndex(bool hevc, unsigned type) {
+  if (hevc && type == 32) return kVps;
+  if (type == (hevc ? 33 : 7)) return kSps;
+  if (type == (hevc ? 34 : 8)) return kPps;
+  return kNotParameterSet;
+}
+
+bool IsPicture(bool hevc, unsigned type) {
+  return hevc ? type <= 31 : (type >= 1 && type <= 5);
 }
 
 }  // namespace
@@ -130,11 +158,20 @@ class VideoToolboxDecoder::Impl {
 
   void RecoverAtKeyFrame() { session_needs_recovery_.store(true); }
   int Init();
+  bool CanDecodeInline(const ReceivedFrame& frame) const;
+  std::optional<int> TryDecodeInline(const ReceivedFrame& frame,
+                                     std::function<void(const DecodedFrame*)>& on_decoded);
   int Decode(std::unique_ptr<ReceivedFrame> frame,
              std::function<void(const DecodedFrame*)> on_decoded_cb);
   std::string GetDecoderName() const;
 
  private:
+  bool SessionReady() const {
+    return decompression_session_ && !session_needs_recovery_.load();
+  }
+  std::optional<int> DecodeLocked(const ReceivedFrame& frame,
+                                  std::function<void(const DecodedFrame*)>& on_decoded,
+                                  bool inline_only);
   bool CreateSession();
   static void DecodeCallback(void* decompression_output_ref_con, void* source_frame_ref_con,
                              OSStatus status, VTDecodeInfoFlags info_flags,
@@ -156,12 +193,13 @@ class VideoToolboxDecoder::Impl {
   std::unordered_map<uintptr_t, FrameTimestamps> pending_timestamps_;
   uintptr_t next_frame_id_ = 0;
 
+  // Session, format and parameter sets form one generation. RTP never waits
+  // on this mutex: only the decode worker may drain or create a session.
+  mutable std::mutex submission_mutex_;
   VTDecompressionSessionRef decompression_session_;
   CMVideoFormatDescriptionRef format_desc_;
   bool chroma_mode_logged_ = false;
-  std::vector<uint8_t> last_vps_;
-  std::vector<uint8_t> last_sps_;
-  std::vector<uint8_t> last_pps_;
+  std::array<std::vector<uint8_t>, 3> parameter_sets_;
 
   FILE* file_nv12_ = nullptr;
   FILE* file_h264_ = nullptr;
@@ -236,6 +274,24 @@ int VideoToolboxDecoder::Impl::Init() {
   return 0;
 }
 
+bool VideoToolboxDecoder::Impl::CanDecodeInline(const ReceivedFrame& frame) const {
+  std::unique_lock lock(submission_mutex_, std::try_to_lock);
+  if (!lock || !SessionReady()) return false;
+  bool picture = false;
+  return VisitNalUnits(frame, hevc_, [&](NaluUnit nal, unsigned type) {
+    picture |= IsPicture(hevc_, type);
+    const int set = ParameterSetIndex(hevc_, type);
+    return set == kNotParameterSet || nal.Matches(parameter_sets_[set]);
+  }) && picture;
+}
+
+std::optional<int> VideoToolboxDecoder::Impl::TryDecodeInline(
+    const ReceivedFrame& frame, std::function<void(const DecodedFrame*)>& on_decoded) {
+  std::unique_lock lock(submission_mutex_, std::try_to_lock);
+  if (!lock || !SessionReady()) return std::nullopt;
+  return DecodeLocked(frame, on_decoded, true);
+}
+
 int VideoToolboxDecoder::Impl::Decode(
     std::unique_ptr<ReceivedFrame> received_frame,
     std::function<void(const DecodedFrame*)> on_receive_decoded_frame) {
@@ -244,68 +300,48 @@ int VideoToolboxDecoder::Impl::Decode(
     return -1;
   }
 
-  const uint8_t* data = received_frame->Buffer();
-  size_t size = received_frame->Size();
+  std::lock_guard lock(submission_mutex_);
+  return *DecodeLocked(*received_frame, on_receive_decoded_frame, false);
+}
 
-#ifdef SAVE_RECEIVED_H264_STREAM
-  if (file_h264_) {
-    fwrite((unsigned char*)data, 1, size, file_h264_);
-  }
-#endif
-
-  if (!data || !size) return -1;
+std::optional<int> VideoToolboxDecoder::Impl::DecodeLocked(
+    const ReceivedFrame& frame, std::function<void(const DecodedFrame*)>& on_decoded,
+    bool inline_only) {
   bool is_keyframe = false;
   bool has_picture = false;
-  // Single-pass zero-redundant-copy assembly: scan the Annex-B stream once,
-  // collect (pointer, size) spans for picture NALUs, and compute the exact
-  // length-prefixed sample size. Spans reference the received frame — no
-  // payload bytes are copied here. The previous design copied every slice
-  // into an intermediate std::vector and then memcpy'd the vector into the
-  // block buffer: two full-frame copies per decode. At 4K with crisp-
-  // refresh pulse frames of several hundred kilobytes, the redundant copy
-  // cost real microseconds on the decode critical path.
-  struct SliceSpan {
-    const uint8_t* data;
-    size_t size;
-  };
-  std::vector<SliceSpan> slices;
-  slices.reserve(8);
+  bool parameters_changed = false;
+  InlinedVector<NaluUnit, 8> slices;
   size_t sample_size = 0;
-  for (const auto& nalu : ExtractNalUnits(data, size)) {
-    if (nalu.size > UINT32_MAX ||
-        (hevc_ && (nalu.size < 2 || (nalu.data[0] & 0x80) || !(nalu.data[1] & 7)))) {
-      return -1;
-    }
-    const unsigned type = hevc_ ? (nalu.data[0] >> 1) & 0x3f : nalu.data[0] & 0x1f;
-    std::vector<uint8_t>* parameter_set = nullptr;
-    if (hevc_ && type == 32) {
-      parameter_set = &last_vps_;
-    } else if (type == (hevc_ ? 33 : 7)) {
-      parameter_set = &last_sps_;
-    } else if (type == (hevc_ ? 34 : 8)) {
-      parameter_set = &last_pps_;
-    }
-    if (parameter_set) {
-      if (!std::equal(nalu.data, nalu.data + nalu.size,
-                      parameter_set->begin(), parameter_set->end())) {
-        parameter_set->assign(nalu.data, nalu.data + nalu.size);
+  const bool valid = VisitNalUnits(frame, hevc_, [&](NaluUnit nalu, unsigned type) {
+    const int set = ParameterSetIndex(hevc_, type);
+    if (set != kNotParameterSet) {
+      if (!nalu.Matches(parameter_sets_[set])) {
+        parameters_changed = true;
+        if (inline_only) return false;  // Let the worker install the new sets.
+        parameter_sets_[set].assign(nalu.data, nalu.data + nalu.size);
         session_needs_recovery_.store(true);
       }
-      continue;
+      return true;
     }
 
     // HEVC random access pictures include BLA, IDR and CRA.
     is_keyframe |= hevc_ ? (type >= 16 && type <= 21) : type == 5;
-    has_picture |= hevc_ ? type <= 31 : (type >= 1 && type <= 5);
-    slices.push_back({nalu.data, nalu.size});
+    has_picture |= IsPicture(hevc_, type);
+    slices.push_back(nalu);
     sample_size += sizeof(uint32_t) + nalu.size;
-  }
-  if (!has_picture) return -1;
+    return true;
+  });
+  if (inline_only && (parameters_changed || !SessionReady())) return std::nullopt;
+  if (!valid || !has_picture) return -1;
 
-  if (!decompression_session_ || session_needs_recovery_.load()) {
+#ifdef SAVE_RECEIVED_H264_STREAM
+  if (file_h264_) fwrite(frame.Buffer(), 1, frame.Size(), file_h264_);
+#endif
+
+  if (!inline_only && !SessionReady()) {
     // A replacement session cannot use pictures referenced by the old one.
-    if (!is_keyframe || (hevc_ && last_vps_.empty()) ||
-        last_sps_.empty() || last_pps_.empty()) {
+    if (!is_keyframe || (hevc_ && parameter_sets_[kVps].empty()) ||
+        parameter_sets_[kSps].empty() || parameter_sets_[kPps].empty()) {
       return -1;
     }
     LOG_INFO("Creating/recovering {} decompression session at keyframe", GetDecoderName());
@@ -342,7 +378,8 @@ int VideoToolboxDecoder::Impl::Decode(
   // total — the received frame is never copied into an intermediate
   // vector first.
   uint8_t* write = block_data;
-  for (const SliceSpan& slice : slices) {
+  for (size_t i = 0; i < slices.size(); ++i) {
+    const auto& slice = slices[i];
     const uint32_t length = htonl(static_cast<uint32_t>(slice.size));
     memcpy(write, &length, sizeof(length));
     write += sizeof(length);
@@ -353,7 +390,7 @@ int VideoToolboxDecoder::Impl::Decode(
   CMSampleBufferRef sample_buffer = nullptr;
   CMSampleTimingInfo timing = {};
   timing.duration = kCMTimeInvalid;
-  timing.presentationTimeStamp = CMTimeMake(received_frame->ReceivedTimestamp(), 1'000'000);
+  timing.presentationTimeStamp = CMTimeMake(frame.ReceivedTimestamp(), 1'000'000);
   timing.decodeTimeStamp = kCMTimeInvalid;
   // A compressed video access unit is one sample. Supplying zero sample-size
   // entries creates a formally valid CMSampleBuffer whose sample size can be
@@ -381,9 +418,8 @@ int VideoToolboxDecoder::Impl::Decode(
   {
     std::lock_guard lock(timestamps_mutex_);
     frame_id = ++next_frame_id_;
-    pending_timestamps_[frame_id] = {received_frame->CapturedTimestamp(),
-                                     received_frame->ReceivedTimestamp(),
-                                     std::move(on_receive_decoded_frame)};
+    pending_timestamps_[frame_id] = {frame.CapturedTimestamp(), frame.ReceivedTimestamp(),
+                                     std::move(on_decoded)};
   }
   VTDecodeInfoFlags decode_flags = 0;
   status = VTDecompressionSessionDecodeFrame(decompression_session_, sample_buffer,
@@ -429,8 +465,11 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
   // WaitForAsynchronousFrames above can deliver errors from the old session.
   // Clear them only after it has drained; callbacks never recreate a session.
   session_needs_recovery_.store(false);
-  const uint8_t* sets[] = {last_vps_.data(), last_sps_.data(), last_pps_.data()};
-  const size_t sizes[] = {last_vps_.size(), last_sps_.size(), last_pps_.size()};
+  const auto& vps = parameter_sets_[kVps];
+  const auto& sps = parameter_sets_[kSps];
+  const auto& pps = parameter_sets_[kPps];
+  const uint8_t* sets[] = {vps.data(), sps.data(), pps.data()};
+  const size_t sizes[] = {vps.size(), sps.size(), pps.size()};
   OSStatus status = hevc_
       ? CMVideoFormatDescriptionCreateFromHEVCParameterSets(
             nullptr, 3, sets, sizes, 4, nullptr, &format_desc_)
@@ -465,17 +504,19 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
   CFMutableDictionaryRef output_attributes = CFDictionaryCreateMutable(
       kCFAllocatorDefault, 3, &kCFTypeDictionaryKeyCallBacks,
       &kCFTypeDictionaryValueCallBacks);
-  int32_t pixel_format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-  if (hevc_ && !last_sps_.empty()) {
+  int32_t pixel_format = native_video_output_
+      ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+      : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+  if (hevc_ && !sps.empty()) {
     // Decode-side mirror of the encoder's verification: the incoming SPS is
     // the bitstream's own ground truth. chroma_format_idc=3 means the remote
     // encoder truly emitted 4:4:4 — requesting the matching output format
     // keeps the decoded chroma intact instead of letting VideoToolbox
     // decimate it to 4:2:0 on output. Bit depth picks the 10-bit (x444/xf44)
     // or 8-bit (444v) biplanar variant.
-    if (const auto sps = ParseHevcSpsChroma(last_sps_.data(), last_sps_.size())) {
-      if (sps->chroma_format_idc == 3) {
-        const bool ten_bit = sps->bit_depth_luma_minus8 > 0;
+    if (const auto chroma = ParseHevcSpsChroma(sps.data(), sps.size())) {
+      if (chroma->chroma_format_idc == 3) {
+        const bool ten_bit = chroma->bit_depth_luma_minus8 > 0;
         // The encoder pipeline pairs full-range xf44 capture with full-range
         // output; VideoToolbox converts transparently when the encoded
         // bitstream's VUI says otherwise, so full-range is the safe default.
@@ -487,7 +528,7 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
           LOG_INFO(
               "VideoToolbox decoder true-color output: chroma_format_idc=3, "
               "bit_depth={}, requesting {}",
-              sps->bit_depth_luma_minus8 + 8, ten_bit ? "xf44" : "444v");
+              chroma->bit_depth_luma_minus8 + 8, ten_bit ? "xf44" : "444v");
         }
       }
     }
@@ -589,11 +630,7 @@ void VideoToolboxDecoder::Impl::DecodeCallback(void* decompression_output_ref_co
   if (!GetNv12FrameSize(width, height, &frame_size)) return;
   DecodedFrame decoded_frame;
   MiniRtcNativeVideoFrame native_frame{};
-  bool native_output = impl->native_video_output_;
-#if defined(MINIRTC_IOS)
-  native_output = native_output && !PixelColor(pixel_buffer).NeedsConversion();
-#endif
-  if (native_output) {
+  if (impl->native_video_output_) {
     // All Apple consumers can present the IOSurface-backed image directly.
     // The descriptor remains borrowed and is valid only during this callback.
     native_frame.struct_size = sizeof(native_frame);
@@ -612,6 +649,7 @@ void VideoToolboxDecoder::Impl::DecodeCallback(void* decompression_output_ref_co
     if (CopyPixelBufferToNv12(pixel_buffer, decoded_frame.MutableBuffer(), frame_size) != 0) {
       return;
     }
+    decoded_frame.SetSize(frame_size);
   }
   decoded_frame.SetDecodedWidth(width);
   decoded_frame.SetDecodedHeight(height);
@@ -645,6 +683,15 @@ VideoToolboxDecoder::~VideoToolboxDecoder() = default;
 void VideoToolboxDecoder::RecoverAtKeyFrame() { impl_->RecoverAtKeyFrame(); }
 
 int VideoToolboxDecoder::Init() { return impl_->Init(); }
+
+bool VideoToolboxDecoder::CanDecodeInline(const ReceivedFrame& frame) const {
+  return impl_->CanDecodeInline(frame);
+}
+
+std::optional<int> VideoToolboxDecoder::TryDecodeInline(
+    const ReceivedFrame& frame, std::function<void(const DecodedFrame*)>& on_decoded) {
+  return impl_->TryDecodeInline(frame, on_decoded);
+}
 
 int VideoToolboxDecoder::Decode(std::unique_ptr<ReceivedFrame> received_frame,
                                 std::function<void(const DecodedFrame*)> on_receive_decoded_frame) {

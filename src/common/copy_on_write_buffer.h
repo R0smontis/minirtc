@@ -20,10 +20,11 @@ class CopyOnWriteBuffer {
 
   explicit CopyOnWriteBuffer(size_t size) {
     Allocate(size);
-    block_->size = size;
+    if (block_) block_->size = size;
   }
 
   CopyOnWriteBuffer(const uint8_t* data, size_t size) {
+    if (size == 0) return;
     Allocate(size);
     std::memcpy(block_->data, data, size);
     block_->size = size;
