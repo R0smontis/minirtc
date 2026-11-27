@@ -476,6 +476,29 @@ target("fec_parity_floor_test")
         "src/fec/fec_decoder.cpp")
     add_includedirs("tests/shim", "src", "src/api", "src/common", "src/fec")
     add_packages("openfec")
+-- Wave-6B wide-block NEON GF(256) RS FEC (k <= 48, r <= 16) plus the
+-- FEC-aware first-NACK hold-off. Compiles the production fec objects and
+-- the real NackRequester with the same log shim as fec_parity_floor_test;
+-- covers the 48/16 NEON encode+decode microbenchmark, the 45-packet
+-- keyframe burst-recovery comparison against legacy 16/4 shaping, the
+-- rs-v1 bit-exactness invariant, the SDP wide negotiation fall-back, and
+-- the isolated-loss vs burst-loss NACK timing contract.
+target("wide_fec_and_nack_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/wide_fec_and_nack_test.cpp",
+        "src/fec/rtp_fec.cpp",
+        "src/fec/fec_adaptation_controller.cpp",
+        "src/fec/fec_encoder.cpp",
+        "src/fec/rs_small.cpp",
+        "src/fec/fec_decoder.cpp",
+        "src/qos/nack_requester.cc",
+        "src/qos/histogram.cc",
+        "src/common/api/units/timestamp.cc",
+        "src/common/api/units/time_delta.cc")
+    add_includedirs("tests/shim", "src", "src/api", "src/common", "src/fec",
+        "src/qos")
+    add_packages("openfec")
 -- ZeroHzFrameDetector unit test + microbenchmark: state machine coverage
 -- (armed/idle/heartbeat/keyframe/geometry) plus the Wave-5B crisp-refresh
 -- verdict contract (exactly one kQualityRefresh per settle, never looping

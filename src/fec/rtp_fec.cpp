@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <cmath>
 #include <sstream>
@@ -51,6 +52,35 @@ bool SupportsRsFec(const std::string& section) {
   return attribute && payload;
 }
 
+bool SupportsWideRsFec(const std::string& section) {
+  // Wide-block is an incremental capability on top of rs-v1: a peer that
+  // advertises the wide attribute must also satisfy the base rs-v1
+  // negotiation (attribute + payload type 122 in m=video).
+  if (!SupportsRsFec(section)) return false;
+  std::istringstream lines(section);
+  std::string line;
+  while (std::getline(lines, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line == kFecWideSdpAttribute) return true;
+  }
+  return false;
+}
+
+namespace {
+std::atomic<bool>& WideFecNegotiatedStorage() {
+  static std::atomic<bool> flag{false};
+  return flag;
+}
+}  // namespace
+
+void SetWideFecNegotiated(bool enabled) {
+  WideFecNegotiatedStorage().store(enabled, std::memory_order_release);
+}
+
+bool WideFecNegotiated() {
+  return WideFecNegotiatedStorage().load(std::memory_order_acquire);
+}
+
 bool SupportsOpusFec(const std::string& section) {
   std::istringstream lines(section);
   std::string line;
@@ -95,6 +125,15 @@ void RtpFecSender::SetProtection(const FecProtectionConfig& config, int64_t now_
   if (next.fec_bitrate_bps >= 0)
     rate_budget_.SetRate(next.fec_bitrate_bps, now_ms);
   config_ = next;
+  // Wide-block raises the rate budget's burst ceiling alongside the credit
+  // ceiling in AddPacket: a 48-packet keyframe emitting up to 16 repair
+  // packets inside a single frame burst would otherwise be truncated to
+  // ~3 repairs by the legacy 4800-byte burst cap regardless of how much
+  // credit the proportional-gate accumulated. Scale with the negotiated
+  // block shape so the credit gate, not the burst cap, stays the binding
+  // constraint. Legacy rs-v1 keeps the historical 4800 ceiling so the
+  // pre-wide bandwidth envelope is unchanged.
+  rate_budget_.SetMaxBurstBytes(WideFecNegotiated() ? 24000 : 4800);
 }
 
 FecSymbols RtpFecSender::FlushExpired(uint32_t repair_ssrc, int64_t now_ms) {
@@ -124,7 +163,16 @@ FecSymbols RtpFecSender::AddPacket(const uint8_t* p, size_t size,
     pending_.clear();
   }
   last_packet_ms_ = now_ms;
-  credit_bytes_ = std::min(credit_bytes_ + size * config_.source_ratio, 4800.0);
+  // Wide blocks need a much larger credit pool: a 48-packet keyframe at the
+  // 35% heavy-loss ceiling produces up to 16 repair packets of ~1200 bytes
+  // each (~19,200 bytes of credit) inside a single frame burst, where the
+  // legacy 16/4 cap never needed more than a few thousand. Scale the ceiling
+  // with the negotiated block shape so a full keyframe can actually emit all
+  // of its repairs in one block instead of being silently truncated by the
+  // credit gate.
+  const double credit_cap = WideFecNegotiated() ? 24000.0 : 4800.0;
+  credit_bytes_ =
+      std::min(credit_bytes_ + size * config_.source_ratio, credit_cap);
   if (!pending_.empty()) {
     const auto& last = pending_.back();
     if (Read32(last.data() + 8) != Read32(p + 8) ||
@@ -140,7 +188,9 @@ FecSymbols RtpFecSender::AddPacket(const uint8_t* p, size_t size,
     keyframe_ = keyframe;
   }
   pending_.emplace_back(p, p + size);
-  if (pending_.size() == kFecMaxSources || (p[1] & 0x80)) {
+  if (pending_.size() == (WideFecNegotiated() ? kFecWideMaxSources
+                                              : kFecMaxSources) ||
+      (p[1] & 0x80)) {
     auto tail = Flush(repair_ssrc, now_ms);
     for (auto& repair : tail) result.push_back(std::move(repair));
   }
@@ -190,8 +240,13 @@ FecSymbols RtpFecSender::Flush(uint32_t repair_ssrc, int64_t now_ms) {
   }
   const size_t ratio_repairs =
       std::max<size_t>(std::ceil(pending.size() * block_ratio), min_repairs);
+  // Wide-block raises the per-block repair ceiling from 4 to 16 only when the
+  // peer negotiated it; legacy rs-v1 receivers hard-reject any packet whose
+  // header carries k > 16 or r > 4, so the wire cap must track negotiation.
+  const size_t repair_cap =
+      WideFecNegotiated() ? kFecWideMaxRepairs : kFecMaxRepairs;
   size_t repair_count =
-      std::min({kFecMaxRepairs, ratio_repairs,
+      std::min({repair_cap, ratio_repairs,
                 size_t(credit_bytes_ / (wire_size + 64))});
   size_t affordable = 0;
   while (affordable < repair_count && rate_budget_.Consume(wire_size + 64, now_ms))
@@ -307,7 +362,7 @@ FecSymbols RtpFecReceiver::AddPacket(const uint8_t* p, size_t size,
     const uint8_t* h = p + header;
     const size_t k = h[3], r = h[4], id = h[5], symbol_size = Read16(h + 6);
     if (h[0] != 'M' || h[1] != 'F' || h[2] != 1 || h[14] || h[15] || !k ||
-        k > kFecMaxSources || !r || r > kFecMaxRepairs || id < k ||
+        k > kFecWideMaxSources || !r || r > kFecWideMaxRepairs || id < k ||
         id >= k + r || symbol_size < 14 ||
         symbol_size > kFecMaxMediaPacket + 2 ||
         size - header - kFecHeaderSize != symbol_size ||
@@ -357,7 +412,7 @@ FecSymbols RtpFecReceiver::AddPacket(const uint8_t* p, size_t size,
 void RtpFecReceiver::TryDecode(Block& b, FecSymbols* recovered) {
   if (b.done) return;
   size_t have = 0;
-  std::array<const std::vector<uint8_t>*, kFecMaxSources> present{};
+  std::array<const std::vector<uint8_t>*, kFecWideMaxSources> present{};
   for (size_t i = 0; i < b.k; ++i) {
     const auto it = sources_.find(uint16_t(b.base + i));
     if (it == sources_.end() ||

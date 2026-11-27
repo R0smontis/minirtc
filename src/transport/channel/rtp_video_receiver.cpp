@@ -273,11 +273,21 @@ std::unique_ptr<ReceivedFrame> RtpVideoReceiver::CreateReceivedFrame(
 }
 
 void RtpVideoReceiver::SetFecEnabled(bool enabled) {
-  std::lock_guard<std::mutex> lock(fec_mtx_);
-  fec_receiver_.reset();
-  if (enabled && RtxEnabled())
-    fec_receiver_ = std::make_unique<RtpFecReceiver>(
-        remote_ssrc_.load(), rtx_ssrc_.load(), uint8_t(media_payload_type_));
+  {
+    std::lock_guard<std::mutex> lock(fec_mtx_);
+    fec_receiver_.reset();
+    if (enabled && RtxEnabled())
+      fec_receiver_ = std::make_unique<RtpFecReceiver>(
+          remote_ssrc_.load(), rtx_ssrc_.load(), uint8_t(media_payload_type_));
+  }
+  // FEC-aware NACK coordination: while FEC is active, the NACK requester
+  // tolerates a small extra hold-off on isolated 1-2 packet gaps so trailing
+  // in-flight repair packets can satisfy the loss before an unnecessary
+  // NACK+RTX round trip fires. Burst losses bypass the hold-off entirely.
+  if (nack_) {
+    std::lock_guard<std::mutex> lock(nack_mtx_);
+    nack_->SetFecActive(enabled);
+  }
 }
 
 void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet) {
