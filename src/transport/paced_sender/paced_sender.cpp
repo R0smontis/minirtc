@@ -36,8 +36,13 @@ PacedSender::PacedSender(std::shared_ptr<IceAgent> ice_agent,
       pacing_controller_(clock.get(), this,
                          LowLatencyPacingConfiguration(bounded_video_queue)),
       clock_(clock),
-      max_hold_back_window_(webrtc::TimeDelta::Millis(5)),
-      max_hold_back_window_in_packets_(3),
+      // Low-latency desktop streaming cannot tolerate the upstream 5 ms /
+      // 3-packet batching window: at 60 fps it bunches input- and video-frame
+      // packets across a third of a frame interval. Halve a millisecond and a
+      // single packet so the pacer releases work close to its computed debt
+      // deadline instead of batching across multiple scheduling ticks.
+      max_hold_back_window_(webrtc::TimeDelta::Micros(500)),
+      max_hold_back_window_in_packets_(1),
       next_process_time_(webrtc::Timestamp::MinusInfinity()),
       is_started_(false),
       transport_ready_(false),
@@ -725,12 +730,16 @@ void PacedSender::MaybeProcessPackets(
   // schedule a new one. Previous in flight task will be retired.
   if (next_process_time_.IsMinusInfinity() ||
       next_process_time_ > next_send_time) {
+    // Preserve microsecond precision. Rounding the delay up to whole
+    // milliseconds inflates every sub-millisecond wakeup into a 1 ms sleep,
+    // which dominates the 8 ms / sub-millisecond burst pacing used for
+    // interactive desktop streaming. The high-precision task queue honors
+    // microseconds on all platforms; the 100 us floor avoids spinning the
+    // worker when the computed delay is effectively zero.
+    const int64_t delay_us = std::max<int64_t>(time_to_next_process.us(), 100);
     if (task_queue_pacer_->PostDelayedHighPrecisionTask(
             [this, next_send_time]() { MaybeProcessPackets(next_send_time); },
-            std::chrono::microseconds(time_to_next_process
-                                          .RoundUpTo(
-                                              webrtc::TimeDelta::Millis(1))
-                                          .us()))) {
+            std::chrono::microseconds(delay_us))) {
       next_process_time_ = next_send_time;
     } else {
       LOG_WARN("Pacer process task rejected: task queue is stopped");

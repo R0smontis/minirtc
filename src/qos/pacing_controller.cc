@@ -377,6 +377,17 @@ Timestamp PacingController::NextSendTime() const {
     // order to not risk overfilling socket buffers at high bitrate.
     TimeDelta send_burst_interval =
         std::min(send_burst_interval_, kMaxBurstSize / adjusted_media_rate_);
+    // RTX fast lane: when a retransmission leads the queue it has already
+    // waited one network round trip; stalling it behind a deep media debt
+    // (which can reach the 500 ms kMaxDebtInTime cap after a keyframe burst)
+    // makes the repair arrive too late to be useful. Cap the debt-imposed
+    // wait at one burst interval for RTX. Bandwidth accounting is unchanged:
+    // the repair bytes are still charged into media_debt_ when sent and the
+    // separate rtx_send_budget_ cap in the pacer still bounds total repair
+    // spending, so a loss storm can never overspend.
+    if (packet_queue_.LeadingPacketEnqueueTimeForRetransmission().IsFinite()) {
+      drain_time = std::min(drain_time, send_burst_interval);
+    }
     next_send_time =
         last_process_time_ +
         ((send_burst_interval > drain_time) ? TimeDelta::Zero() : drain_time);

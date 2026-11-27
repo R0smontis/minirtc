@@ -47,16 +47,19 @@ constexpr int64_t kQueueDelayWindowMs = 1000;
 constexpr int kMaxDecodeBacklog = 2;
 constexpr int64_t kVideoCodecRetryIntervalMs = 1000;
 constexpr int64_t kRelayPacerBurstIntervalMs = 5;
-// Direct paths pace in 40 ms bursts at up to 60 fps. Above that a 40 ms burst
-// bunches several frame intervals of media into one batch and adds tens of
-// milliseconds of queuing latency, so the burst interval shrinks toward the
-// frame interval (bounded below by the relay interval) as the configured rate
-// rises.
+// Direct paths pace in short bursts sized to the frame interval. A coarse
+// 40 ms burst at 60 fps lets roughly 2.4 frame intervals of debt bunch into a
+// single batch and adds tens of milliseconds of queuing latency, so the burst
+// interval is half the frame interval (8 ms at 60 fps), clamped between 5 ms
+// and 10 ms as the frame rate scales. The relay path keeps its own fixed
+// interval; MINIRTC_DIRECT_BURST_MS overrides for A/B experiments.
 inline int64_t DirectPacerBurstIntervalMs(int max_frame_rate) {
-  if (max_frame_rate <= 60) return 40;
-  const int64_t frame_interval_ms = 1000 / max_frame_rate;
-  return std::max(kRelayPacerBurstIntervalMs,
-                  std::min<int64_t>(40, frame_interval_ms * 2));
+  if (const char* override_ms = std::getenv("MINIRTC_DIRECT_BURST_MS")) {
+    const long parsed = std::strtol(override_ms, nullptr, 10);
+    if (parsed > 0) return static_cast<int64_t>(parsed);
+  }
+  const int64_t half_frame_ms = 1000 / std::max(1, max_frame_rate) / 2;
+  return std::clamp<int64_t>(half_frame_ms, 5, 10);
 }
 // Limit regular keyframe bytes independently of the pacer's queue draining.
 constexpr int64_t kDesktopKeyFrameBudgetMs = 180;

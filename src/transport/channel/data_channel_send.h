@@ -19,13 +19,20 @@
 
 namespace minirtc {
 
-// Internal timer class to periodically update KCP
+// Internal timer class to periodically update KCP.
+//
+// The timer wakes at the exact deadline reported by ikcp_check() instead of a
+// coarse fixed 10 ms poll, so retransmissions and window updates fire within
+// ~1 ms of their KCP-scheduled time rather than up to 10 ms late. A modest
+// period remains as a safety net for environments where ProcessDelayHintMs
+// cannot shrink the wait (e.g. spurious wakeups), but the primary scheduling
+// is deadline-driven.
 class KcpUpdateTimer : public ThreadBase {
  public:
   KcpUpdateTimer(ikcpcb* kcp, std::mutex& kcp_mutex,
                  const std::string& channel_name)
       : kcp_(kcp), kcp_mutex_(kcp_mutex), channel_name_(channel_name) {
-    SetPeriod(std::chrono::milliseconds(10));  // 10ms update interval
+    SetPeriod(std::chrono::milliseconds(10));  // backstop poll interval
     SetThreadName("KcpUpdate-" + channel_name);
   }
 
@@ -47,6 +54,29 @@ class KcpUpdateTimer : public ThreadBase {
     }
 
     return true;
+  }
+
+  // Report milliseconds until KCP next needs servicing so the run loop wakes
+  // at the retransmission deadline instead of waiting out the full period.
+  // Called on the process thread between passes; must be cheap.
+  int64_t ProcessDelayHintMs() const override {
+    ikcpcb* kcp = kcp_;
+    if (!kcp) {
+      return -1;
+    }
+    // Never block the run loop on KCP work in progress elsewhere: if the
+    // mutex is contended, fall back to the plain period for this pass. The
+    // deadline is re-evaluated on the next pass.
+    std::unique_lock<std::mutex> lock(kcp_mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+      return -1;
+    }
+    uint32_t now = GetCurrentTimeMs();
+    uint32_t next_update = ikcp_check(kcp, now);
+    if (next_update <= now) {
+      return 0;
+    }
+    return static_cast<int64_t>(next_update - now);
   }
 
  private:
