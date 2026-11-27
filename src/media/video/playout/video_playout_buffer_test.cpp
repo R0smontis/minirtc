@@ -9,11 +9,12 @@
  * returns non-zero on the first failure. Time is injected, matching the
  * buffer's no-wall-clock contract, so every scenario is reproducible.
  *
- * Both estimators are covered: the default sliding-window percentile
+ * Both estimators are covered: the opt-in sliding-window percentile
  * estimator (Config::Estimator::kWindow) and the legacy RFC 3550 EWMA target
- * (kEwma). The default constructor reads MINIRTC_PLAYOUT_ESTIMATOR from the
- * environment, so every test that depends on a specific estimator passes an
- * explicit Config — the suite is independent of the environment it runs in.
+ * (kEwma — the shipping default). The default constructor reads
+ * MINIRTC_PLAYOUT_ESTIMATOR from the environment, so every test that depends
+ * on a specific estimator passes an explicit Config — the suite is
+ * independent of the environment it runs in.
  *
  * Run: build the video_playout_buffer_test target and execute it. Exit 0 with
  * "video_playout_buffer_test: all passed" means success.
