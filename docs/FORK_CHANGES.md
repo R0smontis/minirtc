@@ -28,6 +28,13 @@ The fork extends upstream minirtc in these independent areas:
   deltas drop only behind a complete newer keyframe. Controlled by
   `MiniRtcParams::disable_video_jitter_buffer` and reported through the
   `video_target_delay_ms`/`audio_target_delay_ms` traffic-stats fields.
+  The target-delay estimator ships in two shapes: the legacy RFC3550-style
+  EWMA estimator remains the shipping default in exactly its wave-4 D4
+  behavior, and a sliding-window p95 jitter estimator is available strictly
+  as an opt-in (`MINIRTC_PLAYOUT_ESTIMATOR=window`; unset or any other value
+  keeps the legacy estimator). The opt-in exists because same-binary A/B
+  measured cadence parity rather than a net win, at +3-6 ms median latency
+  cost on typical WAN — parity does not justify a silent default change.
 - **0 Hz screenshare (D5)** — an allocation-free static-frame detector that suppresses
   redundant capture/encode of unchanged screen content down to 0 Hz with a low-rate
   heartbeat, recovering instantly on the first changed frame.
