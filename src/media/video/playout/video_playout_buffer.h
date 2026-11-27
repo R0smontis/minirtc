@@ -10,6 +10,7 @@
 #ifndef _VIDEO_PLAYOUT_BUFFER_H_
 #define _VIDEO_PLAYOUT_BUFFER_H_
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -81,13 +82,37 @@ class ReceivedFrame;
 //
 //   playout_time_ms(rtp) = expected_arrival_ms(rtp) + target_delay_ms
 //
-// where target_delay_ms is derived from the smoothed RFC 3550 jitter estimate.
-// A frame whose playout time has already passed when it completes is released
-// immediately (it is already late; holding it longer only adds latency).
+// where target_delay_ms is derived from the jitter estimator. A frame whose
+// playout time has already passed when it completes is released immediately
+// (it is already late; holding it longer only adds latency).
 //
-// Zero-jitter passthrough. When the smoothed jitter is negligible (< 2 ms) the
-// target delay converges to exactly zero and frames release on completion with
-// no added latency — the LAN path is measurably unaffected.
+// Jitter estimation — the wave-4D frame arrival-offset sliding window.
+//
+// The legacy path fed the RFC 3550 interarrival jitter EWMA (a packet-level
+// statistic kept for receiver reports) into the target. Measured honestly in
+// wan/D4_PLAYOUT_AB.md, that estimator has two failure modes: it decays so
+// fast that a brief quiet window collapses the target to zero — re-exposing
+// the very next burst — and it oscillates frame-to-frame because packet-level
+// interarrival noise is only loosely coupled to the frame-level lateness the
+// buffer actually has to absorb. The default estimator is therefore the
+// WebRTC-style sliding window over the exact quantity the scheduler cares
+// about: each completing frame's arrival_offset_ms, which UpdateAnchor already
+// computes as a byproduct of anchor maintenance. Positive offsets (late
+// frames) are pushed into a fixed-size ring covering the last window_ms; the
+// observed jitter is the p95 of the live samples, so a single outlier can
+// never dominate, the estimate never collapses inside a 2 s quiet gap, and
+// the numbers have a direct physical meaning: the queuing-plus-jitter delay
+// the late 5% of frames actually suffered. The target then applies asymmetric
+// smoothing — fast attack (jitter spikes raise the target within a few
+// frames) and slow decay (the target steps down by at most decay_step_ms per
+// decay_interval_ms once jitter subsides). MINIRTC_PLAYOUT_ESTIMATOR=ewma
+// selects the legacy estimator in the exact same binary for A/B measurement;
+// any other value (or unset) selects the window estimator.
+//
+// Zero-jitter passthrough. When the observed jitter is negligible (< 2 ms) —
+// in window mode, BOTH the windowed p95 and the RFC 3550 EWMA — the target
+// delay converges to exactly zero and frames release on completion with no
+// added latency: the LAN path is measurably unaffected.
 //
 // Single-threaded contract, matching AudioJitterBuffer and the existing video
 // receive threading: Insert(), Pump() and the accessors all run on the owning
@@ -97,18 +122,55 @@ class ReceivedFrame;
 // owned by the caller's unique_ptr and moved straight through.
 class VideoPlayoutBuffer {
  public:
+  // Jitter estimator the target delay derives from. kWindow (the default) is
+  // the frame arrival-offset sliding-window percentile estimator described at
+  // the top of this file; kEwma is the legacy RFC 3550 EWMA path kept for
+  // exact same-binary A/B measurement (see MINIRTC_PLAYOUT_ESTIMATOR).
+  enum class Estimator { kWindow, kEwma };
+
   struct Config {
-    // Multiplier applied to the smoothed one-way jitter estimate (ms) to
-    // obtain the target delay. 1.5 covers the large majority of jittered
-    // arrivals without over-buffering the clean tail.
-    double jitter_k = 1.5;
+    // Which jitter estimator drives the target delay.
+    Estimator estimator = Estimator::kWindow;
+    // Multiplier applied to the observed jitter estimate (ms) to obtain the
+    // target delay. For the window estimator the observed quantity is the
+    // p95 frame arrival offset, which already reflects the late tail, so a
+    // smaller multiplier than the EWMA's covers the residual tail without
+    // over-buffering.
+    double jitter_k = 1.15;
     // Hard cap on the target delay. Interactive remote desktop cannot afford
     // unbounded buffering; beyond this the buffer prefers accelerated release
     // over additional latency.
     int max_target_ms = 120;
-    // Below this smoothed jitter (ms) the target is exactly zero — the
-    // zero-jitter passthrough that keeps the LAN path latency-neutral.
+    // Below this observed jitter (ms) the target is exactly zero — the
+    // zero-jitter passthrough that keeps the LAN path latency-neutral. In
+    // window mode BOTH the windowed p95 and the RFC 3550 EWMA must sit below
+    // it, so a single jittered frame can never silently defeat the LAN gate
+    // nor can a quiet EWMA window defeat genuine frame-level jitter.
     double zero_jitter_threshold_ms = 2.0;
+    // Sliding window over which frame arrival offsets are kept (ms).
+    int window_ms = 2000;
+    // Minimum frame samples inside the window before the percentile estimate
+    // is trusted; below this the estimator is in warmup and reports zero
+    // observed jitter.
+    int min_samples = 8;
+    // Fast attack: when the observed jitter jumps up, the target rises by at
+    // most this fraction of the step per frame. Large jumps still converge
+    // within a few frames (50% per frame: 2 frames to 75%, 4 to 94%), while
+    // a single outlier can never slam the target to cap in one step.
+    double attack_ratio = 0.5;
+    // Absolute jump (ms) that bypasses gradual attack entirely: a spike this
+    // large is a qualitative regime change (congestion onset), so the target
+    // steps straight to the new desired value in one frame.
+    int attack_jump_ms = 25;
+    // Slow decay: once the observed jitter subsides the target steps down by
+    // at most this many ms per decay interval, so a brief quiet gap NEVER
+    // collapses the buffer — draining 30ms of protection takes seconds, not
+    // one quiet frame.
+    int decay_step_ms = 3;
+    int decay_interval_ms = 200;
+    // After this long with no frame completions the estimator state resets:
+    // the window's samples describe a network state that no longer exists.
+    int estimator_idle_reset_ms = 2000;
   };
 
   struct Stats {
@@ -248,12 +310,31 @@ class VideoPlayoutBuffer {
   // dropped when a complete newer keyframe sits behind them.
   void DiscardSupersededDeltas();
 
-  // Recompute target_delay_ms_ from the current smoothed jitter.
-  void UpdateTargetDelay();
+  // Estimator input/output, evaluated once per inserted frame after the
+  // anchor update: positive arrival offsets are pushed into the sliding
+  // window and the target delay is recomputed from the percentile.
+  void UpdateTargetOnFrame(int64_t now_ms, int64_t arrival_offset_ms);
+  // EWMA-mode target recomputation (legacy path, driven by
+  // SetSmoothedJitterMs).
+  void UpdateTargetEwma();
+  // Window-mode target recomputation from the current window contents:
+  // prunes expired samples, computes the p95 arrival offset, applies the
+  // zero-jitter gate and the asymmetric attack/decay smoothing.
+  void UpdateTargetWindow(int64_t now_ms);
+  // p95 (nearest-rank) of the positive arrival offsets currently inside the
+  // sliding window, in milliseconds. -1 when the window holds fewer than
+  // config_.min_samples unexpired samples (warmup: estimator silent).
+  int WindowP95Ms(int64_t now_ms);
+  // Drop every window sample; target smoothing restarts. Used on idle reset
+  // and Reset().
+  void ResetEstimator();
 
   // Anchor maintenance on each insertion. completion_local_ms is the frame's
-  // local completion time; rtp its RTP timestamp.
-  void UpdateAnchor(uint32_t rtp, int64_t completion_local_ms);
+  // local completion time; rtp its RTP timestamp. Returns the frame-level
+  // arrival offset (completion minus jitter-free expected arrival) in ms:
+  // positive when the network delivered this frame later than the fast
+  // envelope, 0 when the frame set or re-based the envelope itself.
+  int64_t UpdateAnchor(uint32_t rtp, int64_t completion_local_ms);
 
   Config config_;
   Stats stats_;
@@ -271,10 +352,47 @@ class VideoPlayoutBuffer {
   int64_t drift_window_min_offset_ms_ = 0;
   bool drift_window_valid_ = false;
 
-  // Smoothed interarrival jitter in milliseconds (input) and the derived
-  // target delay.
+  // Smoothed interarrival jitter in milliseconds (input). In EWMA mode it is
+  // the estimator itself; in window mode it only participates in the
+  // zero-jitter passthrough gate, so a genuinely quiet network in both
+  // measures is what earns target zero.
   double smoothed_jitter_ms_ = 0;
   int target_delay_ms_ = 0;
+
+  // Frame arrival-offset sliding-window estimator state. Fixed-size ring of
+  // (completion time, positive arrival offset) samples — no heap allocation,
+  // ever. kWindowCapacity covers a 2000 ms window at up to 64 fps with
+  // margin; at higher frame rates the oldest samples are overwritten, which
+  // is exactly the desired sliding behaviour.
+  static constexpr size_t kWindowCapacity = 128;
+  struct ArrivalSample {
+    int64_t time_ms = 0;
+    int32_t offset_ms = 0;
+  };
+  std::array<ArrivalSample, kWindowCapacity> window_samples_{};
+  size_t window_head_ = 0;   // next write position
+  size_t window_count_ = 0;  // valid entries, <= kWindowCapacity
+  // Last frame completion time, for idle detection: a pause longer than
+  // config_.estimator_idle_reset_ms invalidates the window because the
+  // network state it describes no longer exists.
+  int64_t last_frame_ms_ = -1;
+  // Last time the slow-decay step was applied, so decay is rate-limited
+  // rather than per-frame.
+  int64_t last_decay_ms_ = -1;
+  // Number of unexpired samples as of the last WindowP95Ms evaluation.
+  int window_live_count_ = 0;
+  // Fast-attack horizon: the last few frames' positive arrival offsets in a
+  // tiny fixed ring. The percentile is the steady-state floor but inherently
+  // slow to rise when the window is full of clean samples; this horizon is
+  // what lets a genuine burst raise the target within two or three frames.
+  // recent_max_offset_ms_ is the horizon maximum, but only when at least two
+  // horizon frames were significantly late — an isolated outlier never
+  // corroborates and therefore never inflates the target.
+  static constexpr size_t kRecentHorizonFrames = 6;
+  std::array<int32_t, kRecentHorizonFrames> recent_offsets_{};
+  size_t recent_offsets_pos_ = 0;
+  size_t recent_offsets_count_ = 0;
+  int recent_max_offset_ms_ = 0;
 };
 
 }  // namespace minirtc
