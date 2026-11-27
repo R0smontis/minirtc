@@ -171,8 +171,27 @@ FecSymbols RtpFecSender::Flush(uint32_t repair_ssrc, int64_t now_ms) {
   const double ratio_cap = ContinuousFecCurveEnabled() ? 0.35 : 0.25;
   const double block_ratio = keyframe_ && block_config_.keyframe_priority && ratio > 0
                                  ? std::min(ratio_cap, ratio + 0.05) : ratio;
+  // Minimum parity floor (Sunshine stream.cpp:882-888): when protection is
+  // active (ratio > 0) a small delta frame of k = 2..4 source packets must
+  // still produce useful parity — ceil(k * ratio) rounds to a single repair
+  // for the entire operational band below ratio = 0.25, and one repair can
+  // only ever recover one loss. Guarantee at least 1 repair whenever FEC is
+  // on, and 2 once the ratio implies loss at or above roughly 3% (the
+  // continuous curve's 2.5x multiplier maps 3% loss to a 7.5% ratio) for
+  // blocks of at least 2 sources. The credit and rate budget caps below are
+  // unchanged: the floor never overspends bandwidth, it only stops the
+  // rounding step from silently disabling protection on small frames.
+  size_t min_repairs = 0;
+  if (block_ratio > 0) {
+    min_repairs = 1;
+    if (block_ratio >= 0.075 && pending.size() >= 2) {
+      min_repairs = 2;
+    }
+  }
+  const size_t ratio_repairs =
+      std::max<size_t>(std::ceil(pending.size() * block_ratio), min_repairs);
   size_t repair_count =
-      std::min({kFecMaxRepairs, size_t(std::ceil(pending.size() * block_ratio)),
+      std::min({kFecMaxRepairs, ratio_repairs,
                 size_t(credit_bytes_ / (wire_size + 64))});
   size_t affordable = 0;
   while (affordable < repair_count && rate_budget_.Consume(wire_size + 64, now_ms))

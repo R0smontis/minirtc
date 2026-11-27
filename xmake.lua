@@ -439,3 +439,40 @@ target("video_playout_buffer_test")
         "src/frame/video_frame.cpp")
     add_includedirs("src/media/video/playout", "src/frame", "src/common",
         "src/api")
+
+-- Wave-5A data-channel transport benchmark: RingBuffer MPMC stress plus a
+-- loopback latency/loss harness wiring DataChannelSend to DataChannelReceive
+-- over an in-process simulated link. Links the static minirtc library so
+-- unreferenced media/ice objects are dropped; the data-channel pull chain is
+-- small (rtp/rtcp/thread/kcp). Not built by default;
+-- `xmake b data_channel_latency_test` builds it.
+target("data_channel_latency_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/data_channel_latency_test.cpp")
+    add_deps("minirtc")
+    add_includedirs("src", "src/api", "src/common", "src/log", "src/thread",
+        "src/ringbuffer", "src/statistics", "src/rtp/rtp_packet",
+        "src/rtp/rtp_packetizer", "src/rtcp", "src/rtcp/rtcp_packet",
+        "src/rtcp/rtp_feedback", "src/transport", "src/transport/channel",
+        "src/transport/paced_sender", "src/qos", "src/ice", "src/ws",
+        "src/fec", "src/frame", "src/media", "src/srtp")
+    if is_os("macosx") then
+        add_frameworks("VideoToolbox", "CoreMedia", "CoreVideo", "Security",
+            "Foundation", "SystemConfiguration")
+    end
+
+-- Wave-5A minimum-parity-floor test for the RS-v1 FEC sender. Compiles the
+-- production fec objects directly; the log shim under tests/shim avoids the
+-- spdlog dependency so the binary stays self-contained.
+target("fec_parity_floor_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/fec_parity_floor_test.cpp",
+        "src/fec/rtp_fec.cpp",
+        "src/fec/fec_adaptation_controller.cpp",
+        "src/fec/fec_encoder.cpp",
+        "src/fec/rs_small.cpp",
+        "src/fec/fec_decoder.cpp")
+    add_includedirs("tests/shim", "src", "src/api", "src/common", "src/fec")
+    add_packages("openfec")

@@ -73,6 +73,12 @@ void DataChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
 
           uint32_t now = GetCurrentTimeMs();
           ikcp_update(kcp_, now);
+
+          // ikcp_input queues outbound ACKs for the segments it just consumed.
+          // Flush them immediately so the sender's RTT/window recovery is not
+          // delayed by up to one coarse update period; each millisecond here
+          // directly inflates the control round trip.
+          ikcp_flush(kcp_);
         }
 
         TryReceiveKcpData();
@@ -154,7 +160,7 @@ bool DataChannelReceive::InitKcp() {
     return false;
   }
 
-  ikcp_nodelay(kcp_, 1, 10, 2, 1);
+  ikcp_nodelay(kcp_, 1, 5, 2, 1);
   ikcp_wndsize(kcp_, 256, 256);
   if (ikcp_setmtu(kcp_, kReliableDataKcpMtu) != 0) {
     LOG_ERROR("Failed to set KCP MTU for data channel [{}], mtu={}",
@@ -240,7 +246,10 @@ void DataChannelReceive::TryReceiveKcpData() {
     }
 
     if (total_received > 0) {
+      // ikcp_recv can release window slots that let pending ACKs/segments out.
+      // Flush under the same lock so the sender sees the progress immediately.
       ikcp_update(kcp_, GetCurrentTimeMs());
+      ikcp_flush(kcp_);
     }
   }
 

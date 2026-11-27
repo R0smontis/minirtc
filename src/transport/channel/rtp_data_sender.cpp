@@ -24,6 +24,11 @@ void RtpDataSender::Enqueue(
   for (auto& rtp_packet : rtp_packets) {
     rtp_packet_queue_.push(std::move(rtp_packet));
   }
+  // Interactive control traffic (mouse/keyboard/clipboard) cannot wait for the
+  // periodic poll. Wake the sender thread immediately so the datagram reaches
+  // the UDP socket within microseconds instead of up to one full period. The
+  // periodic timer is still kept as a backstop in case a wakeup is missed.
+  RequestProcess();
 }
 
 void RtpDataSender::SetSendDataFunc(
@@ -131,14 +136,19 @@ bool RtpDataSender::CheckIsTimeSendSR() {
 }
 
 bool RtpDataSender::Process() {
-  for (size_t i = 0; i < 10; i++)
-    if (!rtp_packet_queue_.isEmpty()) {
-      std::optional<std::unique_ptr<RtpPacket>> rtp_packet =
-          rtp_packet_queue_.pop();
-      if (rtp_packet) {
-        SendRtpPacket(std::move(*rtp_packet));
-      }
+  // Drain in bounded batches. The old limit of 10 packets per 5 ms tick
+  // starved bursts well below 1000 Hz input rates; 256 covers a full 60 fps
+  // keyframe burst plus interactive data without stalling, while still
+  // bounding one pass so other periodic work (e.g. CheckIsTimeSendSR) runs.
+  constexpr size_t kMaxDrainPerPass = 256;
+  for (size_t i = 0; i < kMaxDrainPerPass; i++) {
+    std::optional<std::unique_ptr<RtpPacket>> rtp_packet =
+        rtp_packet_queue_.pop();
+    if (!rtp_packet) {
+      break;
     }
+    SendRtpPacket(std::move(*rtp_packet));
+  }
 
   return true;
 }

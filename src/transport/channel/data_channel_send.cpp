@@ -105,6 +105,13 @@ int DataChannelSend::SendReliableData(const char* data, size_t size) {
     return ret;
   }
 
+  // Flush immediately. Interactive control messages (clicks, keystrokes) must
+  // reach the wire without waiting for the periodic KCP update; each
+  // millisecond here is pure dead time on the input round trip. ikcp_flush
+  // pushes pending segments through the output callback, which hands them to
+  // RtpDataSender, which is itself event-driven and sends within ~100 us.
+  ikcp_flush(kcp_);
+
   return 0;
 }
 
@@ -133,7 +140,7 @@ bool DataChannelSend::InitKcp() {
     return false;
   }
 
-  ikcp_nodelay(kcp_, 1, 10, 2, 1);
+  ikcp_nodelay(kcp_, 1, 5, 2, 1);
   ikcp_wndsize(kcp_, 256, 256);
   if (ikcp_setmtu(kcp_, kReliableDataKcpMtu) != 0) {
     LOG_ERROR("Failed to set KCP MTU for data channel [{}], mtu={}",
@@ -215,6 +222,10 @@ int DataChannelSend::OnReceiveRtpPacket(const char* data, size_t size) {
 
   uint32_t now = GetCurrentTimeMs();
   ikcp_update(kcp_, now);
+
+  // ikcp_input can queue outbound ACKs; flush them now so the peer's RTT and
+  // retransmission estimates are not inflated by up to one update period.
+  ikcp_flush(kcp_);
 
   return 0;
 }
