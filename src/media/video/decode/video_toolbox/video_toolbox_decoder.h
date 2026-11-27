@@ -22,6 +22,10 @@ class VideoToolboxDecoder : public MediaCodec {
 
   int Init() override;
   void RecoverAtKeyFrame() override;
+  bool CanDecodeInline(const ReceivedFrame& frame) const override;
+  std::optional<int> TryDecodeInline(
+      const ReceivedFrame& frame,
+      std::function<void(const DecodedFrame*)>& on_decoded) override;
   int Decode(std::unique_ptr<ReceivedFrame> received_frame,
              std::function<void(const DecodedFrame*)> on_receive_decoded_frame)
       override;

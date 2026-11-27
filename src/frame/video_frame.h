@@ -23,7 +23,11 @@ enum VideoFrameType {
 class VideoFrame {
  public:
   VideoFrame();
-  VideoFrame(size_t size);
+  // Allocates uninitialized writable storage of `size` bytes once. The
+  // logical Size() starts at zero; contiguous writes through MutableBuffer()
+  // plus SetSize(actual) seal the frame without relocating or copying the
+  // backing allocation.
+  explicit VideoFrame(size_t size);
   VideoFrame(const uint8_t *buffer, size_t size);
   VideoFrame(size_t size, uint32_t width, uint32_t height);
   VideoFrame(const uint8_t *buffer, size_t size, uint32_t width,
@@ -42,7 +46,11 @@ class VideoFrame {
   uint32_t Width() const { return width_; }
   uint32_t Height() const { return height_; }
 
+  // SetSize never moves the backing allocation: it only republishes how many
+  // of the already-allocated bytes are logically valid. Callers must keep
+  // `size` within the allocated capacity.
   void SetSize(size_t size) { size_ = size; }
+  size_t Capacity() const { return buffer_.capacity(); }
   void SetWidth(uint32_t width) { width_ = width; }
   void SetHeight(uint32_t height) { height_ = height; }
 

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <vector>
 
@@ -13,8 +14,6 @@
 #include "video_recovery_timing.h"
 
 // #define SAVE_RTP_RECV_STREAM
-
-#define NV12_BUFFER_SIZE (1280 * 720 * 3 / 2)
 
 namespace minirtc {
 namespace {
@@ -109,12 +108,9 @@ RtpVideoReceiver::~RtpVideoReceiver() {
 
   SSRCManager::Instance().DeleteSsrc(ssrc_);
 
-  delete[] nv12_data_;
-
   incomplete_h264_frame_list_.clear();
   incomplete_av1_frame_list_.clear();
   incomplete_h265_packets_.clear();
-  incomplete_frame_list_.clear();
 
   {
     std::lock_guard<std::mutex> lock(pending_frames_mtx_);
@@ -252,23 +248,21 @@ void RtpVideoReceiver::ClearFrameMarkers(uint32_t timestamp) {
   fua_end_sequence_numbers_.erase(timestamp);
 }
 
-void RtpVideoReceiver::EnsureFrameBufferCapacity(size_t required_capacity) {
-  if (nv12_data_ && frame_buffer_capacity_ >= required_capacity) {
-    return;
-  }
-  delete[] nv12_data_;
-  frame_buffer_capacity_ =
-      std::max(required_capacity, static_cast<size_t>(NV12_BUFFER_SIZE));
-  nv12_data_ = new uint8_t[frame_buffer_capacity_];
-}
-
-std::unique_ptr<ReceivedFrame> RtpVideoReceiver::CreateReceivedFrame(
-    const uint8_t* data, size_t size, uint32_t timestamp) {
-  auto frame = std::make_unique<ReceivedFrame>(data, size);
+// Stamps receive and capture time at commit, exactly as the legacy scratch
+// path did. The payload itself is written directly into the frame's single
+// allocation by the reassembly loops before this seal.
+void RtpVideoReceiver::StampCommitTimestamps(ReceivedFrame* frame,
+                                             uint32_t timestamp) {
   const int64_t received_time_us = system_clock_->CurrentTimeUs();
   frame->SetReceivedTimestamp(received_time_us);
   frame->SetCapturedTimestamp(
       rtp_timestamp_mapper_.Estimate(timestamp, received_time_us).value_or(0));
+}
+
+std::unique_ptr<ReceivedFrame> RtpVideoReceiver::CreateReceivedFrame(
+    size_t capacity, uint32_t timestamp) {
+  auto frame = std::make_unique<ReceivedFrame>(capacity);
+  StampCommitTimestamps(frame.get(), timestamp);
   return frame;
 }
 
@@ -551,6 +545,10 @@ void RtpVideoReceiver::ProcessH265RtpPacket(RtpPacket& packet) {
   uint16_t start, end;
   uint32_t count;
   if (!GetFrameSequenceRange(ts, "H265", &start, &end, &count)) return;
+  // Existence validation doubles as the exact bounds computation: one start
+  // code per packet covers every case (each packet begins at most one NAL)
+  // and the per-packet 3-byte FU / 2-byte single-NAL header overhead is
+  // removed again, so this upper bound never underallocates.
   size_t capacity = 0;
   for (uint32_t i = 0; i < count; ++i) {
     auto it = incomplete_h265_packets_.find(SequenceNumberAt(start, i));
@@ -559,8 +557,9 @@ void RtpVideoReceiver::ProcessH265RtpPacket(RtpPacket& packet) {
     capacity += it->second.PayloadSize() + 4;
   }
 
-  std::vector<uint8_t> frame;
-  frame.reserve(capacity);
+  std::unique_ptr<ReceivedFrame> frame = CreateReceivedFrame(capacity, ts);
+  uint8_t* dest = frame->MutableBuffer();
+  uint8_t* const storage = dest;
   bool keyframe = false;
   std::optional<uint16_t> open_fu;
   for (uint32_t i = 0; i < count; ++i) {
@@ -574,51 +573,60 @@ void RtpVideoReceiver::ProcessH265RtpPacket(RtpPacket& packet) {
     const uint16_t identity = (header << 8) | data[1];
     if (starts_nal) {
       if (open_fu) return;
-      frame.insert(frame.end(), {0, 0, 0, 1, header, data[1]});
+      dest[0] = 0;
+      dest[1] = 0;
+      dest[2] = 0;
+      dest[3] = 1;
+      dest[4] = header;
+      dest[5] = data[1];
+      dest += 6;
       keyframe |= nal >= 16 && nal <= 21;
       if (fragment) open_fu = identity;
     } else if (open_fu != identity) {
       return;
     }
     if (fragment && (data[2] & 0x40)) open_fu.reset();
-    frame.insert(frame.end(), data + (fragment ? 3 : 2), data + length);
+    const size_t skip = fragment ? 3 : 2;
+    std::memcpy(dest, data + skip, length - skip);
+    dest += length - skip;
   }
   if (open_fu) return;
   for (uint32_t i = 0; i < count; ++i)
     incomplete_h265_packets_.erase(SequenceNumberAt(start, i));
   ClearFrameMarkers(ts);
-  CommitPendingFrame(ts, CreateReceivedFrame(frame.data(), frame.size(), ts),
-                     keyframe, end, true);
+  frame->SetSize(static_cast<size_t>(dest - storage));
+  CommitPendingFrame(ts, std::move(frame), keyframe, end, true);
 }
 
 void RtpVideoReceiver::ProcessH264RtpPacket(RtpPacketH264& rtp_packet_h264) {
-  {
-    rtp::NAL_UNIT_TYPE nalu_type = rtp_packet_h264.NalUnitType();
-    if (rtp::NAL_UNIT_TYPE::NALU == nalu_type) {
-      std::vector<uint8_t> bytestream;
-      bytestream.reserve(rtp_packet_h264.PayloadSize() + 1);
-      uint8_t header = (rtp_packet_h264.ForbiddenBit() << 7) |
-                       (rtp_packet_h264.NalRefIdc() << 5) |
-                       (uint8_t)rtp_packet_h264.NalUnitType();
-      bytestream.push_back(header);
-      const uint8_t* payload = rtp_packet_h264.Payload();
-      bytestream.insert(bytestream.end(), payload,
-                        payload + rtp_packet_h264.PayloadSize());
-      std::unique_ptr<ReceivedFrame> received_frame = CreateReceivedFrame(
-          bytestream.data(), bytestream.size(), rtp_packet_h264.Timestamp());
-      const bool is_keyframe =
-          IsH264KeyFrame(received_frame->Buffer(), received_frame->Size());
+  rtp::NAL_UNIT_TYPE nalu_type = rtp_packet_h264.NalUnitType();
+  if (rtp::NAL_UNIT_TYPE::NALU == nalu_type) {
+    // Byte shape is exactly the legacy output: one synthetic header byte
+    // followed by the payload, with NO Annex-B start code. The packetizer
+    // wraps Annex-B bytes in a synthetic indicator, so the payload already
+    // carries any start codes the encoder emitted; prepending one here
+    // would double the picture NAL.
+    const size_t payload_size = rtp_packet_h264.PayloadSize();
+    std::unique_ptr<ReceivedFrame> received_frame =
+        CreateReceivedFrame(payload_size + 1, rtp_packet_h264.Timestamp());
+    uint8_t* dest = received_frame->MutableBuffer();
+    dest[0] = (rtp_packet_h264.ForbiddenBit() << 7) |
+              (rtp_packet_h264.NalRefIdc() << 5) |
+              (uint8_t)rtp_packet_h264.NalUnitType();
+    std::memcpy(dest + 1, rtp_packet_h264.Payload(), payload_size);
+    received_frame->SetSize(payload_size + 1);
+    const bool is_keyframe =
+        IsH264KeyFrame(received_frame->Buffer(), received_frame->Size());
 
-      CommitPendingFrame(rtp_packet_h264.Timestamp(),
-                         std::move(received_frame), is_keyframe,
-                         rtp_packet_h264.SequenceNumber(), false);
-    } else if (rtp::NAL_UNIT_TYPE::FU_A == nalu_type) {
-      incomplete_h264_frame_list_[rtp_packet_h264.SequenceNumber()] =
-          rtp_packet_h264;
-      CheckIsH264FrameCompleted(rtp_packet_h264,
-                                rtp_packet_h264.FuAStart(),
-                                rtp_packet_h264.FuAEnd());
-    }
+    CommitPendingFrame(rtp_packet_h264.Timestamp(),
+                       std::move(received_frame), is_keyframe,
+                       rtp_packet_h264.SequenceNumber(), false);
+  } else if (rtp::NAL_UNIT_TYPE::FU_A == nalu_type) {
+    incomplete_h264_frame_list_[rtp_packet_h264.SequenceNumber()] =
+        rtp_packet_h264;
+    CheckIsH264FrameCompleted(rtp_packet_h264,
+                              rtp_packet_h264.FuAStart(),
+                              rtp_packet_h264.FuAEnd());
   }
 }
 
@@ -670,41 +678,36 @@ bool RtpVideoReceiver::CheckIsH264FrameCompleted(RtpPacketH264& rtp_packet_h264,
 bool RtpVideoReceiver::PopCompleteFrame(uint16_t start_seq, uint16_t end_seq,
                                         uint32_t packet_count,
                                         uint32_t timestamp) {
-  size_t complete_frame_size = 0;
+  // One header byte plus every fragment payload: exact, since the caller's
+  // existence pass already proved each packet is present.
+  size_t complete_frame_size = 1;
+  for (uint32_t offset = 0; offset < packet_count; ++offset) {
+    const uint16_t seq = SequenceNumberAt(start_seq, offset);
+    complete_frame_size +=
+        incomplete_h264_frame_list_.find(seq)->second.PayloadSize();
+  }
 
+  std::unique_ptr<ReceivedFrame> received_frame =
+      CreateReceivedFrame(complete_frame_size, timestamp);
+  uint8_t* dest = received_frame->MutableBuffer();
+  uint8_t* const storage = dest;
+
+  // Byte shape is exactly the legacy output: one header byte reconstructed
+  // from the first fragment's FU indicator/header, then the concatenated
+  // fragment payloads, with NO Annex-B start code.
+  auto& first_pkt = incomplete_h264_frame_list_.find(start_seq)->second;
+  *dest++ = (first_pkt.ForbiddenBit() << 7) | (first_pkt.NalRefIdc() << 5) |
+            (uint8_t)first_pkt.FuNalUnitType();
   for (uint32_t offset = 0; offset < packet_count; ++offset) {
     const uint16_t seq = SequenceNumberAt(start_seq, offset);
     auto packet_it = incomplete_h264_frame_list_.find(seq);
-    if (packet_it != incomplete_h264_frame_list_.end()) {
-      complete_frame_size += packet_it->second.PayloadSize();
-    }
+    const size_t payload_size = packet_it->second.PayloadSize();
+    memcpy(dest, packet_it->second.Payload(), payload_size);
+    dest += payload_size;
+    incomplete_h264_frame_list_.erase(packet_it);
   }
 
-  const size_t required_capacity = complete_frame_size + 1;
-  EnsureFrameBufferCapacity(required_capacity);
-
-  uint8_t* dest = nv12_data_;
-  auto first_packet_it = incomplete_h264_frame_list_.find(start_seq);
-  if (first_packet_it != incomplete_h264_frame_list_.end()) {
-    auto& first_pkt = first_packet_it->second;
-    uint8_t header = (first_pkt.ForbiddenBit() << 7) |
-                     (first_pkt.NalRefIdc() << 5) |
-                     (uint8_t)first_pkt.FuNalUnitType();
-    *dest++ = header;
-  }
-  for (uint32_t offset = 0; offset < packet_count; ++offset) {
-    const uint16_t seq = SequenceNumberAt(start_seq, offset);
-    auto packet_it = incomplete_h264_frame_list_.find(seq);
-    if (packet_it != incomplete_h264_frame_list_.end()) {
-      size_t payload_size = packet_it->second.PayloadSize();
-      memcpy(dest, packet_it->second.Payload(), payload_size);
-      dest += payload_size;
-      incomplete_h264_frame_list_.erase(packet_it);
-    }
-  }
-
-  std::unique_ptr<ReceivedFrame> received_frame = CreateReceivedFrame(
-      nv12_data_, static_cast<size_t>(dest - nv12_data_), timestamp);
+  received_frame->SetSize(static_cast<size_t>(dest - storage));
   const bool is_keyframe =
       IsH264KeyFrame(received_frame->Buffer(), received_frame->Size());
 
@@ -743,7 +746,9 @@ bool RtpVideoReceiver::CheckIsAv1FrameCompleted(RtpPacketAv1& rtp_packet_av1) {
     }
   }
 
-  // Pop complete AV1 frame
+  // Pop complete AV1 frame straight into its single allocation: the
+  // existence pass above already proved every packet present, so exactly one
+  // payload copy into the final storage happens per packet.
   const bool is_keyframe =
       incomplete_av1_frame_list_.find(start_seq)->second.IsKeyFrame();
   size_t complete_frame_size = 0;
@@ -753,9 +758,9 @@ bool RtpVideoReceiver::CheckIsAv1FrameCompleted(RtpPacketAv1& rtp_packet_av1) {
         incomplete_av1_frame_list_.find(s)->second.PayloadSize();
   }
 
-  EnsureFrameBufferCapacity(complete_frame_size);
-
-  uint8_t* dest = nv12_data_;
+  std::unique_ptr<ReceivedFrame> received_frame =
+      CreateReceivedFrame(complete_frame_size, timestamp);
+  uint8_t* dest = received_frame->MutableBuffer();
   for (uint32_t offset = 0; offset < packet_count; ++offset) {
     const uint16_t s = SequenceNumberAt(start_seq, offset);
     auto packet_it = incomplete_av1_frame_list_.find(s);
@@ -764,9 +769,7 @@ bool RtpVideoReceiver::CheckIsAv1FrameCompleted(RtpPacketAv1& rtp_packet_av1) {
     dest += payload_size;
     incomplete_av1_frame_list_.erase(packet_it);
   }
-
-  std::unique_ptr<ReceivedFrame> received_frame =
-      CreateReceivedFrame(nv12_data_, complete_frame_size, timestamp);
+  received_frame->SetSize(complete_frame_size);
 
   ClearFrameMarkers(timestamp);
   CommitPendingFrame(timestamp, std::move(received_frame), is_keyframe,
@@ -1154,6 +1157,26 @@ void RtpVideoReceiver::MarkFrameDiscardedLocked(uint32_t timestamp) {
   }
 }
 
+bool RtpVideoReceiver::AdmitPlayoutFrame(const ReceivedFrame& frame) {
+  std::lock_guard lock(pending_frames_mtx_);
+  return !frame_admission_ || frame_admission_(frame.IsKeyFrame());
+}
+
+void RtpVideoReceiver::DeliverPlayoutFrame(std::unique_ptr<ReceivedFrame> frame) {
+  if (!on_receive_complete_frame_) return;
+  if (frame->IsKeyFrame()) {
+    // A new sync point supersedes leading deltas that missed their slot. It
+    // can still take the timed-out IDR recovery slot if callbacks stopped.
+    while (!deferred_playout_.empty() && !deferred_playout_.front()->IsKeyFrame())
+      deferred_playout_.pop_front();
+  }
+  if (deferred_playout_.empty() && AdmitPlayoutFrame(*frame)) {
+    on_receive_complete_frame_(std::move(frame));
+  } else {
+    deferred_playout_.push_back(std::move(frame));
+  }
+}
+
 bool RtpVideoReceiver::Process() {
   {
     std::lock_guard<std::mutex> lock(fec_mtx_);
@@ -1166,6 +1189,12 @@ bool RtpVideoReceiver::Process() {
   ProcessPendingNacks();
   MaybeLogRecoveryStats();
   MaybeRetryKeyFrameRequest();
+
+  while (!deferred_playout_.empty() && AdmitPlayoutFrame(*deferred_playout_.front())) {
+    auto frame = std::move(deferred_playout_.front());
+    deferred_playout_.pop_front();
+    on_receive_complete_frame_(std::move(frame));
+  }
 
   const FrameRecoveryTiming recovery_timing = GetFrameRecoveryTiming();
   while (true) {
@@ -1364,24 +1393,22 @@ bool RtpVideoReceiver::Process() {
       OnCompleteRecoveryFrame(recovery_timestamp, completed_keyframe, now_ms,
                               recovery_request_generation);
       recovery_completed_frames_.fetch_add(1, std::memory_order_relaxed);
+      completed_frame->SetKeyFrame(completed_keyframe);
       if (video_jitter_buffer_disabled_.load(std::memory_order_relaxed)) {
         // Legacy behaviour: deliver the instant the frame completes.
-        if (on_receive_complete_frame_) {
+        if (!deferred_playout_.empty()) {
+          DeliverPlayoutFrame(std::move(completed_frame));
+        } else if (on_receive_complete_frame_) {
           on_receive_complete_frame_(std::move(completed_frame));
         }
       } else {
         // Adaptive playout: hand the completed frame to the jitter buffer,
         // which re-times delivery to absorb network jitter. The completion
-        // time is now_ms (extraction time); the RTP timestamp and keyframe-ness
-        // are in scope here, so the frame itself need not carry them. Then
-        // release whatever is already due — a frame that completed late must
-        // not wait longer.
+        // time is now_ms (extraction time). Release whatever is already due.
         playout_buffer_.Insert(recovery_timestamp, completed_keyframe, now_ms,
                                std::move(completed_frame), now_ms);
         playout_buffer_.Pump(now_ms, [this](std::unique_ptr<ReceivedFrame> f) {
-          if (on_receive_complete_frame_) {
-            on_receive_complete_frame_(std::move(f));
-          }
+          DeliverPlayoutFrame(std::move(f));
         });
       }
     }
@@ -1400,9 +1427,7 @@ bool RtpVideoReceiver::Process() {
     playout_target_delay_ms_.store(playout_buffer_.TargetDelayMs(),
                                    std::memory_order_relaxed);
     playout_buffer_.Pump(tick_ms, [this](std::unique_ptr<ReceivedFrame> f) {
-      if (on_receive_complete_frame_) {
-        on_receive_complete_frame_(std::move(f));
-      }
+      DeliverPlayoutFrame(std::move(f));
     });
   }
 

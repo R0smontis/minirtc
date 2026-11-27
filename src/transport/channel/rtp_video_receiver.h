@@ -8,6 +8,7 @@
 #define _RTP_VIDEO_RECEIVER_H_
 
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -19,14 +20,12 @@
 
 #include "api/clock/clock.h"
 #include "clock/system_clock.h"
-#include "h264_frame_assember.h"
 #include "io_statistics.h"
 #include "nack_requester.h"
 #include "receive_side_congestion_controller.h"
 #include "received_frame.h"
 #include "receiver_report.h"
 #include "remote_capture_time_estimator.h"
-#include "ringbuffer.h"
 #include "rtc_base/numerics/sequence_number_util.h"
 #include "rtcp_sender.h"
 #include "rtp_fec.h"
@@ -137,9 +136,12 @@ class RtpVideoReceiver : public ThreadBase {
                           bool is_keyframe, uint16_t end_sequence_number,
                           bool require_existing_entry);
   void ClearFrameMarkers(uint32_t timestamp);
-  void EnsureFrameBufferCapacity(size_t required_capacity);
-  std::unique_ptr<ReceivedFrame> CreateReceivedFrame(const uint8_t* data,
-                                                     size_t size,
+  // Allocates the frame's payload storage once at exactly the reassembled
+  // capacity and stamps receive/capture time, as the legacy scratch path did
+  // at commit. Reassembly writes through MutableBuffer() and seals with
+  // SetSize(); the allocation never relocates or copies.
+  void StampCommitTimestamps(ReceivedFrame* frame, uint32_t timestamp);
+  std::unique_ptr<ReceivedFrame> CreateReceivedFrame(size_t capacity,
                                                      uint32_t timestamp);
   void DropFrameAssembly(uint32_t timestamp);
   bool IsFrameTimestampObsolete(uint32_t timestamp);
@@ -177,6 +179,8 @@ class RtpVideoReceiver : public ThreadBase {
 
  private:
   bool Process() override;
+  bool AdmitPlayoutFrame(const ReceivedFrame& frame);
+  void DeliverPlayoutFrame(std::unique_ptr<ReceivedFrame> frame);
   void RtcpThread();
 
  private:
@@ -199,13 +203,9 @@ class RtpVideoReceiver : public ThreadBase {
   std::map<uint16_t, RtpPacketH264> incomplete_h264_frame_list_;
   std::map<uint16_t, RtpPacket> incomplete_h265_packets_;
   std::map<uint16_t, RtpPacketAv1> incomplete_av1_frame_list_;
-  std::map<uint16_t, RtpPacket> incomplete_frame_list_;
-  uint8_t* nv12_data_ = nullptr;
-  size_t frame_buffer_capacity_ = 0;
   std::function<void(std::unique_ptr<ReceivedFrame>)>
       on_receive_complete_frame_ = nullptr;
   std::optional<uint32_t> last_complete_frame_ts_;
-  RingBuffer<ReceivedFrame> compelete_video_frame_queue_;
   std::mutex frame_assembly_mtx_;
 
  private:
@@ -239,6 +239,9 @@ class RtpVideoReceiver : public ThreadBase {
   // published target delay are atomic because they cross thread boundaries
   // (the setter / the stats reader vs. the Process thread).
   VideoPlayoutBuffer playout_buffer_;
+  // A single Pump can release several previously admitted frames at once.
+  // Only the frames for which decode has no slot wait here, in playout order.
+  std::deque<std::unique_ptr<ReceivedFrame>> deferred_playout_;
   std::atomic<bool> video_jitter_buffer_disabled_{false};
   std::atomic<int> playout_target_delay_ms_{0};
 
@@ -256,7 +259,6 @@ class RtpVideoReceiver : public ThreadBase {
   std::unique_ptr<RtpFecReceiver> fec_receiver_;
   std::unordered_map<uint64_t, uint16_t> fua_end_sequence_numbers_;
   std::unordered_map<uint64_t, uint16_t> fua_start_sequence_numbers_;
-  H264FrameAssembler h264_frame_assembler_;
 
  private:
   std::thread rtcp_thread_;

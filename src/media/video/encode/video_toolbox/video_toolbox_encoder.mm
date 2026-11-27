@@ -100,6 +100,20 @@ class VideoToolboxEncoder::Impl {
   // SetTargetBitrate/SetTargetFrameRate and avoids re-entrancy.
   void ApplyRefreshPropertiesLocked(VTCompressionSessionRef session,
                                     bool active);
+  // Propagate the input pixel buffer's color matrix onto the compression
+  // session so the encoder writes correct color_description into the SPS
+  // VUI — the ONLY carrier of color truth across the wire. Hardware-verified
+  // on macOS 27: input CVBuffer attachments are not propagated into the
+  // bitstream (matrix stays 2/unspecified and the decoder then guesses
+  // BT.601), whereas the session-level ColorPrimaries/TransferFunction/
+  // YCbCrMatrix properties emit primaries=transfer=matrix=1 for BT.709.
+  // Runs on the encode queue under lock_; applied_color_matrix_ makes it
+  // a no-op in steady state, so there is zero per-frame VTSessionSetProperty
+  // cost. Returns nothing: a rejected property must never drop the frame,
+  // the stream simply falls back to unspecified VUI as before.
+  void ApplyInputColorPropertiesLocked(VTCompressionSessionRef session,
+                                       CVPixelBufferRef pixel_buffer);
+
 
   static void CompressionOutputCallback(void* outputCallbackRefCon, void* sourceFrameRefCon,
                                         OSStatus status, VTEncodeInfoFlags infoFlags,
@@ -159,6 +173,13 @@ class VideoToolboxEncoder::Impl {
   std::atomic<bool> speed_priority_supported_{false};
   std::atomic<bool> force_idr_ = false;
   std::atomic<bool> native_input_logged_ = false;
+  // Color-matrix state last applied to the live compression session by
+  // ApplyInputColorPropertiesLocked: 0 = not yet applied on this session
+  // (or matrix absent/unknown), 601 / 709 = the applied matrix family.
+  // Reset to 0 in ResetEncodeResolution so every new session is tagged
+  // before its first frame. Only ever touched on the encode queue.
+  int applied_color_matrix_ = 0;
+
   // Crisp-refresh pulse state. quality_refresh_pending_ is set by
   // RequestQualityRefresh() (capture thread) and consumed once inside
   // Encode() (encode queue), where it applies the boosted quality/bitrate
@@ -535,6 +556,7 @@ int VideoToolboxEncoder::Impl::ResetEncodeResolution(int width, int height) {
   session_ = new_session;
   width_ = width;
   height_ = height;
+  applied_color_matrix_ = 0;
   ResetCodecState();
   resolution_snapshot_.store((static_cast<uint64_t>(width) << 32) |
                              static_cast<uint32_t>(height));
@@ -644,6 +666,49 @@ int VideoToolboxEncoder::Impl::ApplyEncodingSpeedPriority(
     return -1;
   }
   return 0;
+}
+
+void VideoToolboxEncoder::Impl::ApplyInputColorPropertiesLocked(
+    VTCompressionSessionRef session, CVPixelBufferRef pixel_buffer) {
+  if (!session || !pixel_buffer) return;
+  // The untagged NV12 API contract is BT.601 (sdr_color.h), and
+  // CreateNV12PixelBufferFromData tags its buffers 601 explicitly; an
+  // absent attachment on native input therefore means 601 as well. Only
+  // an explicit ITU_R_709_2 attachment (Wave 6C SCK native capture)
+  // selects the 709 family.
+  int matrix = 601;
+  if (CFTypeRef attachment = CVBufferCopyAttachment(
+          pixel_buffer, kCVImageBufferYCbCrMatrixKey, nullptr)) {
+    if (CFEqual(attachment, kCVImageBufferYCbCrMatrix_ITU_R_709_2)) {
+      matrix = 709;
+    }
+    CFRelease(attachment);
+  }
+  if (matrix == applied_color_matrix_) return;
+  CFStringRef primaries = matrix == 709
+                              ? kCVImageBufferColorPrimaries_ITU_R_709_2
+                              : kCVImageBufferColorPrimaries_SMPTE_C;
+  CFStringRef matrix_value = matrix == 709
+                                 ? kCVImageBufferYCbCrMatrix_ITU_R_709_2
+                                 : kCVImageBufferYCbCrMatrix_ITU_R_601_4;
+  // BT.709 and sRGB share the ITU_R_709_2 transfer function; Apple's 601
+  // decode default pairs with it as well (hardware-verified matrix/pri/
+  // transfer triple on unsignaled streams: 601/SMPTE_C/709).
+  const OSStatus s1 = VTSessionSetProperty(
+      session, kVTCompressionPropertyKey_ColorPrimaries, primaries);
+  const OSStatus s2 = VTSessionSetProperty(
+      session, kVTCompressionPropertyKey_TransferFunction,
+      kCVImageBufferTransferFunction_ITU_R_709_2);
+  const OSStatus s3 = VTSessionSetProperty(
+      session, kVTCompressionPropertyKey_YCbCrMatrix, matrix_value);
+  if (s1 != noErr || s2 != noErr || s3 != noErr) {
+    LOG_WARN("VideoToolbox color session properties rejected: {}/{}/{} "
+             "(bitstream VUI stays unspecified)", (int)s1, (int)s2, (int)s3);
+    return;
+  }
+  LOG_INFO("VideoToolbox bitstream color signaling: BT.{} "
+           "(VUI color_description)", matrix);
+  applied_color_matrix_ = matrix;
 }
 
 void VideoToolboxEncoder::Impl::ApplyRefreshPropertiesLocked(
@@ -896,6 +961,11 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
     }
   }
 #endif
+
+  // Stamp the session color properties from the input matrix before the
+  // first frame of every session (applied_color_matrix_ resets in
+  // ResetEncodeResolution) and whenever the input matrix family changes.
+  ApplyInputColorPropertiesLocked(session_, pixel_buffer);
 
   CMTime pts = CMTimeMake(raw_frame.CapturedTimestamp(), 1000000);
   // Timer-driven periodic IDR is disabled for screen content (infinite GOP,

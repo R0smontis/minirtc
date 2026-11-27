@@ -265,8 +265,11 @@ class IceTransportController
 
   // Each receive channel owns one counter. The output callback keeps its
   // reservation alive across asynchronous decode, including drops and resets.
+  static constexpr int kMaxDecodeBacklog = 2;
   struct DecodeBacklog {
     std::atomic<int> pending{0};
+    // Includes the currently running fallback, not just undispatched tasks.
+    std::atomic<int> on_worker{0};
     int64_t last_submission_ms = 0;  // Accessed only on the RTP delivery thread.
   };
   struct DecodeReservation {
@@ -485,7 +488,7 @@ class IceTransportController
     // decode task increments it; output delivery, which may run on a decoder
     // thread, clears it.
     std::atomic<int> decode_inputs_without_output{0};
-    int64_t last_decode_stall_request_ms = 0;
+    std::atomic<int64_t> last_decode_stall_request_ms{0};
 
     void FinishStartupKeyframe() {
       startup_keyframe_pending = false;
@@ -747,6 +750,7 @@ class IceTransportController
   std::shared_ptr<TaskQueue> task_queue_pacer_;
   std::shared_ptr<TaskQueueLockFree> task_queue_encode_;
   std::shared_ptr<TaskQueueLockFree> task_queue_decode_;
+  bool inline_decode_enabled_ = true;
   std::shared_ptr<TaskQueueLockFree> task_queue_trans_fb_;
   webrtc::DataSize congestion_window_size_;
   std::atomic<bool> is_congested_{false};
