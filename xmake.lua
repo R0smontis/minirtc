@@ -476,3 +476,51 @@ target("fec_parity_floor_test")
         "src/fec/fec_decoder.cpp")
     add_includedirs("tests/shim", "src", "src/api", "src/common", "src/fec")
     add_packages("openfec")
+-- ZeroHzFrameDetector unit test + microbenchmark: state machine coverage
+-- (armed/idle/heartbeat/keyframe/geometry) plus the Wave-5B crisp-refresh
+-- verdict contract (exactly one kQualityRefresh per settle, never looping
+-- while static, re-arming only on fresh motion). Header-only target; links
+-- CoreVideo on macOS for the CVPixelBuffer hashing path.
+-- `xmake b zero_hz_detector_test && xmake r zero_hz_detector_test`.
+target("zero_hz_detector_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/zero_hz_detector_test.cpp")
+    add_includedirs("src", "src/api")
+    if is_os("macosx") then
+        add_frameworks("CoreVideo")
+    end
+
+-- VideoToolbox crisp-refresh quality verification on real Apple Silicon:
+-- encodes a scroll-then-settle sequence twice (crisp refresh off/on),
+-- decodes through the real VideoToolboxDecoder, and measures exact
+-- Y-plane PSNR against the ground-truth text frame plus per-frame decode
+-- latency. macOS-only. `xmake b vt_crisp_refresh_quality_test`.
+if is_os("macosx") then
+    target("vt_crisp_refresh_quality_test")
+        set_kind("binary")
+        set_default(false)
+        add_files("tests/vt_crisp_refresh_quality_test.mm",
+            "src/media/video/encode/video_toolbox/video_toolbox_encoder.mm",
+            "src/media/video/decode/video_toolbox/video_toolbox_decoder.mm",
+            "src/media/video/encode/h264_bitstream_parser.cpp",
+            "src/frame/video_frame.cpp",
+            "src/frame/raw_frame.cpp",
+            "src/frame/native_nv12_frame.cpp",
+            "src/frame/audio_frame.cpp",
+            "src/common/clock/system_clock.cpp",
+            "src/log/log.cpp")
+        add_includedirs("src", "src/api", "src/log", "src/frame",
+            "src/common", "src/media",
+            "src/media/video/encode",
+            "src/media/video/encode/video_toolbox",
+            "src/media/video/encode/openh264",
+            "src/media/video/decode",
+            "src/media/video/decode/video_toolbox",
+            "src/media/video/assemble_frame",
+            "src/media/video/playout",
+            "src/media/resolution_adapter")
+        add_packages("spdlog", "openh264", "libyuv")
+        add_frameworks("VideoToolbox", "CoreMedia", "CoreVideo",
+            "Foundation")
+end

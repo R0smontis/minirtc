@@ -53,6 +53,14 @@ class ZeroHzFrameDetector {
     kDrop,       // identical frame while idle: suppress before any copy
     kEncode,     // normal admission (changed, armed, heartbeat, or keyframe)
     kHeartbeat,  // admitted idle keepalive — same encode path, tagged for logs
+    // Motion has just settled: admit this frame AND request a one-shot
+    // encoder quality refresh (high-budget delta frame, NOT an IDR) so the
+    // first frame the user actually stops to read is free of the macroblock
+    // mosquito noise rate control left behind during the motion burst.
+    // Exactly one refresh is emitted per settle episode, only after real
+    // motion was encoded since the previous refresh, so static screens
+    // never loop-refresh and the heartbeat cadence is unchanged.
+    kQualityRefresh,
   };
 
   struct Config {
@@ -61,6 +69,11 @@ class ZeroHzFrameDetector {
     // Idle keepalive cadence. Must stay comfortably below the 1000 ms
     // fec_last_active_ms / active-stream windows in the controller.
     int64_t heartbeat_ms = 500;
+    // Consecutive identical frames required before the one-shot quality
+    // refresh fires. At 60 fps capture, 10 frames ≈ 167 ms of stillness:
+    // long enough that a user pausing mid-scroll to read has settled,
+    // short enough to land well before idle entry (enter_ms).
+    int refresh_frames = 10;
     // Sample strides in pixels. 32/32 guarantees 32x32 cursor detection at
     // any resolution; see coverage note above.
     int stride_x = 32;
@@ -69,6 +82,9 @@ class ZeroHzFrameDetector {
     // chroma-only changes (rare in desktop content). Enabled by default:
     // skipping it would miss pure color-flash changes.
     bool hash_chroma = true;
+    // MINIRTC_CRISP_REFRESH=0 disables the quality-refresh verdict for A/B
+    // measurements; the idle/heartbeat state machine is unaffected.
+    bool crisp_refresh = true;
   };
 
   static Config ConfigFromEnvironment() {
@@ -89,6 +105,13 @@ class ZeroHzFrameDetector {
       const long parsed = std::atol(v);
       if (parsed >= 8 && parsed <= 256) config.stride_y = parsed;
     }
+    if (const char* v = std::getenv("MINIRTC_CRISP_REFRESH")) {
+      config.crisp_refresh = !(v[0] == '0' && v[1] == '\0');
+    }
+    if (const char* v = std::getenv("MINIRTC_CRISP_REFRESH_FRAMES")) {
+      const long parsed = std::atol(v);
+      if (parsed >= 2 && parsed <= 120) config.refresh_frames = parsed;
+    }
     return config;
   }
 
@@ -104,6 +127,8 @@ class ZeroHzFrameDetector {
     have_signature_ = false;
     identical_since_ms_ = -1;
     last_heartbeat_ms_ = -1;
+    consecutive_identical_ = 0;
+    refresh_armed_ = false;
   }
 
   bool idle() const { return state_ == State::kIdle; }
@@ -138,11 +163,15 @@ class ZeroHzFrameDetector {
 
     if (!have_signature_ || width != prev_width_ || height != prev_height_) {
       // First frame or geometry change: always encode, restart the identity
-      // clock. A resolution change repaints everything regardless.
+      // clock. A resolution change repaints everything regardless. A
+      // repaint-grade frame just encoded, so the quality refresh stays
+      // disarmed until fresh motion has been seen.
       Adopt(y_hash, uv_hash, width, height);
       state_ = State::kArmed;
       identical_since_ms_ = now_ms;
       last_heartbeat_ms_ = now_ms;
+      consecutive_identical_ = 0;
+      refresh_armed_ = false;
       return Verdict::kEncode;
     }
 
@@ -152,14 +181,19 @@ class ZeroHzFrameDetector {
 
     if (changed) {
       // Instant wake: the first frame carrying changed pixels encodes on the
-      // spot — zero added frame latency. Re-arm the idle entry clock.
+      // spot — zero added frame latency. Re-arm the idle entry clock, and
+      // arm the one-shot quality refresh: motion is being encoded, so when
+      // it settles the user deserves one crisp high-budget frame.
       Adopt(y_hash, uv_hash, width, height);
       state_ = State::kArmed;
       identical_since_ms_ = now_ms;
+      consecutive_identical_ = 0;
+      refresh_armed_ = true;
       return Verdict::kEncode;
     }
 
     // Identical frame.
+    ++consecutive_identical_;
     if (identical_since_ms_ < 0) identical_since_ms_ = now_ms;
     const int64_t identical_for_ms = now_ms - identical_since_ms_;
 
@@ -175,6 +209,14 @@ class ZeroHzFrameDetector {
       // Update the rolling signature baseline even while armed: content is
       // static, the hash is the same, but keep the adopt symmetric/cheap.
       Adopt(y_hash, uv_hash, width, height);
+      if (config_.crisp_refresh && refresh_armed_ &&
+          consecutive_identical_ >= config_.refresh_frames) {
+        // One-shot crisp refresh: consume the arming so static content can
+        // never loop-refresh. Only fresh motion re-arms it. The frame itself
+        // still encodes — the verdict only tags it for a high-budget encode.
+        refresh_armed_ = false;
+        return Verdict::kQualityRefresh;
+      }
       return Verdict::kEncode;
     }
 
@@ -390,6 +432,13 @@ class ZeroHzFrameDetector {
   bool have_signature_ = false;
   int64_t identical_since_ms_ = -1;
   int64_t last_heartbeat_ms_ = -1;
+  // Count of consecutive pixel-identical frames since the last change,
+  // geometry reset, or keyframe. Drives the one-shot crisp refresh.
+  int consecutive_identical_ = 0;
+  // Armed by the first changed frame after a settle/refresh/repaint and
+  // consumed by the emitted kQualityRefresh. Being disarmed-by-default is
+  // what guarantees a static screen never loop-refreshes.
+  bool refresh_armed_ = false;
 };
 
 }  // namespace minirtc

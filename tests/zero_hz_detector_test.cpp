@@ -309,6 +309,134 @@ void TestCpuNv12Native() {
         ZeroHzFrameDetector::Verdict::kEncode);
 }
 
+// Crisp-refresh state machine: the one-shot quality refresh must fire
+// exactly once after motion settles, never loop while static, and re-arm
+// only after fresh motion. Frame cadence in these tests is 16 ms (~60fps).
+void TestCrispRefreshFiresOnceAfterSettle() {
+  ZeroHzFrameDetector d;  // default config: refresh_frames=10, crisp on
+  Nv12Buffer f(640, 480, 7);
+  // First frame: geometry/first frame, never a refresh.
+  CHECK(d.Evaluate(&f.frame, nullptr, 0, false) ==
+        ZeroHzFrameDetector::Verdict::kEncode);
+  // Motion: flip an on-grid pixel so the hash changes.
+  f.y()[0] ^= 0xFF;
+  CHECK(d.Evaluate(&f.frame, nullptr, 16, false) ==
+        ZeroHzFrameDetector::Verdict::kEncode);  // arms refresh
+  // Identical frames 1..9: still plain kEncode.
+  for (int i = 1; i <= 9; ++i) {
+    CHECK(d.Evaluate(&f.frame, nullptr, 16 + i * 16, false) ==
+          ZeroHzFrameDetector::Verdict::kEncode);
+  }
+  // The 10th consecutive identical frame is the refresh.
+  CHECK(d.Evaluate(&f.frame, nullptr, 16 + 10 * 16, false) ==
+        ZeroHzFrameDetector::Verdict::kQualityRefresh);
+  // Frame 11+: consumed — never again while static.
+  for (int i = 11; i <= 30; ++i) {
+    const auto v = d.Evaluate(&f.frame, nullptr, 16 + i * 16, false);
+    CHECK(v == ZeroHzFrameDetector::Verdict::kEncode ||
+          v == ZeroHzFrameDetector::Verdict::kDrop);
+    CHECK(v != ZeroHzFrameDetector::Verdict::kQualityRefresh);
+  }
+}
+
+void TestCrispRefreshNoLoopWhileStatic() {
+  ZeroHzFrameDetector d;
+  Nv12Buffer f(640, 480, 7);
+  d.Evaluate(&f.frame, nullptr, 0, false);
+  f.y()[0] ^= 0xFF;
+  d.Evaluate(&f.frame, nullptr, 16, false);  // motion, arms
+  for (int i = 1; i <= 10; ++i)
+    d.Evaluate(&f.frame, nullptr, 16 + i * 16, false);  // fires at i=10
+  // Drive all the way into idle and through several heartbeats.
+  int refreshes = 0;
+  for (int t = 200; t < 5000; t += 16) {
+    if (d.Evaluate(&f.frame, nullptr, t, false) ==
+        ZeroHzFrameDetector::Verdict::kQualityRefresh) {
+      ++refreshes;
+    }
+  }
+  CHECK(refreshes == 0);
+  CHECK(d.idle());
+}
+
+void TestCrispRefreshRearmAfterNewMotion() {
+  ZeroHzFrameDetector d;
+  Nv12Buffer f(640, 480, 7);
+  d.Evaluate(&f.frame, nullptr, 0, false);
+  f.y()[0] ^= 0xFF;
+  d.Evaluate(&f.frame, nullptr, 16, false);
+  for (int i = 1; i <= 10; ++i)
+    d.Evaluate(&f.frame, nullptr, 16 + i * 16, false);
+  // First refresh consumed. New motion re-arms.
+  f.y()[32] ^= 0xFF;
+  CHECK(d.Evaluate(&f.frame, nullptr, 500, false) ==
+        ZeroHzFrameDetector::Verdict::kEncode);
+  int64_t t = 500;
+  bool fired = false;
+  for (int i = 1; i <= 12; ++i) {
+    if (d.Evaluate(&f.frame, nullptr, t + i * 16, false) ==
+        ZeroHzFrameDetector::Verdict::kQualityRefresh) {
+      fired = true;
+      CHECK(i == 10);  // exactly the threshold again
+    }
+  }
+  CHECK(fired);
+}
+
+void TestCrispRefreshNeverOnStaticStartup() {
+  ZeroHzFrameDetector d;
+  Nv12Buffer f(640, 480, 7);
+  // No motion ever happens: the first frame is a repaint (geometry), and
+  // refresh must NEVER arm — a static screen must not loop-refresh.
+  int refreshes = 0;
+  for (int t = 0; t < 3000; t += 16) {
+    if (d.Evaluate(&f.frame, nullptr, t, false) ==
+        ZeroHzFrameDetector::Verdict::kQualityRefresh) {
+      ++refreshes;
+    }
+  }
+  CHECK(refreshes == 0);
+}
+
+void TestCrispRefreshDisabledByConfig() {
+  ZeroHzFrameDetector::Config config;
+  config.crisp_refresh = false;
+  ZeroHzFrameDetector d(config);
+  Nv12Buffer f(640, 480, 7);
+  d.Evaluate(&f.frame, nullptr, 0, false);
+  f.y()[0] ^= 0xFF;
+  d.Evaluate(&f.frame, nullptr, 16, false);
+  int refreshes = 0;
+  for (int i = 1; i <= 30; ++i) {
+    if (d.Evaluate(&f.frame, nullptr, 16 + i * 16, false) ==
+        ZeroHzFrameDetector::Verdict::kQualityRefresh) {
+      ++refreshes;
+    }
+  }
+  CHECK(refreshes == 0);
+}
+
+void TestCrispRefreshBeforeIdleEntry() {
+  // The refresh must land BEFORE the 1000 ms idle entry: at 60 fps the
+  // 10-frame threshold is ~167 ms, so the refined frame is already encoded
+  // long before the detector drops into heartbeat cadence.
+  ZeroHzFrameDetector d;
+  Nv12Buffer f(640, 480, 7);
+  d.Evaluate(&f.frame, nullptr, 0, false);
+  f.y()[0] ^= 0xFF;
+  d.Evaluate(&f.frame, nullptr, 16, false);
+  int64_t refresh_ms = -1;
+  for (int i = 1; i <= 60; ++i) {
+    if (d.Evaluate(&f.frame, nullptr, 16 + i * 16, false) ==
+        ZeroHzFrameDetector::Verdict::kQualityRefresh) {
+      refresh_ms = 16 + i * 16;
+      break;
+    }
+  }
+  CHECK(refresh_ms > 0 && refresh_ms < 1000);
+  CHECK(!d.idle());
+}
+
 }  // namespace
 
 int main() {
@@ -323,6 +451,12 @@ int main() {
   TestChromaOnlyChange();
   TestPackedCpuFrameRequiredSize();
   TestCpuNv12Native();
+  TestCrispRefreshFiresOnceAfterSettle();
+  TestCrispRefreshNoLoopWhileStatic();
+  TestCrispRefreshRearmAfterNewMotion();
+  TestCrispRefreshNeverOnStaticStartup();
+  TestCrispRefreshDisabledByConfig();
+  TestCrispRefreshBeforeIdleEntry();
   Benchmark4K();
 
   if (failures == 0) {

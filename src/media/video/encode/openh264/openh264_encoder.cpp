@@ -10,6 +10,15 @@
 
 namespace minirtc {
 
+namespace {
+// Crisp-refresh pulse shape: the first settled frame encodes with a boosted
+// bitrate budget AND a temporarily lowered QP ceiling so residual mosquito
+// noise on static text is quantized away. One follow-up frame at the boosted
+// budget propagates the refinement through the short GOP before restoring.
+constexpr int kRefreshFrameCount = 2;
+constexpr int kRefreshMaxQp = 20;
+}  // namespace
+
 static void Nv12ToI420(unsigned char* Src_data, int src_width, int src_height,
                        unsigned char* Dst_data) {
   // NV12
@@ -111,7 +120,15 @@ int OpenH264Encoder::InitEncoderParams(int width, int height) {
   encoder_params_.uiIntraPeriod = key_frame_interval_;
   encoder_params_.eSpsPpsIdStrategy = SPS_LISTING;
   encoder_params_.uiMaxNalSize = max_payload_size_;
-  encoder_params_.iMinQp = 18;
+  // Screen content quantizer floor. QP 18 caps the finest detail the rate
+  // controller may ever spend bits on, which is exactly the range small
+  // text / 1px lines / hard UI edges live in: even with abundant bandwidth,
+  // static frames stayed visibly soft. QP 12 lets the encoder reach crisp
+  // quantization when the bitrate budget allows it — the floor only binds
+  // at the high-quality end, so constrained links are unaffected (they sit
+  // at MaxQp anyway).
+  encoder_params_.iMinQp =
+      video_content_type_ == MiniRtcVideoContentType::ScreenContent ? 12 : 18;
   encoder_params_.iMaxQp = 34;
   // Threading model: use auto.
   //  0: auto (dynamic imp. internal encoder)
@@ -278,6 +295,51 @@ int OpenH264Encoder::Encode(
     }
   }
 
+  // Crisp-refresh pulse: consume the pending request on the encode thread
+  // and arm the boosted bitrate + lowered QP ceiling for this frame. The
+  // pulse never forces an IDR — refinement rides ordinary P-frames, so a
+  // settled text frame converges to near-lossless sharpness without the
+  // multi-hundred-kilobyte keyframe burst. When the countdown expires the
+  // normal target bitrate restores on the next motion frame, exactly as
+  // the transport expects.
+  if (refresh_pending_.exchange(false, std::memory_order_acq_rel) &&
+      video_content_type_ == MiniRtcVideoContentType::ScreenContent) {
+    const int refresh_bitrate = std::min<int>(
+        max_bitrate_,
+        std::max<int64_t>(static_cast<int64_t>(target_bitrate_) * 2,
+                          12'000'000));
+    SBitrateInfo pulse{};
+    pulse.iLayer = SPATIAL_LAYER_ALL;
+    pulse.iBitrate = refresh_bitrate;
+    const bool bitrate_ok =
+        openh264_encoder_->SetOption(ENCODER_OPTION_BITRATE, &pulse) ==
+        cmResultSuccess;
+    // The short-term peak limit must not contradict the pulse: leave it
+    // unspecified so OpenH264 does not clamp the refinement frame back to
+    // the steady-state average.
+    int unspecified = UNSPECIFIED_BIT_RATE;
+    openh264_encoder_->SetOption(ENCODER_OPTION_MAX_BITRATE, &unspecified);
+    // Tighten the QP ceiling for the pulse window via a full param update:
+    // static text blocks that rate control previously quantized at QP 30+
+    // re-encode at near-lossless precision. The floor stays at iMinQp (12
+    // for screen content); only the ceiling moves. ENCODER_OPTION_SVC_
+    // ENCODE_PARAM_EXT is OpenH264's documented runtime parameter update
+    // path; a rejection simply skips the QP lever while the bitrate boost
+    // still applies.
+    SEncParamExt pulse_params = encoder_params_;
+    pulse_params.iMaxQp = kRefreshMaxQp;
+    const bool qp_ok =
+        openh264_encoder_->SetOption(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
+                                     &pulse_params) == cmResultSuccess;
+    if (bitrate_ok || qp_ok) {
+      refresh_frames_remaining_ = kRefreshFrameCount;
+      LOG_INFO(
+          "OpenH264 crisp refresh pulse: bitrate={} qp_clamp={} for {} frames",
+          bitrate_ok ? refresh_bitrate : -1, qp_ok ? kRefreshMaxQp : -1,
+          kRefreshFrameCount);
+    }
+  }
+
   raw_frame_ = {0};
   raw_frame_.iPicWidth = encoder_params_.iPicWidth;
   raw_frame_.iPicHeight = encoder_params_.iPicHeight;
@@ -304,6 +366,24 @@ int OpenH264Encoder::Encode(
     LOG_ERROR("OpenH264 frame encoding failed, EncodeFrame returned {}",
               enc_ret);
     return -1;
+  }
+
+  // Crisp-refresh countdown: after the boosted window closes, restore the
+  // steady-state target bitrate and the original QP ceiling so the next
+  // motion frame returns to normal rate control immediately. Restoration
+  // is tied to ENCODED frames rather than wall time, mirroring the
+  // VideoToolbox pulse: static screens hold the refinement instead of
+  // oscillating.
+  if (refresh_frames_remaining_ > 0) {
+    --refresh_frames_remaining_;
+    if (refresh_frames_remaining_ == 0) {
+      SBitrateInfo restore{};
+      restore.iLayer = SPATIAL_LAYER_ALL;
+      restore.iBitrate = target_bitrate_;
+      openh264_encoder_->SetOption(ENCODER_OPTION_BITRATE, &restore);
+      openh264_encoder_->SetOption(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
+                                   &encoder_params_);
+    }
   }
 
   const VideoFrameType frame_type =
@@ -382,6 +462,12 @@ int OpenH264Encoder::ForceIdr() {
   }
 
   return 0;
+}
+
+void OpenH264Encoder::RequestQualityRefresh() {
+  // Capture-thread safe: the flag is atomic and consumed inside Encode() on
+  // the encode queue, so arming the pulse never races the encode itself.
+  refresh_pending_.store(true, std::memory_order_release);
 }
 
 int OpenH264Encoder::SetTargetBitrate(int bitrate) {
