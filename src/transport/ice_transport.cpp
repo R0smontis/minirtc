@@ -1287,7 +1287,8 @@ int IceTransport::AppendLocalCapabilitiesToOffer() {
       BuildLocalAbsoluteSendTimeExtmap({audio_abs_send_time_ext_id_,
                                         audio_abs_recv_time_ext_id_});
   video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n" +
-                      "a=rtpmap:122 x-minirtc-rs/90000\r\n";
+                      "a=rtpmap:122 x-minirtc-rs/90000\r\n" +
+                      std::string(kFecWideSdpAttribute) + "\r\n";
   if (video_chroma_format_ == MiniRtcVideoChromaFormat::Yuv444)
     video_ssrc_lines += std::string(kVideo444Attribute) + "\r\n";
   audio_ssrc_lines += "a=fmtp:111 useinbandfec=1\r\n";
@@ -1338,9 +1339,18 @@ int IceTransport::AppendLocalCapabilitiesToAnswer() {
   std::string audio_ssrc_lines =
       BuildLocalAbsoluteSendTimeExtmap({audio_abs_send_time_ext_id_,
                                         audio_abs_recv_time_ext_id_});
+  // Echo the wide-block capability only when the offerer advertised it: a
+  // legacy rs-v1 peer never sees the attribute and both sides keep the
+  // interoperable 16/4 shape, while two wide-capable endpoints unlock
+  // k <= 48 / r <= 16 in both directions.
+  const bool fec_wide =
+      fec_enabled &&
+      SupportsWideRsFec(GetMediaSection(remote_sdp_, "video"));
   if (fec_enabled)
     video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n" +
-                        "a=rtpmap:122 x-minirtc-rs/90000\r\n";
+                        "a=rtpmap:122 x-minirtc-rs/90000\r\n" +
+                        (fec_wide ? std::string(kFecWideSdpAttribute) + "\r\n"
+                                  : std::string());
   // True color is negotiated, not merely declared: the answer carries the
   // attribute only when the offer did and the local configuration opts in.
   if (video_chroma_format_ == MiniRtcVideoChromaFormat::Yuv444 &&
@@ -1656,12 +1666,19 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
     if (ice_transport_controller_) {
       const auto video_section = GetMediaSection(remote_sdp, "video");
       const auto audio_section = GetMediaSection(remote_sdp, "audio");
-      ice_transport_controller_->SetFecEnabled(
+      const bool video_fec =
           SupportsRsFec(video_section) &&
-              ParseVideoTransportCapabilities(video_section,
-                                              negotiated_video_pt_)
-                  .rtx,
-          SupportsOpusFec(audio_section));
+          ParseVideoTransportCapabilities(video_section, negotiated_video_pt_)
+              .rtx;
+      ice_transport_controller_->SetFecEnabled(
+          video_fec, SupportsOpusFec(audio_section));
+      // Wide-block is symmetric: both endpoints emit the attribute in their
+      // offer/answer whenever rs-v1 itself is on, so the mere presence of the
+      // echo in the remote SDP means the peer is a wide-capable build and the
+      // sender may emit k <= 48 / r <= 16 blocks. The wire header carries the
+      // full byte-wide k/r/esi fields either way, so legacy peers simply
+      // never see larger blocks (the sender cap stays at 16/4).
+      SetWideFecNegotiated(video_fec && SupportsWideRsFec(video_section));
       // Stereo requires both sides to advertise the capability; a legacy
       // peer without it keeps the mono legacy shape on both directions.
       ice_transport_controller_->SetAudioStereoEnabled(

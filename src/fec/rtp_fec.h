@@ -23,11 +23,29 @@ constexpr size_t kFecMaxWirePacket = 1184;  // +16-byte SRTP tag <=1200
 constexpr int64_t kFecWindowMs = 150;
 constexpr size_t kFecMaxSources = 16;
 constexpr size_t kFecMaxRepairs = 4;
+// Wide-block caps (wave 6B). Both endpoints advertise
+// a=x-minirtc-fec-wide:48-16 to unlock them; the wire header already carries
+// k / r / esi as full bytes, so no format change is needed — only the sender's
+// block-size limit and the credit ceiling grow. The receiver accepts up to
+// the wide caps unconditionally because the wire format is self-describing
+// and a legacy sender simply never emits larger blocks.
+constexpr size_t kFecWideMaxSources = 48;
+constexpr size_t kFecWideMaxRepairs = 16;
 constexpr size_t kFecHeaderSize = 16;
 constexpr char kFecSdpAttribute[] = "a=x-minirtc-fec:rs-v1 122";
+constexpr char kFecWideSdpAttribute[] = "a=x-minirtc-fec-wide:48-16";
 
 bool SupportsRsFec(const std::string& media_section);
+bool SupportsWideRsFec(const std::string& media_section);
 bool SupportsOpusFec(const std::string& media_section);
+
+// Process-wide wide-block negotiation flag, set by the transport layer once
+// the remote SDP has been parsed. RtpFecSender reads it cheaply on every
+// block flush; because the wire format is self-describing and the receiver
+// accepts wide blocks unconditionally, a stale flag can only waste repair
+// bandwidth on a legacy peer, never corrupt a session.
+void SetWideFecNegotiated(bool enabled);
+bool WideFecNegotiated();
 
 struct FecTransportStats {
   uint64_t source_packets = 0;
