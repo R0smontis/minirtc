@@ -285,6 +285,9 @@ void RtpVideoReceiver::SetFecEnabled(bool enabled) {
 }
 
 void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet) {
+  // Count actual RTP arrivals once. FEC reconstruction never enters here.
+  if (io_statistics_)
+    io_statistics_->UpdateVideoInboundBytes(static_cast<uint32_t>(packet.Size()));
   const bool repair = packet.PayloadType() == rtp::PAYLOAD_TYPE::RS_FEC;
   const bool obsolete_repair = repair && IsFrameTimestampObsolete(packet.Timestamp());
   FecSymbols recovered;
@@ -311,8 +314,6 @@ void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet) {
       received.SetAbsoluteSendTimeExtensionId(abs_send_time_ext_id_);
       receive_side_congestion_controller_.OnReceivedPacket(received,
                                                            MediaType::VIDEO);
-      if (repair && io_statistics_)
-        io_statistics_->UpdateVideoInboundBytes(static_cast<uint32_t>(packet.Size()));
     }
   }
   for (const auto& bytes : recovered) {
@@ -394,7 +395,6 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
     total_rtp_payload_recv_ += last_recv_bytes_;
     ++total_rtp_packets_recv_;
     if (io_statistics_) {
-      io_statistics_->UpdateVideoInboundBytes(last_recv_bytes_);
       io_statistics_->IncrementVideoInboundRtpPacketCount();
     }
     return;
@@ -449,7 +449,6 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
   total_rtp_packets_recv_++;
 
   if (io_statistics_) {
-    io_statistics_->UpdateVideoInboundBytes(last_recv_bytes_);
     io_statistics_->IncrementVideoInboundRtpPacketCount();
     if (!is_recovered) {
       io_statistics_->UpdateVideoPacketLossCount(

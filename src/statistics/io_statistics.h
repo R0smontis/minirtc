@@ -59,6 +59,9 @@ class IOStatistics {
 
   void UpdateDataInboundBytes(uint32_t bytes);
   void UpdateDataOutboundBytes(uint32_t bytes);
+  uint32_t DataOutboundBitrate() const {
+    return data_outbound_bitrate_.load(std::memory_order_relaxed);
+  }
   void UpdateDataPacketLossCount(uint16_t seq_num);
 
   void RecordRtt(double rtt_ms);
@@ -126,7 +129,7 @@ class IOStatistics {
   uint32_t audio_inbound_bitrate_ = 0;
   uint32_t audio_outbound_bitrate_ = 0;
   uint32_t data_inbound_bitrate_ = 0;
-  uint32_t data_outbound_bitrate_ = 0;
+  std::atomic<uint32_t> data_outbound_bitrate_{0};
   uint32_t total_inbound_bitrate_ = 0;
   uint32_t total_outbound_bitrate_ = 0;
 

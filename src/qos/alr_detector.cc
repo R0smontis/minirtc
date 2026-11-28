@@ -15,8 +15,6 @@
 #include <memory>
 #include <optional>
 
-#include "rtc_base/time_utils.h"
-
 namespace minirtc {
 namespace webrtc {
 
@@ -38,14 +36,11 @@ void AlrDetector::OnBytesSent(size_t bytes_sent, int64_t send_time_ms) {
 
   alr_budget_.UseBudget(bytes_sent);
   alr_budget_.IncreaseBudget(delta_time_ms);
-  bool state_changed = false;
   if (alr_budget_.budget_ratio() > conf_.start_budget_level_ratio &&
       !alr_started_time_ms_) {
-    alr_started_time_ms_.emplace(rtc::TimeMillis());
-    state_changed = true;
+    alr_started_time_ms_.emplace(send_time_ms);
   } else if (alr_budget_.budget_ratio() < conf_.stop_budget_level_ratio &&
              alr_started_time_ms_) {
-    state_changed = true;
     alr_started_time_ms_.reset();
   }
 }

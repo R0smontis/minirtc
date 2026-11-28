@@ -14,6 +14,8 @@ line-level detail is the git history of this repository (fork commits are prefix
 
 The fork extends upstream minirtc in these independent areas:
 
+- **Desktop scheduling** — codec writes run with submitted frames and ignore small, brief bitrate changes; significant decreases and lower user caps take effect on the next frame. The allocator reserves measured outbound data in place of the binary 10% activity reserve. Direct steady-state probes take one bounded step and respect settled loss; startup probing is unchanged. Network statistics count actual video RTP arrivals, excluding locally reconstructed packets, and normalize throughput by elapsed report time.
+
 - **High frame-rate capture/encode** — frame-rate tiers beyond 60 fps (30/60/90/120/144),
   a GPU-native CVPixelBuffer scaler for the macOS send path, encoder-throughput-driven
   adaptation, and per-cause frame-drop counters on the public traffic-stats struct.

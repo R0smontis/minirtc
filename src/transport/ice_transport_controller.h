@@ -313,7 +313,7 @@ class IceTransportController
     std::optional<int64_t> last_capture_time;
     std::optional<int> desired_target_bitrate;
     std::optional<int> applied_target_bitrate;
-    bool bitrate_update_queued = false;
+    int64_t last_bitrate_write_ms = 0;
     VideoEncoderRateControl video_rate_control;
     VideoSendDiagnostics video_send_diagnostics;
     EncoderInputCadence encoder_input_cadence;
@@ -678,14 +678,9 @@ class IceTransportController
     bool reliable;
   };
 
-  void PostVideoBitrateUpdate(
+  void ApplyVideoBitrateOnEncodeQueue(
       const std::string& channel_name,
-      const std::shared_ptr<StreamContext>& context,
-      const std::shared_ptr<MediaCodec>& codec);
-  void ApplyVideoBitrateUpdateOnEncodeQueue(
-      const std::string& channel_name,
-      const std::shared_ptr<StreamContext>& context,
-      const std::shared_ptr<MediaCodec>& codec);
+      const std::shared_ptr<StreamContext>& context);
 
   std::shared_ptr<MediaCodec> CreateVideoCodec(
       const std::shared_ptr<StreamContext>& context,
@@ -860,7 +855,7 @@ class IceTransportController
   bool audio_codec_inited_ = false;
 
  private:
-  int video_bitrate_limit_bps_ = 0;  // Accessed only on the congestion queue.
+  std::atomic<int> video_bitrate_limit_bps_{0};  // Written on the congestion queue.
   // 0 Hz screenshare master switch, resolved once at construction from
   // MINIRTC_ZERO_HZ_SCREENSHARE (default enabled; =0 kills it). The per-frame
   // gate additionally requires ScreenContent in media_config_.

@@ -36,30 +36,33 @@ std::optional<double> IOStatistics::TakeRttMs() {
 }
 
 void IOStatistics::Process() {
+  using Clock = std::chrono::steady_clock;
+  auto last_report = Clock::now();
   while (running_) {
     std::unique_lock<std::mutex> lock(mtx_);
     cond_var_.wait_for(lock, std::chrono::milliseconds(interval_),
                        [this] { return !running_; });
 
-    // Compute in 64-bit: the byte counters are uint32 and bytes * 1000 * 8
-    // overflows 32 bits for any stream above ~4.3 Mbps, which corrupted every
-    // video bitrate report into a small wrapped value.
-    video_inbound_bitrate_ = static_cast<uint32_t>(
-        static_cast<uint64_t>(video_inbound_bytes_.load()) * 1000 * 8 / interval_);
-    video_outbound_bitrate_ = static_cast<uint32_t>(
-        static_cast<uint64_t>(video_outbound_bytes_.load()) * 1000 * 8 / interval_);
-    audio_inbound_bitrate_ = static_cast<uint32_t>(
-        static_cast<uint64_t>(audio_inbound_bytes_.load()) * 1000 * 8 / interval_);
-    audio_outbound_bitrate_ = static_cast<uint32_t>(
-        static_cast<uint64_t>(audio_outbound_bytes_.load()) * 1000 * 8 / interval_);
-    data_inbound_bitrate_ = static_cast<uint32_t>(
-        static_cast<uint64_t>(data_inbound_bytes_.load()) * 1000 * 8 / interval_);
-    data_outbound_bitrate_ = static_cast<uint32_t>(
-        static_cast<uint64_t>(data_outbound_bytes_.load()) * 1000 * 8 / interval_);
+    if (!running_) break;
+    const auto now = Clock::now();
+    const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        now - last_report).count();
+    last_report = now;
+    const auto rate = [elapsed_us](std::atomic<uint32_t>& bytes) {
+      const uint64_t bits = uint64_t(bytes.exchange(0, std::memory_order_relaxed)) * 8;
+      return static_cast<uint32_t>(bits * 1'000'000 / elapsed_us);
+    };
+    video_inbound_bitrate_ = rate(video_inbound_bytes_);
+    video_outbound_bitrate_ = rate(video_outbound_bytes_);
+    audio_inbound_bitrate_ = rate(audio_inbound_bytes_);
+    audio_outbound_bitrate_ = rate(audio_outbound_bytes_);
+    data_inbound_bitrate_ = rate(data_inbound_bytes_);
+    const auto data_outbound_bitrate = rate(data_outbound_bytes_);
+    data_outbound_bitrate_.store(data_outbound_bitrate, std::memory_order_relaxed);
     total_inbound_bitrate_ =
         video_inbound_bitrate_ + audio_inbound_bitrate_ + data_inbound_bitrate_;
     total_outbound_bitrate_ = video_outbound_bitrate_ +
-                              audio_outbound_bitrate_ + data_outbound_bitrate_;
+                              audio_outbound_bitrate_ + data_outbound_bitrate;
 
     // packet loss rate
     current_period_last_received_video_rtp_pkt_seq_ =
@@ -116,12 +119,6 @@ void IOStatistics::Process() {
       data_rtp_pkt_loss_rate_ = 0;
     }
 
-    video_inbound_bytes_.store(0);
-    video_outbound_bytes_.store(0);
-    audio_inbound_bytes_.store(0);
-    audio_outbound_bytes_.store(0);
-    data_inbound_bytes_.store(0);
-    data_outbound_bytes_.store(0);
     video_rtp_pkt_loss_cnt_.store(0);
     audio_rtp_pkt_loss_cnt_.store(0);
     data_rtp_pkt_loss_cnt_.store(0);
@@ -153,7 +150,7 @@ void IOStatistics::Process() {
           data_inbound_rtp_pkt_cnt_.load();
       net_traffic_stats.data_inbound_stats.loss_rate = data_rtp_pkt_loss_rate_;
 
-      net_traffic_stats.data_outbound_stats.bitrate = data_outbound_bitrate_;
+      net_traffic_stats.data_outbound_stats.bitrate = data_outbound_bitrate;
       net_traffic_stats.data_outbound_stats.rtp_packet_count =
           data_outbound_rtp_pkt_cnt_.load();
 

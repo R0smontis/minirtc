@@ -249,9 +249,9 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
 
   controller_ = std::make_unique<CongestionControl>(
       starting_bitrates_, disable_receiver_padding_probing_);
-  if (video_bitrate_limit_bps_ > 0)
-    controller_->SetMaxTotalAllocatedBitrate(
-        DataRate::BitsPerSec(video_bitrate_limit_bps_));
+  if (const int limit = video_bitrate_limit_bps_.load(std::memory_order_relaxed);
+      limit > 0)
+    controller_->SetMaxTotalAllocatedBitrate(DataRate::BitsPerSec(limit));
   const int relay_path_state =
       relay_path_state_.load(std::memory_order_acquire);
   if (relay_path_state >= 0) {
@@ -1526,6 +1526,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
           LOG_DEBUG("Force I frame for stream [{}]", channel_name);
         }
       }
+      self->ApplyVideoBitrateOnEncodeQueue(channel_name, context);
       std::optional<int> input_frame_rate;
       {
         std::unique_lock lock(self->stream_senders_mutex_);
@@ -3317,8 +3318,6 @@ int IceTransportController::SendData(const char* data, size_t size,
     return -1;
   }
 
-  context->last_active_time = clock_->CurrentTimeMs();
-
   return context->transceiver->SendData(data, size);
 }
 
@@ -3341,8 +3340,6 @@ int IceTransportController::SendReliableData(const char* data, size_t size,
   if (!CheckStreamContext(channel_name, context, StreamType::kData)) {
     return -1;
   }
-
-  context->last_active_time = clock_->CurrentTimeMs();
 
   return context->transceiver->SendReliableData(data, size);
 }
@@ -4240,6 +4237,13 @@ int IceTransportController::UpdateVideoSettings(
       }
       ++context->video_settings_generation;
       context->video_rate_control.Reset();
+      if (prepared.previous) {
+        const int64_t now_ms = self->clock_->CurrentTimeMs();
+        context->applied_target_bitrate = prepared.config.init_bitrate;
+        context->last_bitrate_write_ms = now_ms;
+        context->video_rate_control.OnEncoderRateApplied(
+            prepared.config.init_bitrate, frame_rate, now_ms);
+      }
       // D6a: a renegotiated frame rate is a fresh ladder ceiling. Reset the
       // per-stream cap to the new configured rate and clear the transition
       // bookkeeping so the ladder re-evaluates cleanly from the top.
@@ -4255,7 +4259,6 @@ int IceTransportController::UpdateVideoSettings(
         context->target_width = prepared.width;
         context->target_height = prepared.height;
       }
-      context->bitrate_update_queued = false;
       context->initial_resolution_recovery = true;
       context->native_resolution_probe_attempted = false;
       context->source_resolution_initialized_ms = self->clock_->CurrentTimeMs();
@@ -4417,6 +4420,7 @@ std::shared_ptr<MediaCodec> IceTransportController::CreateVideoCodec(
   const bool sending = context->direction == StreamDirection::kSend;
   std::shared_ptr<MediaCodec> codec;
   bool speed_priority = false;
+  int initial_bitrate = 0;
   if (sending) {
     MediaCodecConfig config;
     {
@@ -4427,6 +4431,7 @@ std::shared_ptr<MediaCodec> IceTransportController::CreateVideoCodec(
         config.average_bitrate = config.init_bitrate;
       }
     }
+    initial_bitrate = config.init_bitrate;
     if (encode_width > 0 && encode_height > 0) {
       config.init_width = encode_width;
       config.init_height = encode_height;
@@ -4457,6 +4462,13 @@ std::shared_ptr<MediaCodec> IceTransportController::CreateVideoCodec(
   if (!is_running_.load()) return nullptr;
   context->codec = codec;
   context->encoding_speed_priority_enabled = speed_priority;
+  if (sending) {
+    const int64_t now_ms = clock_->CurrentTimeMs();
+    context->applied_target_bitrate = initial_bitrate;
+    context->last_bitrate_write_ms = now_ms;
+    context->video_rate_control.OnEncoderRateApplied(
+        initial_bitrate, media_config_.max_frame_rate, now_ms);
+  }
   // D6a: a freshly created encoder must honor the stream's current effective
   // cap, not the configured ceiling it was initialized with — the cap may
   // already have been stepped down before this encoder existed. Best-effort
@@ -5251,9 +5263,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
     UpdateControlState();
   }
 
-  // Stream activity can change while the network estimate stays constant.
-  // Publish the latest desired per-stream allocation on every controller
-  // update; the encode queue coalesces stale targets and applies the newest.
+  // Refresh allocation independently of codec writes, which run with frames.
   UpdateVideoBitrateAllocation();
 }
 
@@ -5306,7 +5316,7 @@ void IceTransportController::UpdateFecProtection() {
               (c->type == StreamType::kVideo && c->last_capture_time &&
                now_ms - *c->last_capture_time < 100));
     };
-    int videos = 0, audio = 0, data = 0;
+    int videos = 0, audio = 0;
     int64_t sent_media = 0, sent_protection = 0;
     // A common one-second measurement window tracks proportions, not stale
     // absolute peaks. A target decrease immediately scales all allocations.
@@ -5326,13 +5336,17 @@ void IceTransportController::UpdateFecProtection() {
         ++videos;
       if (c->type == StreamType::kAudio)
         ++audio;
-      if (c->type == StreamType::kData)
-        ++data;
     }
     // Audio currently bypasses the video pacer. Reserve its 32 kbit/s Opus
     // payload plus 100 RTP packets/s headers conservatively, per active stream.
-    const int64_t other =
-        int64_t(audio) * 64000 + (data ? target_bitrate_ / 10 : 0);
+    // Charge measured data instead of a fixed deduction triggered by any
+    // control packet. Keep the existing 10% reservation ceiling so bulk
+    // data cannot starve video while the next transport estimate settles.
+    const int64_t data_bps = ice_io_statistics_
+        ? std::min<int64_t>(ice_io_statistics_->DataOutboundBitrate(),
+                            target_bitrate_ / 10)
+        : 0;
+    const int64_t other = int64_t(audio) * 64000 + data_bps;
     int64_t video_budget = std::max<int64_t>(0, target_bitrate_ - other);
     const int limit = video_bitrate_limit_bps_;
     if (limit > 0) video_budget = std::min<int64_t>(video_budget, limit);
@@ -5514,172 +5528,56 @@ void IceTransportController::UpdateFecProtection() {
 }
 
 void IceTransportController::UpdateVideoBitrateAllocation() {
-  if (!is_running_.load() || !task_queue_encode_) {
-    return;
-  }
+  if (!is_running_.load() || !task_queue_encode_) return;
 
-  struct PendingBitrateTask {
-    std::string channel_name;
-    std::shared_ptr<StreamContext> context;
-    std::shared_ptr<MediaCodec> codec;
-  };
-
-  std::vector<PendingBitrateTask> pending_tasks;
   const int64_t now_ms = clock_->CurrentTimeMs();
-  {
-    std::unique_lock lock(stream_senders_mutex_);
-
-    auto is_active = [now_ms](const std::shared_ptr<StreamContext>& context) {
-      constexpr int64_t kActiveStreamTimeoutMs = 100;
-      return context && ((context->last_active_time &&
-             now_ms - *context->last_active_time < kActiveStreamTimeoutMs) ||
-             (context->type == StreamType::kVideo && context->last_capture_time &&
-              now_ms - *context->last_capture_time < kActiveStreamTimeoutMs));
-    };
-
-    int active_video_count = 0;
-    for (const auto& [_, context] : stream_senders_) {
-      if (!is_active(context)) {
-        continue;
-      }
-      if (context->type == StreamType::kVideo) {
-        ++active_video_count;
-      }
-    }
-
-    if (active_video_count == 0) {
-      return;
-    }
-
-    for (const auto& [channel_name, context] : stream_senders_) {
-      if (!is_active(context) || context->type != StreamType::kVideo) {
-        continue;
-      }
-
-      const int per_video_bitrate = context->video_rate_control.SetRates(
-          static_cast<int>(context->fec_protection.media_bitrate_bps),
-          media_config_.min_bitrate, cwnd_reduce_ratio_, now_ms);
-      context->desired_target_bitrate = per_video_bitrate;
-      // Admission pauses at zero; avoid passing unsupported zero to codecs.
-      if (per_video_bitrate <= 0 || !context->codec) continue;
-      if (context->bitrate_update_queued) {
-        continue;
-      }
-      if (context->applied_target_bitrate == per_video_bitrate) {
-        continue;
-      }
-
-      context->bitrate_update_queued = true;
-      pending_tasks.push_back({channel_name, context, context->codec});
-    }
-  }
-
-  for (const auto& task : pending_tasks) {
-    PostVideoBitrateUpdate(task.channel_name, task.context, task.codec);
+  std::unique_lock lock(stream_senders_mutex_);
+  for (const auto& [_, context] : stream_senders_) {
+    if (!context || context->type != StreamType::kVideo) continue;
+    if ((!context->last_active_time || now_ms - *context->last_active_time >= 100) &&
+        (!context->last_capture_time || now_ms - *context->last_capture_time >= 100))
+      continue;
+    context->desired_target_bitrate = context->video_rate_control.SetRates(
+        static_cast<int>(context->fec_protection.media_bitrate_bps),
+        media_config_.min_bitrate, cwnd_reduce_ratio_, now_ms);
   }
 }
 
-void IceTransportController::PostVideoBitrateUpdate(
+void IceTransportController::ApplyVideoBitrateOnEncodeQueue(
     const std::string& channel_name,
-    const std::shared_ptr<StreamContext>& context,
-    const std::shared_ptr<MediaCodec>& codec) {
-  if (!task_queue_encode_) {
-    return;
-  }
-
-  std::weak_ptr<IceTransportController> weak_self = shared_from_this();
-  std::weak_ptr<StreamContext> weak_context = context;
-  std::weak_ptr<MediaCodec> weak_codec = codec;
-  task_queue_encode_->PostTask(
-      [weak_self, weak_context, weak_codec, channel_name]() mutable {
-        auto self = weak_self.lock();
-        auto context = weak_context.lock();
-        auto codec = weak_codec.lock();
-        if (!self || !context || !codec) {
-          return;
-        }
-
-        self->ApplyVideoBitrateUpdateOnEncodeQueue(channel_name, context,
-                                                    codec);
-      });
-}
-
-void IceTransportController::ApplyVideoBitrateUpdateOnEncodeQueue(
-    const std::string& channel_name,
-    const std::shared_ptr<StreamContext>& context,
-    const std::shared_ptr<MediaCodec>& codec) {
-  int target_bitrate = 0;
+    const std::shared_ptr<StreamContext>& context) {
+  int target_bitrate;
   {
-    std::unique_lock lock(stream_senders_mutex_);
-    auto it = stream_senders_.find(channel_name);
-    if (!is_running_.load() || it == stream_senders_.end() ||
-        it->second != context || context->codec != codec) {
+    std::shared_lock lock(stream_senders_mutex_);
+    target_bitrate = context->desired_target_bitrate.value_or(0);
+    const int applied = context->applied_target_bitrate.value_or(0);
+    const int limit = video_bitrate_limit_bps_.load(std::memory_order_relaxed);
+    if (!ShouldApplyEncoderBitrate(target_bitrate, applied,
+                                   clock_->CurrentTimeMs() -
+                                       context->last_bitrate_write_ms,
+                                   limit > 0 && applied > limit))
       return;
-    }
-
-    if (!context->desired_target_bitrate.has_value()) {
-      context->bitrate_update_queued = false;
-      return;
-    }
-
-    target_bitrate = context->desired_target_bitrate.value();
-    if (target_bitrate <= 0) {
-      context->bitrate_update_queued = false;
-      return;
-    }
-    if (context->applied_target_bitrate == target_bitrate) {
-      context->bitrate_update_queued = false;
-      return;
-    }
   }
 
-  // This runs on the same queue as ForceIdr(), resolution resets, and Encode(),
-  // so OpenH264 is never reconfigured concurrently with frame processing.
-  const int result = codec->SetTargetBitrate(target_bitrate);
-  bool post_followup = false;
-  {
-    std::unique_lock lock(stream_senders_mutex_);
-    auto it = stream_senders_.find(channel_name);
-    if (!is_running_.load() || it == stream_senders_.end() ||
-        it->second != context || context->codec != codec) {
-      return;
-    }
-
-    if (result == 0) {
-      context->applied_target_bitrate = target_bitrate;
-      // Measurement: emit the encoder target bitrate the moment it is applied
-      // so the ramp from the session-start value to steady state can be read
-      // off the controller log with exact timing. Sparse in steady state (the
-      // target rarely moves once settled), dense during the start-of-session
-      // ramp it exists to measure.
-      LOG_INFO(
-          "encoder_target_applied: channel={} target_bps={} at_ms={}",
-          channel_name, target_bitrate, clock_->CurrentTimeMs());
-      // Keep the configured ceiling here. The adjuster already measures actual
-      // inputs and accounts for CWND gaps; the codec's separate cadence hint
-      // must not reduce that ceiling or apply intentional drops a second time.
-      context->video_rate_control.OnEncoderRateApplied(
-          target_bitrate, media_config_.max_frame_rate, clock_->CurrentTimeMs());
-    }
-
-    if (context->desired_target_bitrate.has_value() &&
-        context->desired_target_bitrate.value() != target_bitrate) {
-      // Keep the in-flight flag set. Reposting at the tail gives frame tasks a
-      // chance to run while still converging to the newest desired bitrate.
-      post_followup = true;
-    } else {
-      context->bitrate_update_queued = false;
-    }
-  }
-
+  // Codec creation, bitrate writes and frame submissions share this queue.
+  // No control-only task can occupy the slot reserved for a captured frame.
+  const int result = context->codec->SetTargetBitrate(target_bitrate);
+  const int64_t now_ms = clock_->CurrentTimeMs();
   if (result != 0) {
     LOG_WARN("Failed to apply video target bitrate: channel={} bitrate={}",
              channel_name, target_bitrate);
+    return;
   }
 
-  if (post_followup) {
-    PostVideoBitrateUpdate(channel_name, context, codec);
+  {
+    std::unique_lock lock(stream_senders_mutex_);
+    context->applied_target_bitrate = target_bitrate;
+    context->last_bitrate_write_ms = now_ms;
+    context->video_rate_control.OnEncoderRateApplied(
+        target_bitrate, media_config_.max_frame_rate, now_ms);
   }
+  LOG_INFO("encoder_target_applied: channel={} target_bps={} at_ms={}",
+           channel_name, target_bitrate, now_ms);
 }
 
 void IceTransportController::UpdateControlState() {

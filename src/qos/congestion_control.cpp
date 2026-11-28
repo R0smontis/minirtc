@@ -527,6 +527,12 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
       loss_based_state, bandwidth_estimation_->IsRttAboveLimit(),
       delay_based_bwe_->last_state());
   const bool cause_changed = last_probe_limited_cause_ != limited_cause;
+  const auto padding_rate = loss_based_state == LossBasedState::kIncreaseUsingPadding
+                                ? pushback_target_rate : DataRate::Zero();
+  const auto old_padding_rate = last_loss_base_state_ == LossBasedState::kIncreaseUsingPadding
+                                    ? last_pushback_target_rate_ : DataRate::Zero();
+  const bool pacing_changed = loss_based_target_rate != last_loss_based_target_rate_ ||
+                              padding_rate != old_padding_rate;
 
   if ((loss_based_target_rate != last_loss_based_target_rate_) ||
       cause_changed || in_alr != last_reported_in_alr_ ||
@@ -570,7 +576,7 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
         loss_based_target_rate, limited_cause, at_time);
     update->probe_cluster_configs.insert(update->probe_cluster_configs.end(),
                                          probes.begin(), probes.end());
-    update->pacer_config = GetPacingRates(at_time);
+    if (pacing_changed) update->pacer_config = GetPacingRates(at_time);
   }
 }
 

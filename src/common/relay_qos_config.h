@@ -14,7 +14,7 @@ namespace minirtc {
 
 // Route policy stays outside the GCC loss model. Set MINIRTC_RELAY_QOS=upstream
 // before startup to compare upstream probing/growth defaults on the same path.
-// Direct connections always use upstream defaults.
+// Direct connections use a separate steady-state probing policy.
 struct RelayQosConfig {
   // Sample beyond a short relay/token-bucket burst, rather than treating its
   // briefly available credit as sustainable link capacity.

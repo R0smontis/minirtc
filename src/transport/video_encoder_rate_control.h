@@ -16,6 +16,21 @@
 
 namespace minirtc {
 
+// Filter codec writes, not the transport or frame admission budget. A large
+// decrease or an explicit lower ceiling must reach the next submitted frame.
+inline bool ShouldApplyEncoderBitrate(int desired, int applied,
+                                      int64_t since_write_ms,
+                                      bool above_user_limit) {
+  if (desired <= 0 || desired == applied) return false;
+  if (applied <= 0) return true;
+  const int delta = desired - applied;
+  const int magnitude = delta < 0 ? -delta : delta;
+  if (delta < 0 && (above_user_limit || magnitude >= std::max(1, applied / 20)))
+    return true;
+  return since_write_ms >= (magnitude >= std::max(1, applied / 20) ? 250 : 500) &&
+         magnitude >= std::max(1, applied / 100);
+}
+
 // Accessed under the stream-senders lock, including asynchronous encoder
 // output.
 class VideoEncoderRateControl {

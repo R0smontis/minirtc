@@ -40,6 +40,7 @@ constexpr double kProbeFractionAfterDrop = 0.85;
 constexpr TimeDelta kAlrEndedTimeout = TimeDelta::Seconds(3);
 constexpr TimeDelta kMinTimeBetweenAlrProbes = TimeDelta::Seconds(5);
 constexpr double kProbeUncertainty = 0.05;
+constexpr double kDirectReprobeScale = 1.25;
 }  // namespace
 
 ProbeController::ProbeController(bool require_video, RelayQosConfig relay_config)
@@ -168,7 +169,7 @@ std::vector<ProbeClusterConfig> ProbeController::SetEstimatedBitrate(
 }
 
 bool ProbeController::HasSignificantSettledLoss(Timestamp at_time) const {
-  return relay_path_ && relay_config_.probe_settle_ms > 0 &&
+  return (!relay_path_ || relay_config_.probe_settle_ms > 0) &&
          at_time - last_feedback_time_ <= TimeDelta::Seconds(1) &&
          settled_packets_ >= 20 && settled_lost_ * 10 >= settled_packets_;
 }
@@ -440,7 +441,9 @@ std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
   if (in_alr || alr_ended_recently || last_drop_in_alr_) {
     if (state_ == State::kProbingComplete) {
       DataRate suggested_probe =
-          kProbeFractionAfterDrop * bitrate_before_last_large_drop_;
+          relay_path_ ? kProbeFractionAfterDrop * bitrate_before_last_large_drop_
+                      : std::min(kProbeFractionAfterDrop * bitrate_before_last_large_drop_,
+                                 estimated_bitrate_ * kDirectReprobeScale);
       DataRate min_expected_probe_result =
           (1 - kProbeUncertainty) * suggested_probe;
       TimeDelta time_since_drop = at_time - time_of_last_large_drop_;
@@ -562,10 +565,10 @@ std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time) {
   auto recovery = RecoverProbing(at_time);
   if (!recovery.empty()) return recovery;
   if (TimeForAlrProbe(at_time)) {
-    return InitiateProbing(
-        at_time,
-        std::vector<DataRate>{estimated_bitrate_ * config_.alr_probe_scale},
-        true);
+    // Startup can discover capacity quickly; idle desktop probes must not
+    // turn one short measurement into another exponential chain.
+    const double scale = relay_path_ ? config_.alr_probe_scale : kDirectReprobeScale;
+    return InitiateProbing(at_time, {estimated_bitrate_ * scale}, relay_path_);
   }
   // A normal-state transition can arrive just before the cooldown expires.
   // Keep that one recovery opportunity within GCC's original five-second
