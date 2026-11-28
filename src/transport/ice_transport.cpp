@@ -412,6 +412,12 @@ int IceTransport::InitIceTransmission(
       starting_bitrates_, disable_receiver_padding_probing_, desktop_realtime_rate_control_);
   ice_transport_controller_->SetVideoJitterBufferDisabled(
       video_jitter_buffer_disabled_.load(std::memory_order_relaxed));
+  const int video_gap_compensation_mode =
+      video_gap_compensation_mode_.load(std::memory_order_relaxed);
+  if (video_gap_compensation_mode >= 0) {
+    ice_transport_controller_->SetVideoGapCompensation(
+        video_gap_compensation_mode != 0);
+  }
 
   return 0;
 }

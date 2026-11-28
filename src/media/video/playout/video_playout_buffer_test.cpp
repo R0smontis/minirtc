@@ -88,6 +88,58 @@ void FeedJitteredStream(VideoPlayoutBuffer& buf, int64_t start_ms,
   }
 }
 
+// Feed a 16 ms capture grid whose completions equal the capture time, pumping
+// far enough ahead that the queue never carries frames across a step. This
+// isolates the recurring-gap detector from the scheduler backlog.
+void FeedOnTime(VideoPlayoutBuffer& buf, int64_t first_capture_ms,
+                int frame_count) {
+  for (int i = 0; i < frame_count; ++i) {
+    const int64_t capture = first_capture_ms + i * 16;
+    buf.Insert(MsToRtp(capture), capture == 0, capture, MakeFrame(), capture);
+    PumpAll(buf, capture + 300);
+  }
+}
+
+// 16 ms capture cadence held back by the network and released in one burst at
+// completion_ms, which makes the detector see one large delivery excess over
+// a normal source interval.
+void FeedHeldBurst(VideoPlayoutBuffer& buf, int64_t first_capture_ms,
+                   int frame_count, int64_t completion_ms) {
+  for (int i = 0; i < frame_count; ++i) {
+    const int64_t capture = first_capture_ms + i * 16;
+    buf.Insert(MsToRtp(capture), capture == 0, completion_ms, MakeFrame(),
+               completion_ms);
+    PumpAll(buf, completion_ms + 300);
+  }
+}
+
+// Two recurring outages separated by more than the detector's 160 ms
+// refractory period. The first records the excess; the second converts it
+// into a goal, after which each on-time frame raises the reserve by 4 ms.
+// At ~84 ms of reserve after the final run of clean frames.
+void BuildRecurringGapReserve(VideoPlayoutBuffer& buf, int64_t start_ms) {
+  FeedOnTime(buf, start_ms, 16);                    // 0..240 ms
+  FeedHeldBurst(buf, start_ms + 256, 6,
+                start_ms + 352);                    // first outage
+  FeedOnTime(buf, start_ms + 352, 11);              // 352..512 ms
+  FeedHeldBurst(buf, start_ms + 528, 6,
+                start_ms + 624);                    // second outage
+  FeedOnTime(buf, start_ms + 624, 21);              // reserve grows to goal
+}
+
+// Queue frames at a 16 ms capture cadence without pumping, so their deadlines
+// are still ahead of now under the learned reserve.
+void QueueFrames(VideoPlayoutBuffer& buf, int64_t first_capture_ms,
+                 int frame_count) {
+  for (int i = 0; i < frame_count; ++i) {
+    const int64_t capture = first_capture_ms + i * 16;
+    auto frame = MakeFrame();
+    frame->SetCapturedTimestamp(capture * 1000);
+    buf.Insert(MsToRtp(capture), capture == 0, capture, std::move(frame),
+               capture);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Legacy EWMA estimator scenarios (control arm, unchanged wave-4 behaviour).
 // ---------------------------------------------------------------------------
@@ -571,6 +623,95 @@ void TestWindowSchedulingIntegration() {
   CHECK(total == 1);
 }
 
+void TestGapCompensationDisableDrainsQueuedFrames() {
+  VideoPlayoutBuffer buf(EwmaConfig());
+  buf.SetSmoothedJitterMs(0.0);
+  BuildRecurringGapReserve(buf, 0);
+  CHECK(buf.TargetDelayMs() >= 60);  // extra reserve, base is zero
+  CHECK(buf.BufferedCount() == 0);
+
+  // Five frames are held by the learned reserve. Without compensation their
+  // deadlines are ~84 ms out; none is due at the final insertion instant.
+  QueueFrames(buf, 1280, 5);
+  const int64_t now_ms = 1280 + 4 * 16;
+  CHECK(buf.BufferedCount() == 5);
+  CHECK(buf.TargetDelayMs() >= 60);
+  CHECK(buf.MsUntilNextPlayout(now_ms) > 0);
+
+  // Disabling must drop the extra reserve immediately and leave the frames
+  // releasable in decode order without a reconnect or fresh keyframe.
+  buf.SetGapCompensationEnabled(false);
+  CHECK(buf.TargetDelayMs() == 0);
+  CHECK(!buf.GapCompensationEnabled());
+  int released = 0;
+  int64_t expected_capture_ms = 1280;
+  buf.Pump(now_ms, [&](std::unique_ptr<ReceivedFrame> frame) {
+    CHECK(frame->CapturedTimestamp() == expected_capture_ms * 1000);
+    expected_capture_ms += 16;
+    ++released;
+  });
+  CHECK(released == 5);
+  CHECK(expected_capture_ms == 1360);
+  CHECK(buf.BufferedCount() == 0);
+}
+
+void TestGapCompensationDisableKeepsBaseJitter() {
+  VideoPlayoutBuffer buf(EwmaConfig());
+  buf.SetSmoothedJitterMs(20.0);  // legacy 1.5x -> 30 ms base target
+  CHECK(buf.TargetDelayMs() == 30);
+
+  BuildRecurringGapReserve(buf, 0);
+  CHECK(buf.TargetDelayMs() >= 60);
+
+  QueueFrames(buf, 1280, 5);
+  const int64_t now_ms = 1280 + 4 * 16;
+  buf.SetGapCompensationEnabled(false);
+
+  // Only the reserve above the base target is removed: the base 30 ms hold
+  // remains and paces the same five frames instead of releasing them at once.
+  CHECK(buf.TargetDelayMs() == 30);
+  CHECK(PumpAll(buf, now_ms) == 3);
+  CHECK(buf.BufferedCount() == 2);
+  CHECK(PumpAll(buf, now_ms + 100) == 2);
+  CHECK(buf.BufferedCount() == 0);
+}
+
+void TestGapCompensationDisableStopsDetectionAndEnableIsFresh() {
+  VideoPlayoutBuffer buf(EwmaConfig());
+  buf.SetSmoothedJitterMs(0.0);
+  BuildRecurringGapReserve(buf, 0);
+  CHECK(buf.TargetDelayMs() >= 60);
+
+  buf.SetGapCompensationEnabled(false);
+  CHECK(buf.TargetDelayMs() == 0);
+  // Another full outage cycle while disabled must not build any reserve.
+  BuildRecurringGapReserve(buf, 2000);
+  CHECK(buf.TargetDelayMs() == 0);
+  CHECK(buf.BufferedCount() == 0);
+
+  // Re-enabling starts from a clean slate: the stale pre-disable history must
+  // not resurrect a reserve, and a fresh cycle must be able to build one.
+  buf.SetGapCompensationEnabled(true);
+  CHECK(buf.TargetDelayMs() == 0);
+  CHECK(buf.GapCompensationEnabled());
+  BuildRecurringGapReserve(buf, 4000);
+  CHECK(buf.TargetDelayMs() >= 60);
+}
+
+void TestGapCompensationConfigDefaultAndRuntimeEnable() {
+  VideoPlayoutBuffer::Config c = EwmaConfig();
+  c.absorb_recurring_gaps = false;  // e.g. MINIRTC_GAP_RESERVE=0
+  VideoPlayoutBuffer buf(c);
+  buf.SetSmoothedJitterMs(0.0);
+  BuildRecurringGapReserve(buf, 0);
+  CHECK(buf.TargetDelayMs() == 0);  // existing caller default preserved
+
+  buf.SetGapCompensationEnabled(true);
+  CHECK(buf.TargetDelayMs() == 0);  // fresh detection, not old samples
+  BuildRecurringGapReserve(buf, 2000);
+  CHECK(buf.TargetDelayMs() >= 60);
+}
+
 void TestRecurringDeliveryGaps() {
   VideoPlayoutBuffer buf(EwmaConfig());
   int64_t next_capture = 0;
@@ -618,6 +759,10 @@ int main() {
   TestRtpWrap();
   TestLongStreamRetainsPlayoutDelay();
   TestRecurringDeliveryGaps();
+  TestGapCompensationDisableDrainsQueuedFrames();
+  TestGapCompensationDisableKeepsBaseJitter();
+  TestGapCompensationDisableStopsDetectionAndEnableIsFresh();
+  TestGapCompensationConfigDefaultAndRuntimeEnable();
   TestDeadlineReporting();
 
   // Windowed percentile estimator (wave-4D default arm).

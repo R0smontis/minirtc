@@ -374,16 +374,6 @@ int PeerConnection::Init(PeerConnectionParams params) {
           j.contains("user_id") && j["user_id"] == user_id_) {
         reconnect_login_.Clear();
       }
-      if (announcements_ && (t == "announcement_catalog" || t == "announcement_body")) {
-        json reply;
-        if (announcements_->Receive(j, reply)) {
-          if (!reply.is_null() && on_signal_message_) {
-            const auto text = reply.dump();
-            on_signal_message_(text.data(), text.size(), user_data_);
-          }
-          return;
-        }
-      }
       if (internal_signal_types_.find(t) != internal_signal_types_.end()) {
         ProcessSignal(msg);
         return;
@@ -516,7 +506,6 @@ int PeerConnection::Login() {
   json message = on_signal_exchange_
       ? json{{"type", "login"}, {"user_id", user_id_with_pwd_}}
       : reconnect_login_.Request(user_id_with_pwd_, now);
-  if (announcements_) announcements_->PrepareLogin(message, uri_, user_id_);
   message["session_resume_version"] = 1;
   message["ice_config_version"] = 1;
   legacy_turn_config_.reset();
@@ -848,6 +837,11 @@ PeerConnection::ReplaceOrCreatePeerConnection(const std::string& remote_user_id,
     session_routes_.erase(remote_user_id);
 
     connection = CreateManagedPeerConnection(remote_user_id, info);
+    const auto gap_compensation =
+        video_gap_compensation_overrides_.find(remote_user_id);
+    if (gap_compensation != video_gap_compensation_overrides_.end()) {
+      connection->SetVideoGapCompensation(gap_compensation->second);
+    }
     peer_connection_map_.emplace(remote_user_id, connection);
   }
 
@@ -966,6 +960,24 @@ int PeerConnection::SetAudioSendPaused(const std::string& remote_id, bool paused
   auto it = peer_connection_map_.find(remote_id);
   if (it == peer_connection_map_.end() || !it->second) return -1;
   return it->second->SetAudioSendPaused(paused);
+}
+
+int PeerConnection::SetVideoGapCompensation(const std::string& remote_id,
+                                            bool enabled) {
+  std::shared_ptr<ConnectionInterface> connection;
+  {
+    std::unique_lock lock(peer_connection_map_mutex_);
+    auto it = peer_connection_map_.find(remote_id);
+    if (it == peer_connection_map_.end() || !it->second) {
+      // Direct sessions may accept the switch between InitDirect and
+      // StartDirect; the override then applies when the connection is built.
+      if (!(direct_ && remote_id == remote_user_id_)) return -1;
+    } else {
+      connection = it->second;
+    }
+    video_gap_compensation_overrides_[remote_id] = enabled;
+  }
+  return connection ? connection->SetVideoGapCompensation(enabled) : 0;
 }
 
 int PeerConnection::UpdateVideoResolution(const std::string& remote_id,
@@ -1110,18 +1122,6 @@ int PeerConnection::SendSignalMessage(const char* message, size_t size) {
   if (!ws_transport_ || WsStatus::WsOpened != ws_status_) {
     LOG_ERROR("Websocket not opened");
     return -1;
-  }
-  if (announcements_ && size <= 8192) {
-    const auto request = json::parse(message, message + size, nullptr, false);
-    json reply, wire;
-    if (announcements_->Request(request, reply, wire)) {
-      if (!wire.is_null()) ws_transport_->Send(wire.dump());
-      if (!reply.is_null() && on_signal_message_) {
-        const auto text = reply.dump();
-        on_signal_message_(text.data(), text.size(), user_data_);
-      }
-      return 0;
-    }
   }
   ws_transport_->Send(std::string(message, size));
   return 0;
@@ -1296,7 +1296,6 @@ void PeerConnection::ProcessSignal(const std::string& signal) {
           password = "";
         }
 
-        if (announcements_) announcements_->LoggedIn(j, uri_, user_id_);
         if (!on_signal_exchange_) reconnect_login_.Accepted(j, user_id_with_pwd_,
             std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count());

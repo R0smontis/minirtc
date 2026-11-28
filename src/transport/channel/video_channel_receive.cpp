@@ -38,6 +38,12 @@ void VideoChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
   rtp_video_receiver_->SetFrameAdmissionFunc(frame_admission_);
   rtp_video_receiver_->SetVideoJitterBufferDisabled(
       video_jitter_buffer_disabled_);
+  const int gap_compensation_mode =
+      video_gap_compensation_mode_.load(std::memory_order_relaxed);
+  if (gap_compensation_mode >= 0) {
+    rtp_video_receiver_->SetVideoGapCompensationEnabled(
+        gap_compensation_mode != 0);
+  }
 
   rtp_video_receiver_->SetSendDataFunc([this](const char* data,
                                               size_t size) -> int {
@@ -80,6 +86,14 @@ void VideoChannelReceive::SetVideoJitterBufferDisabled(bool disabled) {
   video_jitter_buffer_disabled_ = disabled;
   if (rtp_video_receiver_) {
     rtp_video_receiver_->SetVideoJitterBufferDisabled(disabled);
+  }
+}
+
+void VideoChannelReceive::SetVideoGapCompensation(bool enabled) {
+  video_gap_compensation_mode_.store(enabled ? 1 : 0,
+                                     std::memory_order_relaxed);
+  if (rtp_video_receiver_) {
+    rtp_video_receiver_->SetVideoGapCompensationEnabled(enabled);
   }
 }
 

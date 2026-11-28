@@ -238,6 +238,22 @@ class VideoPlayoutBuffer {
   // Called on the same thread; cheap.
   void SetSmoothedJitterMs(double jitter_ms);
 
+  // Runtime switch for the EXTRA recurring-gap reserve only. The base jitter
+  // target (SetSmoothedJitterMs / UpdateTargetOnFrame) and the backlog
+  // recovery policy are untouched. Disabling immediately drops the learned
+  // reserve and pulls the reserve portion out of every queued deadline, so
+  // held frames drain in decode order without waiting for a reconnect.
+  // Enabling starts detection from a clean slate instead of trusting stale
+  // outage samples from before the switch. The default follows
+  // Config::absorb_recurring_gaps until this is called.
+  // Called on the same thread as Insert/Pump.
+  void SetGapCompensationEnabled(bool enabled);
+  bool GapCompensationEnabled() const {
+    return gap_compensation_override_ < 0
+               ? config_.absorb_recurring_gaps
+               : gap_compensation_override_ != 0;
+  }
+
   // Emit every frame whose playout instant has passed (plus whatever the
   // backlog-acceleration policy releases), in RTP order. on_frame receives
   // ownership of each released frame. Returns true if at least one frame was
@@ -279,6 +295,10 @@ class VideoPlayoutBuffer {
   struct QueuedFrame {
     bool is_keyframe = false;
     int64_t playout_time_ms = 0;
+    // Portion of playout_time_ms contributed by the extra recurring-gap
+    // reserve at insertion. Disabling compensation subtracts exactly this
+    // many milliseconds so the base jitter deadline is preserved.
+    int gap_extra_ms = 0;
     std::unique_ptr<ReceivedFrame> frame;
   };
 
@@ -309,6 +329,12 @@ class VideoPlayoutBuffer {
   // enough queued video to cover the missing time. A single pause or a
   // source that stopped producing frames must not increase steady latency.
   void ObserveDeliveryInterval(int32_t source_ticks, int64_t completion_ms);
+  // Wipe the learned recurring-gap reserve and its detection history. With
+  // adjust_queued, also pull the per-frame reserve contribution out of held
+  // deadlines (used when compensating is disabled or the timeline resets);
+  // without it, only the bookkeeping is cleared (used when re-enabling from a
+  // disabled state, where no queued deadline can carry the reserve).
+  void ResetGapReserve(bool adjust_queued);
 
   // The head frame if its playout instant has arrived (or it must be released
   // now under the acceleration policy), else nullptr.
@@ -378,6 +404,9 @@ class VideoPlayoutBuffer {
     int goal_ms = 0;
     int delay_ms = 0;
   } gap_reserve_;
+  // -1 follows Config::absorb_recurring_gaps; 0/1 are the runtime switch.
+  // Owned by the process thread like the rest of the buffer.
+  int gap_compensation_override_ = -1;
   // Sliding-window tracking for smooth upward drift.
   int64_t drift_window_start_ms_ = 0;
   int64_t drift_window_min_offset_ms_ = 0;

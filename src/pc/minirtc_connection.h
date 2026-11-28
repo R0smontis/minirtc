@@ -38,6 +38,7 @@ class MiniRtcConnection : public ConnectionInterface {
   int UpdateVideoBitrateLimit(int max_bitrate_bps) override;
   int SetVideoSendPaused(bool paused) override;
   int SetAudioSendPaused(bool paused) override;
+  int SetVideoGapCompensation(bool enabled) override;
   int UpdateVideoResolution(int width, int height) override;
   int UpdateVideoSettings(MiniRtcVideoQuality quality, int frame_rate,
                           MiniRtcVideoDegradationPreference preference) override;
@@ -63,6 +64,9 @@ class MiniRtcConnection : public ConnectionInterface {
 
   std::shared_ptr<IceTransport> ice_transport_;
   std::atomic_bool is_ice_transport_ready_{false};
+  // -1 follows the receive buffer's Config/env default; 0/1 is an explicit
+  // per-remote request that must survive ICE transport recreation.
+  std::atomic<int> video_gap_compensation_mode_{-1};
   std::vector<IceWorkMsg> pending_ice_candidates_;
 
   std::function<void(std::string, const std::string&)> on_ice_status_change_;

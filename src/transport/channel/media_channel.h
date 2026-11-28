@@ -46,6 +46,9 @@ class MediaChannel {
   // Receive-side adaptive video playout (jitter) buffer. No-op on channels
   // that have no playout buffer (senders, audio, data).
   virtual void SetVideoJitterBufferDisabled(bool disabled) {}
+  // Receive-side EXTRA recurring-gap reserve switch. No-op on channels that
+  // have no video playout buffer.
+  virtual void SetVideoGapCompensation(bool enabled) {}
   // Current video playout target delay in ms, or -1 when unsupported/disabled.
   virtual int VideoPlayoutTargetDelayMs() const { return -1; }
   // Current audio playout (jitter buffer) target delay in ms, or -1 when the

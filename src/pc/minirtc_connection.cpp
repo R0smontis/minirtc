@@ -139,6 +139,18 @@ int MiniRtcConnection::SetAudioSendPaused(bool paused) {
   return ice_transport_ ? ice_transport_->SetAudioSendPaused(paused) : -1;
 }
 
+int MiniRtcConnection::SetVideoGapCompensation(bool enabled) {
+  video_gap_compensation_mode_.store(enabled ? 1 : 0,
+                                     std::memory_order_relaxed);
+  // Store even when the transport does not exist yet: an ICE message can
+  // recreate it, and Init() may not have started when the peer-level API is
+  // called for a direct session. Forwarding live only affects this remote.
+  if (ice_transport_) {
+    ice_transport_->SetVideoGapCompensation(enabled);
+  }
+  return 0;
+}
+
 int MiniRtcConnection::UpdateVideoResolution(int width, int height) {
   return ice_transport_ ? ice_transport_->UpdateVideoResolution(width, height) : -1;
 }
@@ -264,6 +276,12 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
           info_.desktop_realtime_rate_control, info_.video_chroma_format);
       ice_transport_->SetVideoJitterBufferDisabled(
           info_.disable_video_jitter_buffer);
+      const int video_gap_compensation_mode =
+          video_gap_compensation_mode_.load(std::memory_order_relaxed);
+      if (video_gap_compensation_mode >= 0) {
+        ice_transport_->SetVideoGapCompensation(
+            video_gap_compensation_mode != 0);
+      }
 
       ice_transport_->SetOnReceiveFunc(callbacks_.on_receive_video_frame,
                                        callbacks_.on_receive_audio_buffer,
@@ -335,6 +353,12 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
           info_.desktop_realtime_rate_control, info_.video_chroma_format);
       ice_transport_->SetVideoJitterBufferDisabled(
           info_.disable_video_jitter_buffer);
+      const int video_gap_compensation_mode =
+          video_gap_compensation_mode_.load(std::memory_order_relaxed);
+      if (video_gap_compensation_mode >= 0) {
+        ice_transport_->SetVideoGapCompensation(
+            video_gap_compensation_mode != 0);
+      }
 
       ice_transport_->SetOnReceiveFunc(callbacks_.on_receive_video_frame,
                                        callbacks_.on_receive_audio_buffer,

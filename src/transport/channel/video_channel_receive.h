@@ -7,6 +7,8 @@
 #ifndef _VIDEO_CHANNEL_RECEIVE_H_
 #define _VIDEO_CHANNEL_RECEIVE_H_
 
+#include <atomic>
+
 #include "clock/system_clock.h"
 #include "ice_agent.h"
 #include "media_channel.h"
@@ -52,6 +54,11 @@ class VideoChannelReceive : public MediaChannel {
   /// already exists.
   void SetVideoJitterBufferDisabled(bool disabled) override;
 
+  /// Enable/disable only the EXTRA recurring-gap reserve on this receive
+  /// channel. Settable before or after Initialize(); forwards live when the
+  /// receiver already exists. Unset leaves the Config/env default in place.
+  void SetVideoGapCompensation(bool enabled) override;
+
   /// Current playout target delay in ms, or -1 when disabled/no receiver.
   int VideoPlayoutTargetDelayMs() const override;
 
@@ -74,6 +81,8 @@ class VideoChannelReceive : public MediaChannel {
   std::function<bool(bool is_keyframe)> frame_admission_;
   std::function<void(std::unique_ptr<ReceivedFrame>)>
       on_receive_complete_frame_ = nullptr;
+  // -1 follows the receiver's Config/env default; 0/1 is an explicit request.
+  std::atomic<int> video_gap_compensation_mode_{-1};
 
  private:
   std::shared_ptr<SystemClock> clock_;

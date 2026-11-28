@@ -1197,6 +1197,16 @@ bool RtpVideoReceiver::Process() {
     return false;
   }
 
+  // Apply a pending per-connection gap-compensation switch here, on the sole
+  // owner of the playout buffer. A disable also re-times frames already queued
+  // under the old reserve; Pump below then releases them in decode order.
+  const int gap_compensation_request =
+      video_gap_compensation_request_.load(std::memory_order_relaxed);
+  if (gap_compensation_request != applied_video_gap_compensation_) {
+    applied_video_gap_compensation_ = gap_compensation_request;
+    playout_buffer_.SetGapCompensationEnabled(gap_compensation_request != 0);
+  }
+
   ProcessPendingNacks();
   MaybeLogRecoveryStats();
   MaybeRetryKeyFrameRequest();

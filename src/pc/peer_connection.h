@@ -27,7 +27,6 @@
 #include "video_encoder_factory.h"
 #include "ws_client.h"
 #include "reconnect_login.h"
-#include "announcement_sync.h"
 
 namespace minirtc {
 
@@ -131,6 +130,9 @@ class PeerConnection {
   int UpdateVideoBitrateLimit(const std::string& remote_id, int max_bitrate_bps);
   int SetVideoSendPaused(const std::string& remote_id, bool paused);
   int SetAudioSendPaused(const std::string& remote_id, bool paused);
+  // Receive-side extra recurring-gap reserve for one remote. Retained for the
+  // peer's lifetime so a replacement/reconnect for the same remote reuses it.
+  int SetVideoGapCompensation(const std::string& remote_id, bool enabled);
   int UpdateVideoResolution(const std::string& remote_id, int width, int height);
   int UpdateVideoSettings(const std::string& remote_id, MiniRtcVideoQuality quality,
                           int frame_rate,
@@ -157,9 +159,6 @@ class PeerConnection {
 
   int64_t GetSystemTimeMicros();
 
-  void SetAnnouncementCacheDirectory(const char* path) {
-    announcements_ = std::make_unique<AnnouncementSync>(std::filesystem::u8path(path));
-  }
   int SendSignalMessage(const char* message, size_t size);
 
   int ForceSignalReconnect();
@@ -247,7 +246,6 @@ class PeerConnection {
   std::string user_id_ = "";
   std::string user_id_with_pwd_ = "";
   ReconnectLogin reconnect_login_;
-  std::unique_ptr<AnnouncementSync> announcements_;
   std::string remote_user_id_ = "";
   std::string local_transmission_id_ = "";
   std::string remote_transmission_id_ = "";
@@ -318,6 +316,10 @@ class PeerConnection {
   std::unordered_map<std::string, std::shared_ptr<ConnectionInterface>>
       peer_connection_map_;
   std::shared_mutex peer_connection_map_mutex_;
+  // Explicit per-remote receive gap-compensation choices, guarded by
+  // peer_connection_map_mutex_. Retained across connection replacement so a
+  // reconnect does not silently restore the Config/env default.
+  std::unordered_map<std::string, bool> video_gap_compensation_overrides_;
   std::unordered_map<std::string, nlohmann::json> session_tickets_;
   std::unordered_set<std::string> connected_peers_;
   std::unordered_map<std::string, nlohmann::json> session_routes_;

@@ -307,6 +307,15 @@ int MiniRtcSetAudioSendPaused(MiniRtcPeerPtr* peer_ptr, const char* remote_id,
       std::string(remote_id, remote_id_size), paused);
 }
 
+int MiniRtcSetVideoGapCompensation(MiniRtcPeerPtr* peer_ptr,
+                                   const char* remote_id,
+                                   size_t remote_id_size, bool enabled) {
+  if (!peer_ptr || !peer_ptr->peer_connection || !remote_id || !remote_id_size)
+    return -1;
+  return peer_ptr->peer_connection->SetVideoGapCompensation(
+      std::string(remote_id, remote_id_size), enabled);
+}
+
 int MiniRtcUpdateVideoResolution(MiniRtcPeerPtr* peer_ptr,
                                  const char* remote_id, size_t remote_id_size,
                                  int width, int height) {
@@ -462,12 +471,6 @@ int MiniRtcSendSignalMessage(MiniRtcPeerPtr* peer_ptr, const char* message,
     return -1;
   }
   return peer_ptr->peer_connection->SendSignalMessage(message, size);
-}
-
-int MiniRtcSetAnnouncementCacheDirectory(MiniRtcPeerPtr* peer, const char* directory) {
-  if (!peer || !peer->peer_connection || !directory || !*directory) return -1;
-  peer->peer_connection->SetAnnouncementCacheDirectory(directory);
-  return 0;
 }
 
 int MiniRtcReconnectSignal(MiniRtcPeerPtr* peer_ptr) {

@@ -101,6 +101,10 @@ class IceTransportController
   // Receive-side adaptive video playout buffer. Set before or after Create();
   // applied to every video receive channel at construction and live here.
   void SetVideoJitterBufferDisabled(bool disabled);
+  // Receive-side EXTRA recurring-gap reserve. Set before or after Create();
+  // applied to every video receive channel at construction and live here.
+  // This never changes the base jitter/recovery target.
+  void SetVideoGapCompensation(bool enabled);
   // Negotiated once per session before Create() builds the codecs: true when
   // both peers advertised a=x-minirtc-audio-stereo. Stereo selects 2-channel
   // Opus at 96 kbps with OPUS_APPLICATION_AUDIO; false keeps the legacy mono
@@ -752,6 +756,9 @@ class IceTransportController
   // Receive-side adaptive playout buffer disable flag. Atomic because it may
   // be set after Create() while receive channels read it at construction.
   std::atomic<bool> video_jitter_buffer_disabled_{false};
+  // -1 leaves each channel's Config/env default; 0/1 is an explicit peer
+  // request applied to current and future receive video channels.
+  std::atomic<int> video_gap_compensation_mode_{-1};
   std::atomic<FecMode> fec_mode_{FecMode::kAdaptive};
   uint64_t fec_config_version_ = 0;
   bool fec_update_queued_ = false;  // Guarded by stream_senders_mutex_.

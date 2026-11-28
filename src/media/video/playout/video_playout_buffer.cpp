@@ -103,6 +103,41 @@ void VideoPlayoutBuffer::SetSmoothedJitterMs(double jitter_ms) {
   }
 }
 
+void VideoPlayoutBuffer::SetGapCompensationEnabled(bool enabled) {
+  if (enabled) {
+    if (GapCompensationEnabled()) return;  // already enabled, keep learning
+    gap_compensation_override_ = 1;
+    // Detection starts from scratch: outages observed while the reserve was
+    // off describe a policy the user just re-enabled, not current evidence.
+    ResetGapReserve(false);
+    return;
+  }
+
+  gap_compensation_override_ = 0;
+  // Pull the reserve portion out of held deadlines so queued frames are not
+  // stranded until a deadline computed under the old policy. The base jitter
+  // component remains, and Pump still drains strictly in decode order because
+  // it only ever examines the head. Idempotent when already disabled.
+  ResetGapReserve(true);
+}
+
+void VideoPlayoutBuffer::ResetGapReserve(bool adjust_queued) {
+  if (adjust_queued) {
+    for (auto& entry : queue_) {
+      if (entry.gap_extra_ms > 0) {
+        entry.playout_time_ms -= entry.gap_extra_ms;
+        entry.gap_extra_ms = 0;
+      }
+    }
+  } else {
+    for (auto& entry : queue_) entry.gap_extra_ms = 0;
+  }
+  gap_reserve_ = {};
+  // -1 means the next inserted frame seeds the detection timeline instead of
+  // treating the gap since the previous sample as an outage.
+  gap_reserve_.last_completion_ms = -1;
+}
+
 void VideoPlayoutBuffer::UpdateTargetEwma() {
   // Legacy wave-4 D4 behaviour, kept verbatim for the A/B control arm:
   // negligible jitter means no added delay at all, so the LAN path stays
@@ -315,11 +350,16 @@ void VideoPlayoutBuffer::Insert(uint32_t rtp_timestamp, bool is_keyframe,
   // to the fast envelope — so its playout time is NOT pushed back by the
   // jitter, which is exactly the de-jittering behaviour required.
   const int64_t expected_arrival_ms = anchor_local_ms_ + RtpElapsedMs();
-  const int64_t playout_time_ms = expected_arrival_ms + TargetDelayMs();
+  const int target_delay_ms = TargetDelayMs();
+  const int64_t playout_time_ms = expected_arrival_ms + target_delay_ms;
 
   QueuedFrame entry;
   entry.is_keyframe = is_keyframe;
   entry.playout_time_ms = playout_time_ms;
+  // The switch controls only the reserve ABOVE the base jitter target. Store
+  // exactly how much of this deadline came from that extra so disabling can
+  // remove it without touching the jitter-derived hold.
+  entry.gap_extra_ms = std::max(0, gap_reserve_.delay_ms - target_delay_ms_);
   entry.frame = std::move(frame);
 
   // Assembly already delivers frames in decode order. A lower jitter target
@@ -337,6 +377,12 @@ void VideoPlayoutBuffer::Insert(uint32_t rtp_timestamp, bool is_keyframe,
 void VideoPlayoutBuffer::ObserveDeliveryInterval(int32_t source_ticks,
                                                  int64_t completion_ms) {
   auto& reserve = gap_reserve_;
+  if (reserve.last_completion_ms < 0) {
+    // Fresh detection (or a runtime re-enable/reset): seed the timeline
+    // without treating the previous sample's age as a delivery outage.
+    reserve.last_completion_ms = completion_ms;
+    return;
+  }
   if (completion_ms <= reserve.last_completion_ms) return;
   constexpr int kTicksPerMs = kRtpClockHz / 1000;
   const int source_ms = (source_ticks + kTicksPerMs / 2) / kTicksPerMs;
@@ -385,14 +431,16 @@ int64_t VideoPlayoutBuffer::UpdateAnchor(uint32_t rtp,
   if (delta_ticks < 0 || delta_ticks > kStaticPauseThresholdTicks) {
     rtp_elapsed_ticks_ = 0;
     anchor_local_ms_ = completion_local_ms;
-    gap_reserve_ = {};
+    // A new playout timeline invalidates the learned reserve; do not leave
+    // queued frames waiting out a stale reserve that no longer exists.
+    ResetGapReserve(true);
     gap_reserve_.last_completion_ms = completion_local_ms;
     drift_window_valid_ = false;
     ++stats_.anchor_resets;
     return 0;
   }
 
-  if (config_.absorb_recurring_gaps) {
+  if (GapCompensationEnabled()) {
     ObserveDeliveryInterval(delta_ticks, completion_local_ms);
   }
   rtp_elapsed_ticks_ += delta_ticks;

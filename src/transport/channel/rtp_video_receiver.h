@@ -89,6 +89,17 @@ class RtpVideoReceiver : public ThreadBase {
   void SetVideoJitterBufferDisabled(bool disabled) {
     video_jitter_buffer_disabled_.store(disabled);
   }
+  // Runtime switch for the EXTRA recurring-gap reserve on this receiver.
+  // Atomic request; the Process thread applies it to the playout buffer in
+  // decode order, so no buffer lock is needed. The base jitter target is
+  // untouched.
+  void SetVideoGapCompensationEnabled(bool enabled) {
+    video_gap_compensation_request_.store(enabled ? 1 : 0,
+                                          std::memory_order_relaxed);
+    // Apply promptly (and drain a disabled reserve) without waiting for the
+    // next scheduled process pass. Cheap: only on an actual toggle.
+    RequestProcess();
+  }
   // Current playout target delay in milliseconds, or -1 when the buffer is
   // disabled. Read for the video_target_delay_ms network stat.
   int VideoPlayoutTargetDelayMs() const {
@@ -249,6 +260,11 @@ class RtpVideoReceiver : public ThreadBase {
   // Only the frames for which decode has no slot wait here, in playout order.
   std::deque<std::unique_ptr<ReceivedFrame>> deferred_playout_;
   std::atomic<bool> video_jitter_buffer_disabled_{false};
+  // -1 follows the buffer's Config/env default; 0/1 are an explicit runtime
+  // request from the peer. Read and applied by Process() only, which keeps
+  // the VideoPlayoutBuffer single-threaded.
+  std::atomic<int> video_gap_compensation_request_{-1};
+  int applied_video_gap_compensation_ = -1;  // Process() thread only
   std::atomic<int> playout_target_delay_ms_{0};
 
  private:

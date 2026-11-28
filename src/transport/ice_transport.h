@@ -79,6 +79,16 @@ class IceTransport {
       ice_transport_controller_->SetVideoJitterBufferDisabled(disabled);
     }
   }
+  // Receive-side EXTRA recurring-gap reserve for every video receive track on
+  // this transport, current and future. Safe to call before or after
+  // InitIceTransmission; the mode is applied when the controller is created.
+  void SetVideoGapCompensation(bool enabled) {
+    video_gap_compensation_mode_.store(enabled ? 1 : 0,
+                                       std::memory_order_relaxed);
+    if (ice_transport_controller_) {
+      ice_transport_controller_->SetVideoGapCompensation(enabled);
+    }
+  }
   int InitIceTransmission(const IceServerConfiguration& ice_config);
 
   int DestroyIceTransmission();
@@ -232,6 +242,8 @@ class IceTransport {
   bool disable_receiver_padding_probing_ = false;
   bool desktop_realtime_rate_control_ = true;
   std::atomic<bool> video_jitter_buffer_disabled_{false};
+  // -1 leaves the playout buffer's Config/env default in place.
+  std::atomic<int> video_gap_compensation_mode_{-1};
   bool native_video_output_ = false;
   bool use_trickle_ice_ = true;
   bool use_reliable_ice_ = false;

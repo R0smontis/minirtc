@@ -881,6 +881,11 @@ uint32_t IceTransportController::AddVideoReceiveChannel(
     });
     video_channel->SetVideoJitterBufferDisabled(
         video_jitter_buffer_disabled_.load(std::memory_order_relaxed));
+    const int gap_compensation_mode =
+        video_gap_compensation_mode_.load(std::memory_order_relaxed);
+    if (gap_compensation_mode >= 0) {
+      video_channel->SetVideoGapCompensation(gap_compensation_mode != 0);
+    }
     context->transceiver = std::move(video_channel);
   }
 
@@ -3363,6 +3368,22 @@ void IceTransportController::SetVideoJitterBufferDisabled(bool disabled) {
     }
   }
 }
+
+void IceTransportController::SetVideoGapCompensation(bool enabled) {
+  video_gap_compensation_mode_.store(enabled ? 1 : 0,
+                                     std::memory_order_relaxed);
+  // Same ordering as SetVideoJitterBufferDisabled: publish first, then apply
+  // to current channels under the receiver lock. AddVideoReceiveChannel holds
+  // the exclusive lock, so a channel cannot be created between the publish and
+  // the sweep without observing the new mode.
+  std::shared_lock lock(stream_receivers_mutex_);
+  for (auto& [_, context] : stream_receivers_) {
+    if (context && context->type == StreamType::kVideo && context->transceiver) {
+      context->transceiver->SetVideoGapCompensation(enabled);
+    }
+  }
+}
+
 void IceTransportController::SetRelayPath(bool relay_path) {
   relay_path_state_.store(relay_path ? 1 : 0);
   if (!task_queue_cc_ || !controller_) return;

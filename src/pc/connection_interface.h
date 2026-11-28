@@ -116,6 +116,9 @@ class ConnectionInterface {
   virtual int UpdateVideoBitrateLimit(int) { return -1; }
   virtual int SetVideoSendPaused(bool) { return -1; }
   virtual int SetAudioSendPaused(bool) { return -1; }
+  // Enable/disable only the receive-side extra recurring-gap reserve for this
+  // connection's remote. Unsupported transports reject it.
+  virtual int SetVideoGapCompensation(bool) { return -1; }
   virtual int UpdateVideoResolution(int, int) { return -1; }
   virtual int UpdateVideoSettings(MiniRtcVideoQuality, int,
                                   MiniRtcVideoDegradationPreference) {

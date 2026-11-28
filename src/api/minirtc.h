@@ -858,11 +858,6 @@ MINIRTC_API int MiniRtcDisconnectPeerConnection(
 MINIRTC_API int MiniRtcSendSignalMessage(
     MiniRtcPeerPtr* peer_ptr, const char* message, size_t size);
 
-/** Enable versioned public announcements for an identity peer before MiniRtcInit.
- * The directory is copied. Controller and other peers can omit this opt-in. */
-MINIRTC_API int MiniRtcSetAnnouncementCacheDirectory(MiniRtcPeerPtr* peer_ptr,
-                                                     const char* directory);
-
 /**
  * @brief Retry signaling now, skipping the exponential reconnect backoff.
  * @return 0 when signaling is authenticated or a retry was requested; -1 for
@@ -983,6 +978,26 @@ MINIRTC_API int MiniRtcUpdateVideoResolution(
  */
 MINIRTC_API int MiniRtcSetVideoSendPaused(
     MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size, bool paused);
+
+/** Enable/disable the receive-side recurring-gap reserve for one connected
+ * remote (direct or signaled session). This controls only the EXTRA reserve
+ * learned from recurring delivery outages on the incoming video path; the base
+ * jitter target and recovery policy are unchanged. Applies to every receive
+ * video track on that connection, including tracks created later, and is
+ * retained for this peer across transport reconnects.
+ *
+ * Disabling clears the learned reserve immediately and re-times frames already
+ * queued under it so they drain in decode order without reconnecting. Enabling
+ * starts detection from a clean slate. Unset behavior remains the process
+ * default (MINIRTC_GAP_RESERVE / Config::absorb_recurring_gaps).
+ *
+ * Returns 0 when applied or accepted for a known direct remote before its
+ * session starts, -1 for invalid input, an unknown remote, or an unsupported
+ * transport. Idempotent; safe from received-data callbacks.
+ */
+MINIRTC_API int MiniRtcSetVideoGapCompensation(
+    MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size,
+    bool enabled);
 
 /**
  * @brief Request a key frame from local outgoing video encoders.
