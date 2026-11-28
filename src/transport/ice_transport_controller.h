@@ -293,7 +293,7 @@ class IceTransportController
 
   class StreamContext {
    public:
-    // First-frame instrumentation state (audio-line): set once the first
+    // First-frame instrumentation state (audio line): set once the first
     // decoded frame has been reported for this stream. controller_clock is a
     // borrowed pointer to the owning controller's clock, assigned at channel
     // creation, used only for the first-frame log line.

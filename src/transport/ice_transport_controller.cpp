@@ -3766,7 +3766,7 @@ void IceTransportController::OnReceiveCompleteFrame(
           on_receive_video(&minirtc_video_frame, remote_user_id.data(),
                            remote_user_id.size(), channel_name.data(),
                            channel_name.size(), user_data);
-          // First-frame timing instrumentation (audio-line): one INFO line per
+          // First-frame timing instrumentation (audio line): one INFO line per
           // stream. capture-to-decode-complete uses the sender's clock
           // corrected capture timestamp when available, so on LAN it
           // approximates glass-to-decoder latency.
