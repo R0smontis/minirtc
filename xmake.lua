@@ -519,6 +519,67 @@ target("zero_hz_detector_test")
         add_frameworks("CoreVideo")
     end
 
+-- Wave-6 regression test for native-frame materialization: exercises the real
+-- NativeVideoFrameRef/RawFrame copy+seal path with known plane bytes, plus the
+-- real OpenH264 production encoder as proof that a materialized frame is
+-- usable encoder input. Portable: runs on every host platform.
+-- `xmake b native_frame_materialization_test && xmake r native_frame_materialization_test`.
+target("native_frame_materialization_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/native_frame_materialization_test.cpp",
+        "src/frame/video_frame.cpp",
+        "src/frame/native_nv12_frame.cpp",
+        "src/common/clock/system_clock.cpp",
+        "src/media/video/encode/openh264/openh264_encoder.cpp",
+        "src/media/video/encode/h264_bitstream_parser.cpp",
+        "src/log/log.cpp")
+    add_includedirs("src", "src/api", "src/log", "src/frame", "src/common",
+        "src/media", "src/media/video/encode",
+        "src/media/video/encode/openh264")
+    add_packages("spdlog", "openh264", "libyuv")
+    if is_os("macosx") then
+        add_frameworks("VideoToolbox", "CoreMedia", "CoreVideo",
+            "Foundation")
+    end
+    if is_os("windows") then
+        -- system_clock.cpp is compiled directly into this target (not via the
+        -- `common` object target, which carries winmm publicly) and calls
+        -- timeGetTime()  -  declare the dependency explicitly.
+        add_syslinks("winmm")
+    end
+
+-- Windows-only offline exerciser for the real Media Foundation hardware
+-- encode path. Feeds generated changing NV12 through the same native-frame
+-- materialization shape the DXGI capture path uses, encodes through the real
+-- WmfVideoEncoder (H.264 and H.265), and verifies parseable Annex-B output at
+-- 640x360 and at the exact Wave-6 host resolution class 2560x1440. No capture
+-- device, no network; every step is deadline-bounded inside the production
+-- encoder. `xmake b wmf_encode_synthetic_test && xmake r wmf_encode_synthetic_test`.
+if is_os("windows") then
+    target("wmf_encode_synthetic_test")
+        set_kind("binary")
+        set_default(false)
+        add_files("tests/wmf_encode_synthetic_test.cpp",
+            "src/frame/video_frame.cpp",
+            "src/frame/native_nv12_frame.cpp",
+            "src/common/clock/system_clock.cpp",
+            "src/media/wmf/wmf_utils.cpp",
+            "src/media/video/encode/wmf/wmf_video_encoder.cpp",
+            "src/media/video/encode/h264_bitstream_parser.cpp",
+            "src/media/video/encode/openh264/openh264_encoder.cpp",
+            "src/log/log.cpp")
+        add_includedirs("src", "src/api", "src/log", "src/frame", "src/common",
+            "src/media", "src/media/wmf", "src/media/video/encode",
+            "src/media/video/encode/wmf",
+            "src/media/video/encode/openh264")
+        add_packages("spdlog", "openh264", "libyuv")
+        -- winmm: same timeGetTime reason as native_frame_materialization_test above.
+        add_syslinks("mfplat", "mf", "mfuuid", "ole32", "oleaut32",
+            "strmiids", "winmm")
+    target_end()
+end
+
 -- Shared recipe for the macOS-only VideoToolbox hardware tests. Each test
 -- binary is self-contained: it compiles the real encoder/decoder objects
 -- plus the frame/clock support they pull in, so no minirtc library target

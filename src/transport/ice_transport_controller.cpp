@@ -42,6 +42,18 @@ constexpr int64_t kDesktopFrameAdmissionQueueMs = 80;
 // frame reaches the encode queue, can use the same window.
 constexpr int64_t kQueueDelayWindowMs = 1000;
 constexpr int64_t kVideoCodecRetryIntervalMs = 1000;
+// Arrival-gap threshold for the stall clock's silent-capture restart. The gap
+// is measured on ARRIVALS at SendVideo, i.e. the capture cadence — not on
+// admissions, which the zero-hz detector throttles downstream, so the zero-hz
+// heartbeat cadence is irrelevant here. What is cited: a genuine capture
+// silence (lock, display sleep, secure desktop) delivers ZERO arrivals for
+// its whole duration, while the Windows DXGI capturer re-emits static frames
+// every 65 ms (kStaticRefreshInterval, screen_capturer_dxgi.cpp:25) whenever
+// AcquireNextFrame times out, so the wave-6 primary target's live capture
+// never trips this rule. Change-driven capturers with no static re-emission
+// are NOT covered by that justification — see the Known-limit paragraph at
+// the stall check. 1500 ms sits far below the 5 s stall window it protects.
+constexpr int64_t kVideoStallArrivalGapMs = 1500;
 constexpr int64_t kRelayPacerBurstIntervalMs = 5;
 // Direct paths pace in short bursts sized to the frame interval. A coarse
 // 40 ms burst at 60 fps lets roughly 2.4 frame intervals of debt bunch into a
@@ -558,6 +570,72 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   UpdateMediaTransportState();
 }
 
+// Shared field list for the teardown INFO and the one-shot stall WARN so the
+// two lines never drift apart. Fields are read with relaxed ordering — they
+// are a diagnostic snapshot, not a synchronization point.
+std::string IceTransportController::FormatVideoSendStageFields(
+    const StreamContext& context) {
+  char buf[640];
+  std::snprintf(
+      buf, sizeof(buf),
+      "in=%llu drop_paused=%llu drop_bitrate=%llu drop_not_ready=%llu "
+      "drop_cadence=%llu drop_rate_control=%llu drop_pacer=%llu "
+      "drop_encode_queue=%llu drop_zero_hz=%llu drop_task_generation=%llu "
+      "drop_task_not_ready=%llu drop_codec_create=%llu drop_materialize=%llu "
+      "drop_scale=%llu encode_calls=%llu encode_fail=%llu "
+      "encode_callbacks=%llu callback_drop=%llu",
+      static_cast<unsigned long long>(
+          context.video_stage_in_total.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          context.video_stage_drop_paused_total.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          context.video_stage_drop_bitrate_total.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          context.video_stage_drop_not_ready_total.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          context.video_stage_drop_cadence_total.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          context.video_stage_drop_rate_control_total.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          context.video_stage_drop_pacer_total.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          context.video_stage_drop_encode_queue_total.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          context.video_stage_drop_zero_hz_total.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          context.video_stage_drop_task_generation_total.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          context.video_stage_drop_task_not_ready_total.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          context.video_stage_drop_codec_create_total.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          context.video_stage_drop_materialize_total.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          context.video_stage_drop_scale_total.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          context.video_stage_encode_calls_total.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          context.video_stage_encode_fail_total.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          context.video_stage_encode_callbacks_total.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          context.video_stage_callback_drop_total.load(std::memory_order_relaxed)));
+  return buf;
+}
+
+void IceTransportController::LogVideoSendStages() const {
+  std::shared_lock lock(stream_senders_mutex_);
+  for (const auto& [name, context] : stream_senders_) {
+    if (!context || context->type != StreamType::kVideo) continue;
+    if (context->video_stage_in_total.load(std::memory_order_relaxed) == 0 &&
+        context->video_stage_encode_calls_total.load(std::memory_order_relaxed) == 0)
+      continue;
+    LOG_INFO("Video send stages: remote={} stream={} {} encoded={}",
+             remote_user_id_, name, FormatVideoSendStageFields(*context),
+             frames_encoded_total_.load(std::memory_order_acquire));
+  }
+}
+
 void IceTransportController::Destroy() {
   // Phase timings are logged once per teardown: session shutdown must stay
   // inside the host's two-second SIGTERM budget, and a regression otherwise
@@ -574,6 +652,7 @@ void IceTransportController::Destroy() {
     paced_sender_->Shutdown();
   }
   since_start("paced_sender");
+  LogVideoSendStages();
 
   if (task_queue_cc_) {
     task_queue_cc_->Stop();
@@ -946,18 +1025,99 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     return -1;
   }
 
-  if (video_send_paused_) return 0;
+  context->video_stage_in_total.fetch_add(1, std::memory_order_relaxed);
+  const int64_t now_ms = clock_->CurrentTimeMs();
+  // Inter-arrival gap for the stall clock's silent-capture rule below: the
+  // encoder cannot be blamed for time in which no frame was offered at all.
+  // Capture-thread-only field, so a plain timestamp is correct.
+  const int64_t arrival_gap_ms =
+      context->video_stage_prev_arrival_ms == 0
+          ? 0
+          : now_ms - context->video_stage_prev_arrival_ms;
+  context->video_stage_prev_arrival_ms = now_ms;
+  if (video_send_paused_) {
+    context->video_stage_drop_paused_total.fetch_add(1, std::memory_order_relaxed);
+    // Paused frames never reach the encoder by policy: a pause window is not
+    // encoder-eligible time, so the stall clock restarts rather than runs.
+    if (context->video_stage_encode_eligible_since_ms.load(std::memory_order_relaxed) != 0)
+      context->video_stage_encode_eligible_since_ms.store(now_ms, std::memory_order_relaxed);
+    return 0;
+  }
   context->last_capture_time = clock_->CurrentTimeMs();
   // Encoder minimum rates must not defeat an exhausted transport allocation.
-  if (context->desired_target_bitrate && *context->desired_target_bitrate <= 0)
+  if (context->desired_target_bitrate && *context->desired_target_bitrate <= 0) {
+    context->video_stage_drop_bitrate_total.fetch_add(1, std::memory_order_relaxed);
+    // Same reasoning as the pause guard: bitrate-exhausted starvation is not
+    // encoder-eligible time.
+    if (context->video_stage_encode_eligible_since_ms.load(std::memory_order_relaxed) != 0)
+      context->video_stage_encode_eligible_since_ms.store(now_ms, std::memory_order_relaxed);
     return 0;
+  }
 
   // ICE can become usable before DTLS has installed the SRTP sessions. Do not
   // copy, encode or queue video while the pacer is unable to send it. Keep
   // pending key-frame requests intact for the first frame after readiness.
   if (!media_transport_ready_.load()) {
+    context->video_stage_drop_not_ready_total.fetch_add(1, std::memory_order_relaxed);
+    // Transport-down starvation is not encoder-eligible time: without this
+    // restart a transport flap after first admission would false-fire the
+    // WARN against an encoder that simply had nothing to encode.
+    if (context->video_stage_encode_eligible_since_ms.load(std::memory_order_relaxed) != 0)
+      context->video_stage_encode_eligible_since_ms.store(now_ms, std::memory_order_relaxed);
     context->video_send_diagnostics.EndAdmissionRun();
     return 0;
+  }
+
+  // One-shot stall evidence on the capture thread — the one place that still
+  // runs when the encode queue is hung inside codec creation or a driver call
+  // (later frames then die at the encode-queue guard, and the teardown line
+  // may never print either). Positioning invariant: the check must stay ahead
+  // of every guard a hung encoder can cause (encode-queue backpressure above
+  // all), but BEHIND the three guards a hung encoder cannot cause — paused,
+  // bitrate-exhausted, transport-not-ready — because frames dying there must
+  // restart the clock without ever evaluating it, and a sparse or gapped
+  // frame stream must never face the check with a stale watermark.
+  // Scope: this WARN covers only "this stream has never produced an encoded
+  // frame" — after the first output it is intentionally off for the rest of
+  // the session, so a mid-session encoder hang is NOT detected here.
+  // The clock starts at the first frame admitted to the encode queue and
+  // restarts (a) whenever a frame dies at one of the three non-encoder-fault
+  // guards above, or at the fourth one — the in-task transport-not-ready
+  // guard on the encode-queue thread — and (b) when the gap since the
+  // previous offered frame exceeds kVideoStallArrivalGapMs — capture silences
+  // (lock, display sleep, secure desktop; the app itself anticipates them
+  // with kCaptureResumeKeyFrameGapMs) are not encoder-eligible time because
+  // the encoder cannot produce output from frames it never received. The
+  // result: the WARN needs 5 s of continuous encoder-eligible time with zero
+  // output — whether frames are being admitted or dying at the encode-queue
+  // guard, which is precisely the hung-encoder signature.
+  // Zero-output evidence is THIS stream's own callback count, not the
+  // transport-global encoded counter: on a multi-display host one healthy
+  // stream must not suppress the WARN for a stuck sibling.
+  // Known limit, stated honestly: on a capturer that delivers frames only on
+  // content change with no static re-emission, offered-frame spacing between
+  // 1.5 s and 5 s restarts the clock on every arrival even though those
+  // arrivals are also admitted — a hung encoder there can go unreported by
+  // this WARN, and a capture silence straddling a hang grants up to 5 s of
+  // extra slack after each resume. The Windows DXGI capturer re-emits static
+  // frames every 65 ms (kStaticRefreshInterval), so the wave-6 shape this
+  // WARN exists for is covered; on such capturers the teardown `Video send
+  // stages` line still exposes the mismatch as encode_calls vs
+  // encode_callbacks.
+  if (context->video_stage_encode_eligible_since_ms.load(std::memory_order_relaxed) != 0 &&
+      arrival_gap_ms > kVideoStallArrivalGapMs) {
+    context->video_stage_encode_eligible_since_ms.store(now_ms, std::memory_order_relaxed);
+  }
+  const int64_t encode_eligible_since_ms =
+      context->video_stage_encode_eligible_since_ms.load(std::memory_order_relaxed);
+  if (context->video_stage_encode_callbacks_total.load(std::memory_order_relaxed) == 0 &&
+      encode_eligible_since_ms != 0 &&
+      now_ms - encode_eligible_since_ms >= 5000 &&
+      !context->video_stage_stall_warned.exchange(true, std::memory_order_relaxed)) {
+    LOG_WARN("Video send stalled: remote={} stream={} {} since_encode_eligible_ms={}",
+             remote_user_id_, channel_name,
+             FormatVideoSendStageFields(*context),
+             now_ms - encode_eligible_since_ms);
   }
 
   if (task_queue_encode_) {
@@ -966,8 +1126,10 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     // ladder is disabled this resolves to the static max_frame_rate unchanged.
     const int effective_fps_cap = EffectiveFrameRateCap(context);
     if (!video_frame_cadences_[channel_name].Accept(
-            clock_->CurrentTimeUs(), effective_fps_cap))
+            clock_->CurrentTimeUs(), effective_fps_cap)) {
+      context->video_stage_drop_cadence_total.fetch_add(1, std::memory_order_relaxed);
       return 0;
+    }
     context->capture_input_frame_total.fetch_add(1,
                                                  std::memory_order_relaxed);
     {
@@ -983,6 +1145,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       if (context->video_rate_control.DropFrame(
               clock_->CurrentTimeUs(), effective_fps_cap,
               keyframe_pending)) {
+        context->video_stage_drop_rate_control_total.fetch_add(1, std::memory_order_relaxed);
         return 0;
       }
     }
@@ -1003,6 +1166,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         // the queue's expected delay and oldest packet exceed their limits.
         context->RecordPacerRejection(expected_queue_full,
                                       oldest_packet_expired);
+        context->video_stage_drop_pacer_total.fetch_add(1, std::memory_order_relaxed);
         return 0;
       }
     }
@@ -1045,6 +1209,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     if (encode_queue_pending || encoder_in_flight_full) {
       context->encode_queue_dropped_frame_total.fetch_add(
           1, std::memory_order_relaxed);
+      context->video_stage_drop_encode_queue_total.fetch_add(
+          1, std::memory_order_relaxed);
       if (encode_queue_pending) {
         context->encode_queue_dropped_pending_tasks_total.fetch_add(
             1, std::memory_order_relaxed);
@@ -1084,6 +1250,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       }
       if (verdict == ZeroHzFrameDetector::Verdict::kDrop) {
         context->zero_hz_dropped_frame_total.fetch_add(
+            1, std::memory_order_relaxed);
+        context->video_stage_drop_zero_hz_total.fetch_add(
             1, std::memory_order_relaxed);
         return 0;
       }
@@ -1243,6 +1411,16 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         context->target_height.value_or(source_height));
     const int target_width = target_resolution.first;
     const int target_height = target_resolution.second;
+    // Encoder-eligible clock arming for the stall detector: at this point the
+    // frame has passed every capture-thread drop guard (pause, bitrate,
+    // not-ready, cadence, rate-control, pacer, encode-queue, zero-hz) and its
+    // encode task is posted below. Frames counted in any capture-thread
+    // drop_* counter return before reaching here and never arm it (the
+    // non-encoder-fault ones restart it instead; see the guard bodies).
+    if (context->video_stage_encode_eligible_since_ms.load(std::memory_order_relaxed) == 0) {
+      context->video_stage_encode_eligible_since_ms.store(clock_->CurrentTimeMs(),
+                                                          std::memory_order_relaxed);
+    }
     encode_queue->PostTask([weak_self, weak_context, encode_queue, channel_name,
                             force_i_frame, target_width, target_height, settings_generation,
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
@@ -1258,16 +1436,29 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       {
         std::shared_lock lock(self->stream_senders_mutex_);
         if (self->video_send_paused_ ||
-            context->video_settings_generation != settings_generation) return;
+            context->video_settings_generation != settings_generation) {
+          context->video_stage_drop_task_generation_total.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
       }
       // The transport may have become unavailable after frame admission.
       // Restore the request consumed above so the next frame can resync.
       if (!self->media_transport_ready_.load()) {
+        context->video_stage_drop_task_not_ready_total.fetch_add(1, std::memory_order_relaxed);
+        // Same restart as the capture-thread not-ready guard, here on the
+        // encode-queue thread: transport-down starvation is not
+        // encoder-eligible time. The watermark is atomic and every writer
+        // stores its own current timestamp, so the cross-thread write needs
+        // no further synchronization (see the field comment).
+        if (context->video_stage_encode_eligible_since_ms.load(std::memory_order_relaxed) != 0)
+          context->video_stage_encode_eligible_since_ms.store(
+              self->clock_->CurrentTimeMs(), std::memory_order_relaxed);
         self->FullIntraRequest(channel_name);
         return;
       }
 
       if (!context->codec && !self->CreateVideoCodec(context, target_width, target_height)) {
+        context->video_stage_drop_codec_create_total.fetch_add(1, std::memory_order_relaxed);
         if (force_i_frame) self->FullIntraRequest(channel_name);
         return;
       }
@@ -1300,6 +1491,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
           (needs_scaling ||
            !context->codec->SupportsNativeFrameInput(native_frame->type))) {
         if (!frame.MaterializeNativeFrame()) {
+          context->video_stage_drop_materialize_total.fetch_add(1, std::memory_order_relaxed);
           if (force_i_frame) self->FullIntraRequest(channel_name);
           LOG_ERROR("Failed to materialize native video frame for stream [{}]",
                     channel_name);
@@ -1312,6 +1504,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         scaled_frame.SetCapturedTimestamp(frame.CapturedTimestamp());
         if (self->resolution_adapter_->ResolutionDowngrade(
                 frame, target_width, target_height, scaled_frame) != 0) {
+          context->video_stage_drop_scale_total.fetch_add(1, std::memory_order_relaxed);
           if (force_i_frame) self->FullIntraRequest(channel_name);
           LOG_ERROR("Failed to scale video frame from [{}x{}] to [{}x{}]",
                     frame.Width(), frame.Height(), target_width,
@@ -1362,6 +1555,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
             "since_ready_ms={}",
             self->remote_user_id_, channel_name, self->MediaReadyElapsedMs());
       }
+      context->video_stage_encode_calls_total.fetch_add(1, std::memory_order_relaxed);
       [[maybe_unused]] const int encode_result = context->codec->Encode(
           std::move(frame),
           [weak_self, weak_context, channel_name, queue_delay_ms,
@@ -1372,11 +1566,18 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
             if (!self || !context || !self->is_running_.load()) {
               return -1;
             }
+            // Fires on the encoder's own thread for async hardware encoders,
+            // hence the atomic counters.
+            context->video_stage_encode_callbacks_total.fetch_add(
+                1, std::memory_order_relaxed);
 
             {
               std::shared_lock lock(self->stream_senders_mutex_);
-              if (context->video_settings_generation != settings_generation)
+              if (context->video_settings_generation != settings_generation) {
+                context->video_stage_callback_drop_total.fetch_add(
+                    1, std::memory_order_relaxed);
                 return 0;
+              }
             }
             const bool measure_encode_delay = is_first_callback;
             is_first_callback = false;
@@ -1385,6 +1586,22 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
                 measure_encode_delay, encoded_frame, settings_generation);
           });
 
+      if (encode_result < 0) {
+        context->video_stage_encode_fail_total.fetch_add(1, std::memory_order_relaxed);
+        // Runs on this stream's serial encode queue, so the streak counter
+        // needs no synchronization. First failure plus every 300th
+        // consecutive one; a successful encode resets it.
+        ++context->consecutive_encode_failures;
+        if (context->consecutive_encode_failures == 1 ||
+            context->consecutive_encode_failures % 300 == 0)
+          LOG_WARN(
+              "Video encode failed for stream [{}]: encoder=[{}] rc={} "
+              "consecutive_failures={}",
+              channel_name, context->codec->GetEncoderName(), encode_result,
+              context->consecutive_encode_failures);
+      } else {
+        context->consecutive_encode_failures = 0;
+      }
       if (encode_result < 0 && force_i_frame) self->FullIntraRequest(channel_name);
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
       if (!sample_timings) return;
@@ -2846,19 +3063,25 @@ int IceTransportController::OnVideoEncoded(
   // Asynchronous encoders can finish after the transport has stopped. Avoid
   // putting their output into a paused pacer or continuing its reference chain.
   if (!media_transport_ready_.load()) {
+    context->video_stage_callback_drop_total.fetch_add(1, std::memory_order_relaxed);
     FullIntraRequest(channel_name);
     return 0;
   }
 
   {
     std::unique_lock lock(stream_senders_mutex_);
-    if (video_send_paused_) return 0;
+    if (video_send_paused_) {
+      context->video_stage_callback_drop_total.fetch_add(1, std::memory_order_relaxed);
+      return 0;
+    }
     auto it = stream_senders_.find(channel_name);
     if (it == stream_senders_.end() || it->second != context ||
         !context->transceiver ||
         context->video_settings_generation != settings_generation) {
+      context->video_stage_callback_drop_total.fetch_add(1, std::memory_order_relaxed);
       return -1;
     }
+
     context->last_active_time = clock_->CurrentTimeMs();
     const bool keyframe =
         encoded_frame.FrameType() == VideoFrameType::kVideoFrameKey;
@@ -3250,6 +3473,16 @@ IceTransportController::GetSessionFrameStats() const {
       media_ready_time_us_.load(std::memory_order_acquire);
   stats.codec_type = video_codec_type_;
   stats.max_frame_rate = media_config_.max_frame_rate;
+  {
+    std::shared_lock lock(stream_senders_mutex_);
+    for (const auto& [name, context] : stream_senders_) {
+      if (context && context->type == StreamType::kVideo &&
+          context->direction == StreamDirection::kSend) {
+        stats.video_send_frames_in +=
+            context->video_stage_in_total.load(std::memory_order_relaxed);
+      }
+    }
+  }
   return stats;
 }
 

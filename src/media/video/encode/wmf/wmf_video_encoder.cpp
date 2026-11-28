@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -672,6 +673,13 @@ class WmfVideoEncoder::Impl {
   uint64_t sequence_ = 0;
   int input_frame_rate_ = 60;
   EncoderSampleClock sample_clock_;
+  // Reject observability. The admission guard runs on the caller thread
+  // outside worker_.Call, possibly concurrently across streams, so these
+  // counters are atomic; everything else in this class is confined to the
+  // worker thread. The streak resets on any accepted frame.
+  std::atomic<uint64_t> admission_reject_streak{0};
+  std::atomic<uint64_t> not_initialized_reject_streak{0};
+
   std::array<std::vector<uint8_t>, 3> parameter_sets_;
   H264BitstreamParser parser_;
   std::unique_ptr<OpenH264Encoder> fallback_;
@@ -710,7 +718,14 @@ int WmfVideoEncoder::Init(const MediaCodecConfig& config) {
     impl_->input_frame_rate_ = config.max_frame_rate;
     impl_->config_.init_bitrate =
         ClampEncoderTargetBitrate(config.init_bitrate, config.max_bitrate);
-    impl_->initialized_ = SUCCEEDED(impl_->Initialize());
+    // Keep the HRESULT: Initialize() logs per-MFT Configure failures at
+    // DEBUG (invisible in release), so this WARN is the only release-mode
+    // record of why no encoder ever became usable.
+    const HRESULT init_hr = impl_->Initialize();
+    impl_->initialized_ = SUCCEEDED(init_hr);
+    if (!impl_->initialized_)
+      LOG_WARN("Media Foundation {} encoder initialization failed (0x{:08x})",
+               impl_->hevc_ ? "H.265" : "H.264", static_cast<uint32_t>(init_hr));
     return impl_->initialized_ ? 0 : -1;
   });
 }
@@ -718,12 +733,36 @@ int WmfVideoEncoder::Init(const MediaCodecConfig& config) {
 int WmfVideoEncoder::Encode(const RawFrame& raw,
                            std::function<int(const EncodedFrame&)> callback) {
   size_t size = 0;
+  const bool size_valid =
+      GetNv12FrameSize(raw.Width(), raw.Height(), &size);
   if (!raw.Buffer() || raw.Width() > 8192 || raw.Height() > 8192 ||
-      !GetNv12FrameSize(raw.Width(), raw.Height(), &size) || raw.Size() < size)
+      !size_valid || raw.Size() < size) {
+    // This guard runs on the caller thread outside worker_.Call; the streak
+    // counter is atomic. Log the first reject, then every 300th consecutive
+    // one; any accepted frame resets the streak below.
+    const uint64_t streak =
+        impl_->admission_reject_streak.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (streak == 1 || streak % 300 == 0)
+      LOG_WARN("WMF encoder admission reject: buffer_null={} width={} "
+               "height={} frame_size={} required_size={} streak={}",
+               raw.Buffer() == nullptr, raw.Width(), raw.Height(),
+               static_cast<uint64_t>(raw.Size()),
+               size_valid ? static_cast<uint64_t>(size) : 0, streak);
     return -1;
+  }
+  impl_->admission_reject_streak.store(0, std::memory_order_relaxed);
   std::vector<EncodedFrame> frames;
   const int result = impl_->worker_.Call([&] {
-    if (!impl_->initialized_) return -1;
+    if (!impl_->initialized_) {
+      const uint64_t streak =
+          impl_->not_initialized_reject_streak.fetch_add(
+              1, std::memory_order_relaxed) + 1;
+      if (streak == 1 || streak % 300 == 0)
+        LOG_WARN("WMF encoder rejecting frame: not initialized streak={}",
+                 streak);
+      return -1;
+    }
+    impl_->not_initialized_reject_streak.store(0, std::memory_order_relaxed);
     if (!impl_->fallback_) {
       const HRESULT hr = impl_->EncodeHardware(raw, frames);
       if (SUCCEEDED(hr)) return 0;

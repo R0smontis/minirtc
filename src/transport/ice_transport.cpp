@@ -965,7 +965,17 @@ int IceTransport::DestroyIceTransmission() {
         stats.media_ready_time_us != 0
             ? (now_us - stats.media_ready_time_us) / 1000
             : -1;
-    const bool sender_role = stats.frames_encoded > 0;
+    // Role comes from whether this peer actually had video frames submitted
+    // for sending, not from stream configuration or encoded-frame counters.
+    // Both sides configure video send streams for the SDP, so configuration
+    // cannot separate host from viewer; and a host whose encoder rejects
+    // every frame still submits frames, so frames_encoded cannot either.
+    // video_send_frames_in does: in > 0 means capture submitted frames here
+    // (sender, even when zero were encoded); in == 0 means nothing was ever
+    // offered to the encoder (pure receiver). A peer that both submits and
+    // decodes is labelled sender — the submit side is the evidence this
+    // summary exists to diagnose; there is deliberately no third label.
+    const bool sender_role = stats.video_send_frames_in > 0;
     // Average fps is anchored at the first frame of the role, not at
     // controller creation: connect-time negotiation and capture startup are
     // not frame time, and counting them would dilute the steady-state rate

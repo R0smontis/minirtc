@@ -140,6 +140,14 @@ class IceTransportController
     int64_t media_ready_time_us = 0;
     VideoCodecType codec_type = VideoCodecType::H264;
     int max_frame_rate = 0;
+    // Video frames submitted for sending on this transport, summed over all
+    // video send contexts' video_stage_in_total. Role evidence that is
+    // counter-independent of encoding: a host whose encoder rejects every
+    // frame still submitted frames (in > 0), while a pure viewer never
+    // submits any (in == 0) even though it configures send streams for the
+    // SDP. Neither frames_encoded nor stream configuration separates the
+    // two; this count does.
+    uint64_t video_send_frames_in = 0;
   };
   SessionFrameStats GetSessionFrameStats() const;
 
@@ -399,6 +407,69 @@ class IceTransportController
     // asynchronous encoder already held the maximum frames in flight.
     std::atomic<uint64_t> encode_queue_dropped_pending_tasks_total{0};
     std::atomic<uint64_t> encode_queue_dropped_in_flight_total{0};
+    // Consecutive codec->Encode() failures on the encode queue. The lambda
+    // runs on a single serial queue per stream, so a plain counter is
+    // correct; it resets on any successful encode.
+    uint64_t consecutive_encode_failures = 0;
+    // Video send stage funnel, emitted once at session teardown (and once as
+    // a stall WARN) so a silent zero-encoded session is decidable. Every
+    // counter is atomic with relaxed ordering: the writers span the capture
+    // thread, the encode queue, and asynchronous encoder callback threads,
+    // while the teardown reader runs on the Destroy thread before the queues
+    // stop — a plain counter would race that reader no matter how serial its
+    // writer. Cost is nil at capture rates. consecutive_encode_failures stays
+    // plain because the encode queue is its only reader AND writer.
+    std::atomic<uint64_t> video_stage_in_total{0};
+    std::atomic<uint64_t> video_stage_drop_paused_total{0};
+    std::atomic<uint64_t> video_stage_drop_bitrate_total{0};
+    std::atomic<uint64_t> video_stage_drop_not_ready_total{0};
+    std::atomic<uint64_t> video_stage_drop_cadence_total{0};
+    std::atomic<uint64_t> video_stage_drop_rate_control_total{0};
+    std::atomic<uint64_t> video_stage_drop_pacer_total{0};
+    std::atomic<uint64_t> video_stage_drop_encode_queue_total{0};
+    std::atomic<uint64_t> video_stage_drop_zero_hz_total{0};
+    std::atomic<uint64_t> video_stage_drop_task_generation_total{0};
+    std::atomic<uint64_t> video_stage_drop_task_not_ready_total{0};
+    std::atomic<uint64_t> video_stage_drop_codec_create_total{0};
+    std::atomic<uint64_t> video_stage_drop_materialize_total{0};
+    std::atomic<uint64_t> video_stage_drop_scale_total{0};
+    std::atomic<uint64_t> video_stage_encode_calls_total{0};
+    std::atomic<uint64_t> video_stage_encode_fail_total{0};
+    std::atomic<uint64_t> video_stage_encode_callbacks_total{0};
+    std::atomic<uint64_t> video_stage_callback_drop_total{0};
+    // One-shot by design and never reset within a session: the WARN's scope
+    // is "this stream has never produced output". Once it has fired, either
+    // output never comes (the fired WARN is already the evidence) or output
+    // later comes (encode_callbacks > 0 turns the detector off by scope) — a
+    // second fire could add nothing either way. The StreamContext object is
+    // never replaced mid-session (codec re-creation swaps context->codec
+    // inside the same object) and encode_callbacks is never reset, so the
+    // scope invariant needs no re-arm.
+    std::atomic<bool> video_stage_stall_warned{false};
+    // Start of the current continuous encoder-eligible window, milliseconds
+    // on the controller clock; 0 = never armed. First set on the capture
+    // thread when a frame passes every capture-thread guard and its encode
+    // task is posted. Thereafter RESTARTED (moved to now) by any frame that
+    // dies at a guard which is not the encoder's fault — paused, bitrate
+    // exhausted, transport-not-ready on either the capture thread or inside
+    // the encode task — because during such windows the encoder is being
+    // starved for reasons that explain zero output, so the stall clock must
+    // not run. Guards that are the encoder's own signature (encode-queue
+    // backpressure) or normal admission shaping (pacer, cadence, rate
+    // control, zero-hz) never restart it; neither do task-side codec/
+    // materialize/scale failures, which are themselves evidence of trouble.
+    // Writers: the capture thread (admission + capture-thread guard drops)
+    // and the encode-queue thread (task not-ready drops). All writes store
+    // the writer's own current timestamp on a monotonic clock, so any
+    // interleaving leaves the watermark at some genuine restart event —
+    // relaxed ordering is correct.
+    std::atomic<int64_t> video_stage_encode_eligible_since_ms{0};
+    // Capture-thread-only timestamp of the previous frame offered to
+    // SendVideo, for the stall clock's silent-capture gap rule. Written and
+    // read only on the capture thread, so it is deliberately plain — no
+    // second thread ever touches it (the gap restart itself runs on the
+    // capture thread; the encode-queue thread never reads this field).
+    int64_t video_stage_prev_arrival_ms = 0;
     int64_t frame_admission_window_started_ms = 0;
     uint64_t frame_admission_window_capture_start = 0;
     uint64_t frame_admission_window_pacer_rejected_start = 0;
@@ -650,7 +721,7 @@ class IceTransportController
 
   std::map<std::string, std::shared_ptr<StreamContext>> stream_senders_;
   std::map<std::string, std::shared_ptr<StreamContext>> stream_receivers_;
-  std::shared_mutex stream_senders_mutex_;
+  mutable std::shared_mutex stream_senders_mutex_;
   std::shared_mutex stream_receivers_mutex_;
 
   std::map<uint32_t, std::shared_ptr<SrtpEngine::SrtpSession>>
@@ -723,6 +794,10 @@ class IceTransportController
   std::atomic<uint64_t> frames_sent_total_{0};
   std::atomic<uint64_t> frames_decoded_total_{0};
   int64_t MediaReadyElapsedMs() const;
+  // Emit the per-stream video send stage funnel once at session teardown.
+  void LogVideoSendStages() const;
+  // Shared field list for the teardown INFO and the one-shot stall WARN.
+  static std::string FormatVideoSendStageFields(const StreamContext& context);
   // -1 means ICE has not selected a pair yet, 0 direct, 1 relay.
   std::atomic<int> relay_path_state_{-1};
   uint64_t cc_route_id_ = 0;      // Accessed only on task_queue_cc_.

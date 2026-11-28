@@ -84,6 +84,9 @@ class RawFrame : public VideoFrame {
                                    required_size) != 0) {
       return false;
     }
+    // The capacity constructor leaves Size() at zero; seal only after the
+    // copy succeeded, since a partially filled frame must stay invalid.
+    cpu_frame.SetSize(required_size);
     VideoFrame::operator=(std::move(cpu_frame));
     native_frame_.Reset();
     return true;

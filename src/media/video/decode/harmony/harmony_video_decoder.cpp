@@ -190,6 +190,9 @@ bool HarmonyVideoDecoder::Output(uint32_t index) {
     result = libyuv::I420ToNV12(input_y, stride, u, stride/2, v, stride/2, y, w, uv, w, w, h);
   }
   if (result != 0) return false;
+  // The capacity constructor leaves Size() at zero; seal only after the
+  // conversion succeeded, since a partially converted frame must stay invalid.
+  output.SetSize(size_t(w)*h*3/2);
   output.SetDecodedWidth(w); output.SetDecodedHeight(h); output.SetCapturedTimestamp(pending.captured);
   output.SetReceivedTimestamp(pending.received); output.SetDecodedTimestamp(clock_->CurrentTimeUs());
   width_ = w; height_ = h;

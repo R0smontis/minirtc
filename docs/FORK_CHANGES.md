@@ -1,7 +1,7 @@
 # Fork Changes
 
 **Farlink minirtc** is a modified version of **minirtc** (<https://github.com/kunkundi/minirtc>),
-forked at upstream base commit `c3b26b8`. Fork modification date range: **2026-11-25 – 2026-11-27**.
+forked at upstream base commit `c3b26b8`. Fork modification date range: **2026-11-25 – 2026-11-28**.
 
 This file is the prominent notice of modification required by the GNU Lesser General
 Public License v3 §5(a) (which inherits the same clause from the GNU General Public
@@ -163,6 +163,50 @@ The fork extends upstream minirtc in these independent areas:
     clamp(rtt/3, 6, 12) ms for isolated 1–2 packet gaps while FEC is active so
     in-flight repairs satisfy the loss before a redundant RTX fires, while
     burst losses (missing run >= 3) bypass the hold-off entirely.
+- **Wave-7 send-path correctness & observability** — the native-frame
+  materialization seal and the Windows send-side observability overhaul:
+  - Native-frame materialization `SetSize()` seal fix: the Wave-6A capacity
+    constructor intentionally leaves `Size()==0` until an explicit
+    `SetSize()` seal, but three decode/materialize paths either sealed too
+    early or never sealed at all. `RawFrame` now seals only after the CPU
+    copy succeeds (`src/frame/raw_frame.h`), the D3D11/WMF decoder publishes
+    the logical size exactly once after the copy *and* the staging-texture
+    unmap complete instead of before the copy
+    (`src/media/video/decode/wmf/d3d11_video_decoder.cpp`), and the Harmony
+    decoder seals only after the I420→NV12 conversion succeeds
+    (`src/media/video/decode/harmony/harmony_video_decoder.cpp`). Sealing
+    early exposed partial pixels as valid frames; never sealing discarded
+    every frame. Verified by `native_frame_materialization_test`.
+  - `peer_connection.h` C++20/MSVC fix: the anonymous `typedef struct {…}`
+    is ill-formed under C++20 rules and rejected by MSVC; the tag is now
+    named `PeerConnectionParams` with zero behaviour change.
+  - Video send-stage funnel counters & 5 s stall detector
+    (`src/transport/ice_transport_controller.{h,cpp}`,
+    `src/transport/ice_transport.cpp`): every video frame is now accounted
+    at each admission stage (paused / bitrate / not-ready / cadence /
+    rate-control / pacer / encode-queue / zero-hz / task-generation /
+    task-not-ready / codec-create / materialize / scale) plus encode calls,
+    encode failures and encode callbacks, emitted once per stream at session
+    teardown as a machine-readable funnel. A monotonic encoder-eligible
+    watermark — restarted whenever frames die at a guard that is not the
+    encoder's fault — arms a one-shot stall WARN when a stream has submitted
+    frames but produced zero encode output for 5 continuous seconds, making
+    a silent zero-encoded session decidable. Transport role in the session
+    summary now derives from `video_send_frames_in` (frames actually offered
+    to the encoder) rather than `frames_encoded` or stream configuration, so
+    a host whose encoder rejects every frame is still correctly labelled a
+    sender.
+  - WMF encoder admission/init observability
+    (`src/media/video/encode/wmf/wmf_video_encoder.cpp`): `Initialize()`
+    failure now keeps the HRESULT in a release-mode WARN (previously the
+    per-MFT Configure detail was DEBUG-only and invisible in release), and
+    the admission guard plus the not-initialized reject path keep atomic
+    consecutive-reject streak counters that log the first reject and every
+    300th thereafter with full frame/geometry context, resetting on any
+    accepted frame.
+  - New tests: `native_frame_materialization_test` (seal-contract
+    regression) and `wmf_encode_synthetic_test` (synthetic NV12 frames
+    driven through the real WMF encoder pipeline).
 
 ## Modified upstream files
 
@@ -238,6 +282,14 @@ The fork extends upstream minirtc in these independent areas:
 | `src/transport/ice_transport.cpp` | Wave-6B wide-FEC SDP attribute emission/echo and process-wide negotiation flag. |
 | `src/qos/nack_requester.cc` | Wave-6B FEC-aware isolated-gap first-NACK hold-off with burst bypass. |
 | `src/qos/nack_requester.h` | Declarations for the above. |
+| `src/frame/raw_frame.h` | Wave-7 native-frame materialization `SetSize()` seal only after the CPU copy succeeds. |
+| `src/media/video/decode/wmf/d3d11_video_decoder.cpp` | Wave-7 logical size published exactly once after the copy and staging unmap complete. |
+| `src/media/video/decode/harmony/harmony_video_decoder.cpp` | Wave-7 `SetSize()` seal only after the I420→NV12 conversion succeeds. |
+| `src/pc/peer_connection.h` | Wave-7 anonymous `typedef struct` named `PeerConnectionParams` for C++20/MSVC conformance. |
+| `src/transport/ice_transport_controller.cpp` | Wave-7 video send-stage funnel counters, monotonic encoder-eligible watermark, 5 s zero-output stall WARN, teardown funnel emission. |
+| `src/transport/ice_transport_controller.h` | Declarations for the above. |
+| `src/transport/ice_transport.cpp` | Wave-7 transport role derived from `video_send_frames_in` rather than `frames_encoded`/stream configuration. |
+| `src/media/video/encode/wmf/wmf_video_encoder.cpp` | Wave-7 `Initialize()` HRESULT WARN in release plus atomic admission/not-initialized reject streak counters. |
 
 ## Added files
 
@@ -265,3 +317,5 @@ The fork extends upstream minirtc in these independent areas:
 | `tests/vt_crisp_refresh_quality_test.mm` | Wave-5B VideoToolbox crisp-refresh PSNR/latency verification on real Apple Silicon (HEVC and H.264). |
 | `tests/inline_decode_and_reassembly_test.mm` | Wave-6A hardware test: capacity contract, 420f BT.709 round-trip extremes unclamped (H.264 + HEVC), inline-decode classification matrix, recovery queued-decode. |
 | `tests/wide_fec_and_nack_test.cpp` | Wave-6B NEON wide-block codec stress, wire-level sustained-credit recovery, legacy rs-v1 bit-exactness, SDP fallback, keyframe-burst comparison, NACK timing contract. |
+| `tests/native_frame_materialization_test.cpp` | Wave-7 native-frame materialization seal-contract regression test. |
+| `tests/wmf_encode_synthetic_test.cpp` | Wave-7 synthetic NV12 frames driven through the real WMF encoder pipeline. |

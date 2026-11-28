@@ -49,7 +49,7 @@ typedef void (*MiniRtcOnNetStatusReport)(const char*, const size_t, MiniRtcTrave
 
 typedef void (*MiniRtcOnSignalMessage)(const char*, size_t, void*);
 
-typedef struct {
+typedef struct PeerConnectionParams {
   bool use_cfg_file;
   const char* cfg_path;
 

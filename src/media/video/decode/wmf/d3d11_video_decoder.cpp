@@ -278,7 +278,7 @@ class D3D11VideoDecoder::Impl {
       output.native = NativeVideoFrameRef(native->Descriptor());
       destination = native->YPlane();
       native->Release();
-      output.frame.SetSize(size);
+      // Size publishes once below, after the copy and Unmap complete.
     } else {
       output.frame = DecodedFrame(size, width_, height_);
       destination = output.frame.MutableBuffer();
@@ -294,6 +294,11 @@ class D3D11VideoDecoder::Impl {
                   source + (desc.Height + crop_y_ / 2 + y) * pitch + crop_x_,
                   width_);
     context_->Unmap(staging_.Get(), 0);
+    // Publish the logical size exactly once, only after the full copy has
+    // completed and the staging texture is unmapped. The capacity constructor
+    // leaves Size() at zero; sealing before completion could expose partial
+    // pixels, and sealing never would discard every frame.
+    output.frame.SetSize(size);
     color_.Normalize(destination, width_, height_);
     LONGLONG time = 0;
     hr = sample->GetSampleTime(&time);
