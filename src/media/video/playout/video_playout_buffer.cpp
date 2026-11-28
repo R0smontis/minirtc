@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace minirtc {
 
@@ -38,6 +39,15 @@ VideoPlayoutBuffer::VideoPlayoutBuffer()
     : VideoPlayoutBuffer([] {
         Config c;
         c.estimator = EstimatorFromEnv();
+        if (const char* v = std::getenv("MINIRTC_GAP_RESERVE")) {
+          c.absorb_recurring_gaps = std::strcmp(v, "0") != 0;
+        }
+        if (const char* v = std::getenv("MINIRTC_GAP_SLACK_MS")) {
+          char* end = nullptr;
+          const long parsed = std::strtol(v, &end, 10);
+          if (end != v && *end == '\0' && parsed >= 0 && parsed <= 32)
+            c.gap_slack_ms = static_cast<int>(parsed);
+        }
         // Tuning overrides for same-binary harness sweeps. These exist so the
         // wave-4D estimator constants can be measured against reality without
         // a rebuild per data point; production runs leave them unset.
@@ -56,8 +66,10 @@ VideoPlayoutBuffer::VideoPlayoutBuffer(const Config& config)
 void VideoPlayoutBuffer::Reset() {
   queue_.clear();
   anchor_valid_ = false;
-  anchor_rtp_ = 0;
+  rtp_elapsed_ticks_ = 0;
+  last_rtp_ = 0;
   anchor_local_ms_ = 0;
+  gap_reserve_ = {};
   drift_window_start_ms_ = 0;
   drift_window_min_offset_ms_ = 0;
   drift_window_valid_ = false;
@@ -69,7 +81,7 @@ void VideoPlayoutBuffer::Reset() {
 void VideoPlayoutBuffer::ResetEstimator() {
   window_head_ = 0;
   window_count_ = 0;
-  window_live_count_ = 0;
+  window_min_offset_ms_ = 0;
   last_frame_ms_ = -1;
   last_decay_ms_ = -1;
   recent_offsets_.fill(0);
@@ -114,13 +126,15 @@ int VideoPlayoutBuffer::WindowP95Ms(int64_t now_ms) {
   // microsecond, and none of it ever touches the heap.
   std::array<int32_t, kWindowCapacity> values;
   size_t live = 0;
+  int32_t min_offset = std::numeric_limits<int32_t>::max();
   for (size_t i = 0; i < window_count_; ++i) {
     const ArrivalSample& s = window_samples_[i];
     if (now_ms - s.time_ms <= config_.window_ms) {
       values[live++] = s.offset_ms;
+      min_offset = std::min(min_offset, s.offset_ms);
     }
   }
-  window_live_count_ = static_cast<int>(live);
+  window_min_offset_ms_ = live ? min_offset : 0;
   if (static_cast<int>(live) < config_.min_samples) {
     return -1;  // warmup: not enough evidence to trust a percentile
   }
@@ -204,8 +218,8 @@ void VideoPlayoutBuffer::UpdateTargetWindow(int64_t now_ms) {
   // session.
   const bool ewma_quiet =
       smoothed_jitter_ms_ < config_.zero_jitter_threshold_ms;
-  const bool window_quiet =
-      p95 >= 0 && p95 < config_.zero_jitter_threshold_ms;
+  const bool window_quiet = p95 >= 0 &&
+      p95 - window_min_offset_ms_ < config_.zero_jitter_threshold_ms;
   if ((p95 < 0 && ewma_quiet) || (window_quiet && ewma_quiet)) {
     target_delay_ms_ = 0;
     last_decay_ms_ = now_ms;
@@ -231,9 +245,10 @@ void VideoPlayoutBuffer::UpdateTargetWindow(int64_t now_ms) {
   // frames on insufficient evidence.
   int desired = 0;
   if (p95 >= 0) {
-    const int floor_ms = std::max(p95, recent_max_offset_ms_);
+    const int spread_ms = std::max(p95, recent_max_offset_ms_) -
+                          window_min_offset_ms_;
     desired = std::min(config_.max_target_ms,
-                       static_cast<int>(config_.jitter_k * floor_ms + 0.5));
+                       static_cast<int>(config_.jitter_k * spread_ms + 0.5));
     // Minimum useful protection: a target below 4 ms cannot smooth anything
     // at video frame cadences (a quarter of a 60 fps frame period) yet costs
     // its full value in added latency on every frame. Sub-threshold jitter
@@ -299,37 +314,19 @@ void VideoPlayoutBuffer::Insert(uint32_t rtp_timestamp, bool is_keyframe,
   // a frame that the network delayed still has an expected_arrival anchored
   // to the fast envelope — so its playout time is NOT pushed back by the
   // jitter, which is exactly the de-jittering behaviour required.
-  const int64_t expected_arrival_ms =
-      anchor_local_ms_ + RtpDeltaMs(rtp_timestamp, anchor_rtp_);
-  const int64_t playout_time_ms = expected_arrival_ms + target_delay_ms_;
+  const int64_t expected_arrival_ms = anchor_local_ms_ + RtpElapsedMs();
+  const int64_t playout_time_ms = expected_arrival_ms + TargetDelayMs();
 
   QueuedFrame entry;
-  entry.rtp_timestamp = rtp_timestamp;
   entry.is_keyframe = is_keyframe;
   entry.playout_time_ms = playout_time_ms;
   entry.frame = std::move(frame);
 
-  // Frames complete in RTP order from the assembly layer, so appending keeps
-  // the queue ordered. A frame that completes out of order (a late keyframe
-  // landing after deltas) is inserted by playout time to preserve release
-  // order; the common case is a pure append.
-  if (queue_.empty() ||
-      queue_.back().playout_time_ms <= entry.playout_time_ms) {
-    queue_.push_back(std::move(entry));
-  } else {
-    auto it = queue_.end();
-    while (it != queue_.begin() &&
-           std::prev(it)->playout_time_ms > entry.playout_time_ms) {
-      --it;
-    }
-    queue_.insert(it, std::move(entry));
-  }
+  // Assembly already delivers frames in decode order. A lower jitter target
+  // or a shifted anchor can give a newer frame an earlier deadline; it must
+  // still wait for its queued decode parents rather than overtaking them.
+  queue_.push_back(std::move(entry));
 
-  // A frame that is already late when it completes must not wait longer —
-  // holding it would only add latency on top of the jitter already suffered.
-  // Pump() releases it on the caller's next invocation; nothing more is needed
-  // here because ReleaseHead accounts it as on-time/late by deadline.
-  //
   // Re-evaluate superseded deltas on every insert: when a newer keyframe lands
   // behind leading deltas they become useless regardless of whether anything
   // has been released yet, and dropping them promptly keeps the backlog (and
@@ -337,31 +334,69 @@ void VideoPlayoutBuffer::Insert(uint32_t rtp_timestamp, bool is_keyframe,
   DiscardSupersededDeltas();
 }
 
+void VideoPlayoutBuffer::ObserveDeliveryInterval(int32_t source_ticks,
+                                                 int64_t completion_ms) {
+  auto& reserve = gap_reserve_;
+  if (completion_ms <= reserve.last_completion_ms) return;
+  constexpr int kTicksPerMs = kRtpClockHz / 1000;
+  const int source_ms = (source_ticks + kTicksPerMs / 2) / kTicksPerMs;
+  const int64_t excess_ms = completion_ms - reserve.last_completion_ms - source_ms;
+  reserve.last_completion_ms = completion_ms;
+  constexpr int kHoldMs = 1500;
+  if (reserve.last_gap_ms >= 0 && completion_ms - reserve.last_gap_ms > kHoldMs) {
+    reserve.goal_ms = 0;
+    reserve.last_gap_ms = -1;
+  }
+  // Only count separate interruptions in an active (at least 24 fps) stream.
+  // Several late frames released by a single repair count as one event.
+  if (source_ms > 0 && source_ms <= 42 && excess_ms >= 48 &&
+      (reserve.last_gap_ms < 0 || completion_ms - reserve.last_gap_ms >= 160)) {
+    const int observed = static_cast<int>(std::clamp<int64_t>(
+        excess_ms + 4 - config_.gap_slack_ms, 0, config_.max_target_ms));
+    if (reserve.last_gap_ms >= 0) {
+      // Let a large outlier age out even if smaller outages keep recurring.
+      reserve.goal_ms = std::max(reserve.last_excess_ms, observed);
+    }
+    reserve.last_excess_ms = observed;
+    reserve.last_gap_ms = completion_ms;
+  }
+  // Shift deadlines by a fraction of a frame to build or drain the reserve
+  // without producing a new pause or dumping queued frames in a burst.
+  const int step = std::clamp(source_ms / 4, 1, 4);
+  reserve.delay_ms += std::clamp(reserve.goal_ms - reserve.delay_ms, -step, step);
+}
+
 int64_t VideoPlayoutBuffer::UpdateAnchor(uint32_t rtp,
                                          int64_t completion_local_ms) {
   if (!anchor_valid_) {
-    anchor_rtp_ = rtp;
+    rtp_elapsed_ticks_ = 0;
+    last_rtp_ = rtp;
     anchor_local_ms_ = completion_local_ms;
+    gap_reserve_.last_completion_ms = completion_local_ms;
     anchor_valid_ = true;
     drift_window_valid_ = false;
     return 0;
   }
 
-  const int64_t rtp_gap_ms = RtpDeltaMs(rtp, anchor_rtp_);
-
-  // Static pause / discontinuity: the RTP clock advanced far more than the
-  // local elapsed time implies the source stopped (a window drag pause, a
-  // scene freeze, or a stream restart). The old baseline is meaningless —
-  // re-anchor on the resuming frame.
-  if (rtp_gap_ms > kStaticPauseThresholdMs) {
-    anchor_rtp_ = rtp;
+  // Compare adjacent frames, not the age of the minimum-arrival anchor.
+  // Continuous motion must not rebase to an arbitrary arrival every second.
+  const int32_t delta_ticks = static_cast<int32_t>(rtp - last_rtp_);
+  last_rtp_ = rtp;
+  if (delta_ticks < 0 || delta_ticks > kStaticPauseThresholdTicks) {
+    rtp_elapsed_ticks_ = 0;
     anchor_local_ms_ = completion_local_ms;
+    gap_reserve_ = {};
+    gap_reserve_.last_completion_ms = completion_local_ms;
     drift_window_valid_ = false;
     ++stats_.anchor_resets;
     return 0;
   }
 
-  const int64_t expected_arrival_ms = anchor_local_ms_ + rtp_gap_ms;
+  if (config_.absorb_recurring_gaps) {
+    ObserveDeliveryInterval(delta_ticks, completion_local_ms);
+  }
+  rtp_elapsed_ticks_ += delta_ticks;
+  const int64_t expected_arrival_ms = anchor_local_ms_ + RtpElapsedMs();
   const int64_t arrival_offset_ms = completion_local_ms - expected_arrival_ms;
 
   if (arrival_offset_ms < 0) {
@@ -371,9 +406,8 @@ int64_t VideoPlayoutBuffer::UpdateAnchor(uint32_t rtp,
     // expected_arrival honest — without it the anchor would sit above the true
     // fastest path and every frame would look artificially late.
     //
-    // Move the anchor forward in RTP space to this frame and pin its local
-    // time to completion, i.e. re-baseline so this frame's offset becomes 0.
-    anchor_rtp_ = rtp;
+    // Restart the unwrapped clock at the earliest observed arrival.
+    rtp_elapsed_ticks_ = 0;
     anchor_local_ms_ = completion_local_ms;
     ++stats_.anchor_pull_downs;
     drift_window_valid_ = false;
@@ -420,23 +454,12 @@ VideoPlayoutBuffer::QueuedFrame* VideoPlayoutBuffer::HeadDue(int64_t now_ms) {
   if (now_ms >= head.playout_time_ms) {
     return &head;
   }
-  // Backlog acceleration. In steady state the buffer holds at most one or two
-  // frames — one being de-jittered while the next assembles. A deeper backlog
-  // means frames are arriving (completing) faster than the target-delayed
-  // schedule drains them, which happens after a burst or stall, or when the
-  // target is miscalibrated high. Latency then dominates jitter protection:
-  // every extra frame queued is another frame-period of added end-to-end
-  // delay. Decoding faster is always safe — a frame decoded early merely waits
-  // in the decoder's input — so under a deep backlog the head is released
-  // ahead of its deadline, shrinking the effective target toward zero until
-  // the backlog drains. The threshold is deliberately small: a shallow backlog
-  // of one or two frames is normal de-jittering, not a backlog, and must NOT
-  // be accelerated or the cushion collapses. The P-frame dependency rule is
-  // preserved because acceleration only moves release earlier in time, never
-  // reorders or drops a decode parent: frames are stored and released in RTP
-  // order head-first, so the head is always the earliest frame and releasing
-  // it can never orphan a later frame's chain.
-  if (queue_.size() > kAccelerateBacklogDepth) {
+  // Frames spanning the learned outage are intentional protection. Beyond
+  // that time span (or the hard count bound), drain in decode order.
+  constexpr size_t kMaxProtectedFrames = 32;
+  if (queue_.size() > kAccelerateBacklogDepth &&
+      (gap_reserve_.delay_ms == 0 || queue_.size() > kMaxProtectedFrames ||
+       queue_.back().playout_time_ms - head.playout_time_ms > gap_reserve_.delay_ms)) {
     ++stats_.released_accelerated;
     return &head;
   }

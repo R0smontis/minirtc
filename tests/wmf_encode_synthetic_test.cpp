@@ -1,10 +1,9 @@
 // Offline synthetic exerciser for the real Windows Media Foundation hardware
 // encode path. Windows-only; nothing else compiles this file.
 //
-// Generated changing NV12 frames are produced by the production
-// NativeNv12FramePool, filled in place, and routed through the real
-// native-frame materialization path before Encode — the exact hand-off the
-// Wave-6 host run exercised, so the bench cannot mask a regression in it.
+// Feed retained CPU NV12 capture frames and packed byte inputs to the real
+// encoder. Releasing the producer's reference before Encode exercises the
+// capture-queue ownership boundary used by the Windows host.
 // No capture device and no network are involved.
 //
 // Verified per codec (H.264 and H.265) and per resolution:
@@ -78,10 +77,7 @@ struct SizeStats {
   int correct_dimensions = 0;
 };
 
-// Encode `count` changing frames through the real WMF encoder, each routed
-// through the native-frame materialization path (the shape the Windows host
-// encode queue uses, since WMF consumes no GPU-native input). Returns false
-// immediately when the encoder rejects a frame.
+// Exercise packed and native input at each size and codec.
 bool EncodeSequence(WmfVideoEncoder& encoder,
                     const std::shared_ptr<NativeNv12FramePool>& pool,
                     uint32_t width, uint32_t height, unsigned count,
@@ -97,7 +93,7 @@ bool EncodeSequence(WmfVideoEncoder& encoder,
     RawFrame frame(*native->Descriptor());
     native->Release();
     frame.SetCapturedTimestamp(1000000 + sequence * 16666);
-    if (!frame.MaterializeNativeFrame()) {
+    if (sequence == 0 && !frame.MaterializeNativeFrame()) {
       std::printf("FAIL: materialization failed at %ux%u seq %u\n", width,
                   height, sequence);
       ++failures;
@@ -166,6 +162,7 @@ int RunCodec(VideoCodecType codec, const char* label) {
     CHECK(stats.bytes > 0);
     CHECK(stats.nalu_frames == stats.frames);
     CHECK(stats.correct_dimensions == stats.frames);
+    CHECK(encoder.GetEncoderName() == name);
     std::printf("%s %ux%u: frames=%d keyframes=%d bytes=%zu nalu=%d dims=%d "
                 "encoder='%s'\n", label, width, height, stats.frames,
                 stats.keyframes, stats.bytes, stats.nalu_frames,

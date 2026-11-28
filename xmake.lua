@@ -440,6 +440,16 @@ target("video_playout_buffer_test")
     add_includedirs("src/media/video/playout", "src/frame", "src/common",
         "src/api")
 
+target("video_keyframe_recovery_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/video_keyframe_recovery_test.cpp")
+    add_deps("minirtc")
+    add_packages("spdlog")
+    add_includedirs("src/api", "src/common", "src/log", "src/thread", "src/statistics",
+        "src/rtp/rtp_packet", "src/rtcp", "src/rtcp/rtcp_packet", "src/rtcp/rtp_feedback",
+        "src/transport/channel", "src/qos", "src/fec", "src/frame", "src/media/video/playout")
+
 -- Wave-5A data-channel transport benchmark: RingBuffer MPMC stress plus a
 -- loopback latency/loss harness wiring DataChannelSend to DataChannelReceive
 -- over an in-process simulated link. Links the static minirtc library so
@@ -550,8 +560,7 @@ target("native_frame_materialization_test")
     end
 
 -- Windows-only offline exerciser for the real Media Foundation hardware
--- encode path. Feeds generated changing NV12 through the same native-frame
--- materialization shape the DXGI capture path uses, encodes through the real
+-- encode path. Feeds packed and retained CPU NV12 into the real
 -- WmfVideoEncoder (H.264 and H.265), and verifies parseable Annex-B output at
 -- 640x360 and at the exact Wave-6 host resolution class 2560x1440. No capture
 -- device, no network; every step is deadline-bounded inside the production

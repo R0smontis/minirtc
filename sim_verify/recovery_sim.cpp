@@ -401,7 +401,7 @@ struct Sim {
           last_complete_ts && !webrtc::AheadOf(f.rtp_ts, *last_complete_ts);
 
       bool newer_key = false;
-      if ((awaiting_keyframe || f.recovery_escalated) && !(f.is_complete && f.keyframe)) {
+      if ((!f.is_complete || has_blocking || awaiting_keyframe) && !(f.is_complete && f.keyframe)) {
         for (auto ki = std::next(it); ki != frames.end(); ++ki) {
           FrameState& kf = ki->second;
           if (fir_forced_key.count(kf.rtp_ts)) kf.keyframe = true;
@@ -424,7 +424,7 @@ struct Sim {
         frames.erase(it);
         continue;
       } else if (f.is_complete &&
-                 (!has_blocking || (awaiting_keyframe && f.keyframe)) &&
+                 (!has_blocking || f.keyframe) &&
                  (f.keyframe || frame_age <= kMaxFrameAssemblyMs)) {
         int64_t stall = now - f.completion_ms;
         res.total_stall_ms += stall;
@@ -443,6 +443,7 @@ struct Sim {
           }
         }
         last_delivery_ms = now;
+        if (f.keyframe) nack.ClearUpTo(f.last_seq);
         if (f.keyframe) { res.keyframe_delivered++; awaiting_keyframe = false; }
         else res.useful_frames++;
         last_complete_ts = f.rtp_ts;

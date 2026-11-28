@@ -3,6 +3,8 @@
 #include <cstring>
 #include <limits>
 
+#include "minirtc.h"
+
 namespace minirtc::wmf {
 
 CodecThread::CodecThread() {
@@ -39,9 +41,10 @@ CodecThread::~CodecThread() {
 }
 
 HRESULT CreateSample(const uint8_t* data, size_t size, LONGLONG time,
-                     LONGLONG duration, ComPtr<IMFSample>& sample) {
+                     LONGLONG duration, ComPtr<IMFSample>& sample,
+                     const MiniRtcNativeVideoFrame* native_nv12) {
   sample.Reset();
-  if (!data || !size || size > std::numeric_limits<DWORD>::max())
+  if ((!data && !native_nv12) || !size || size > std::numeric_limits<DWORD>::max())
     return E_INVALIDARG;
   ComPtr<IMFMediaBuffer> buffer;
   HRESULT hr = MFCreateMemoryBuffer(static_cast<DWORD>(size), &buffer);
@@ -49,8 +52,17 @@ HRESULT CreateSample(const uint8_t* data, size_t size, LONGLONG time,
   BYTE* destination = nullptr;
   hr = buffer->Lock(&destination, nullptr, nullptr);
   if (FAILED(hr)) return hr;
-  std::memcpy(destination, data, size);
-  buffer->Unlock();
+  // Write straight into MF-owned storage. The transform may keep that storage
+  // after ProcessInput returns, independently of the capture pool's lifetime.
+  if (native_nv12) {
+    hr = native_nv12->copy_to_nv12(native_nv12->owner, destination, size) == 0
+             ? S_OK : E_FAIL;
+  } else {
+    std::memcpy(destination, data, size);
+  }
+  const HRESULT unlock_hr = buffer->Unlock();
+  if (FAILED(hr)) return hr;
+  if (FAILED(unlock_hr)) return unlock_hr;
   hr = buffer->SetCurrentLength(static_cast<DWORD>(size));
   if (FAILED(hr)) return hr;
   hr = MFCreateSample(&sample);

@@ -562,7 +562,7 @@ class WmfVideoEncoder::Impl {
   }
 
   HRESULT EncodeHardware(const RawFrame& raw,
-                         std::vector<EncodedFrame>& frames) {
+                         size_t input_size, std::vector<EncodedFrame>& frames) {
     if (raw.Width() != static_cast<uint32_t>(config_.init_width) ||
         raw.Height() != static_cast<uint32_t>(config_.init_height) ||
         reconfigure_) {
@@ -581,10 +581,8 @@ class WmfVideoEncoder::Impl {
     ComPtr<IMFSample> input;
     const auto timing = sample_clock_.Next(
         raw.CapturedTimestamp(), clock_->CurrentTimeUs(), input_frame_rate_);
-    size_t input_size = 0;
-    GetNv12FrameSize(raw.Width(), raw.Height(), &input_size);
     HRESULT hr = wmf::CreateSample(raw.Buffer(), input_size, timing.time_100ns,
-                                   timing.duration_100ns, input);
+                                   timing.duration_100ns, input, raw.NativeFrame());
     if (FAILED(hr)) return hr;
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -735,7 +733,11 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
   size_t size = 0;
   const bool size_valid =
       GetNv12FrameSize(raw.Width(), raw.Height(), &size);
-  if (!raw.Buffer() || raw.Width() > 8192 || raw.Height() > 8192 ||
+  const auto* native = raw.NativeFrame();
+  const bool valid_input = native ? SupportsNativeFrameInput(native->type) &&
+                                        native->width == raw.Width() && native->height == raw.Height()
+                                  : raw.Buffer() != nullptr;
+  if (!valid_input || raw.Width() > 8192 || raw.Height() > 8192 ||
       !size_valid || raw.Size() < size) {
     // This guard runs on the caller thread outside worker_.Call; the streak
     // counter is atomic. Log the first reject, then every 300th consecutive
@@ -764,7 +766,7 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
     }
     impl_->not_initialized_reject_streak.store(0, std::memory_order_relaxed);
     if (!impl_->fallback_) {
-      const HRESULT hr = impl_->EncodeHardware(raw, frames);
+      const HRESULT hr = impl_->EncodeHardware(raw, size, frames);
       if (SUCCEEDED(hr)) return 0;
       if (impl_->hevc_) {
         LOG_WARN("Media Foundation HEVC encoding failed (0x{:08x})",
@@ -785,10 +787,14 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
       }
       impl_->fallback_->SetTargetFrameRate(impl_->input_frame_rate_);
     }
-    return impl_->fallback_->Encode(raw, [&](const EncodedFrame& frame) {
+    const auto collect = [&](const EncodedFrame& frame) {
       frames.push_back(frame);
       return 0;
-    });
+    };
+    if (!native) return impl_->fallback_->Encode(raw, collect);
+    RawFrame packed(raw);
+    if (!packed.MaterializeNativeFrame()) return -1;
+    return impl_->fallback_->Encode(packed, collect);
   });
   for (const auto& frame : frames)
     if (callback) callback(frame);

@@ -21,6 +21,9 @@ class WmfVideoEncoder final : public MediaCodec {
   int Init(const MediaCodecConfig& config) override;
   int Encode(const RawFrame& frame,
              std::function<int(const EncodedFrame&)> callback) override;
+  bool SupportsNativeFrameInput(MiniRtcNativeVideoFrameType type) const override {
+    return type == MiniRtcNativeVideoFrameCpuNv12;
+  }
   int ForceIdr() override;
   int SetTargetBitrate(int bitrate) override;
   int SetTargetFrameRate(int frame_rate) override;

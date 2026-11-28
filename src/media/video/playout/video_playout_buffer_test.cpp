@@ -130,6 +130,26 @@ void TestEwmaJitterSmoothing() {
   CHECK(buf.BufferedCount() == 0);
 }
 
+// A lower target must not submit a dependent frame before its queued parent.
+void TestTargetDecreasePreservesDecodeOrder() {
+  VideoPlayoutBuffer buf(EwmaConfig());
+  auto first = MakeFrame();
+  first->SetCapturedTimestamp(100'000);
+  buf.SetSmoothedJitterMs(40.0);
+  buf.Insert(MsToRtp(100), false, 100, std::move(first), 100);
+
+  buf.SetSmoothedJitterMs(0.0);
+  buf.Insert(MsToRtp(116), false, 116, MakeFrame(), 116);
+  CHECK(PumpAll(buf, 116) == 0);
+  CHECK(buf.MsUntilNextPlayout(116) == 44);
+
+  int released = 0;
+  buf.Pump(160, [&](std::unique_ptr<ReceivedFrame> frame) {
+    if (released++ == 0) CHECK(frame->CapturedTimestamp() == 100'000);
+  });
+  CHECK(released == 2);
+}
+
 // --- Burst de-bursting: a burst of frames completing together must be spread
 // across their scheduled playout times, not dumped at once. ---
 void TestBurstDeBursting() {
@@ -229,6 +249,26 @@ void TestStaticPauseAnchorReset() {
   CHECK(total == 1);
 }
 
+void TestContinuousStreamDoesNotRebaseOnDelayedFrame() {
+  VideoPlayoutBuffer buf(EwmaConfig());
+  buf.SetSmoothedJitterMs(8.0);  // 12 ms target
+  for (int64_t t = 0; t <= 1000; t += 20) {
+    buf.Insert(MsToRtp(t), t == 0, t, MakeFrame(), t);
+    CHECK(PumpAll(buf, t + 12) == 1);
+  }
+
+  // The next frame assembled 30 ms late. Decoder admission unblocks only
+  // after the following frame assembled too; neither arrival resets the
+  // baseline or adds a fresh delay to the already overdue frame.
+  buf.Insert(MsToRtp(1020), false, 1050, MakeFrame(), 1051);
+  CHECK(PumpAll(buf, 1051) == 1);
+  buf.Insert(MsToRtp(1040), false, 1051, MakeFrame(), 1051);
+  CHECK(PumpAll(buf, 1051) == 0);
+  CHECK(buf.MsUntilNextPlayout(1051) == 1);
+  CHECK(PumpAll(buf, 1052) == 1);
+  CHECK(buf.GetStats().anchor_resets == 0);
+}
+
 // --- 32-bit RTP wrap: timestamps near the wrap boundary compute correct
 // signed deltas and release in order. ---
 void TestRtpWrap() {
@@ -245,6 +285,21 @@ void TestRtpWrap() {
   const int released = PumpAll(buf, 16);
   CHECK(released == 1);
   CHECK(buf.GetStats().anchor_resets == 0);
+}
+
+void TestLongStreamRetainsPlayoutDelay() {
+  VideoPlayoutBuffer buf(EwmaConfig());
+  buf.SetSmoothedJitterMs(8.0);  // 12 ms target
+  // Virtual time crosses the signed half range and then a full 90 kHz wrap.
+  // A wrapped anchor-relative delta would release a frame before its deadline.
+  for (int64_t t = 0; t <= 48'000'000; t += 1000) {
+    buf.Insert(MsToRtp(t), t == 0, t, MakeFrame(), t);
+    if (buf.MsUntilNextPlayout(t) != 12) {
+      CHECK(buf.MsUntilNextPlayout(t) == 12);
+      return;
+    }
+    CHECK(PumpAll(buf, t + 12) == 1);
+  }
 }
 
 // --- MsUntilNextPlayout: reports the correct deadline for wake scheduling. ---
@@ -516,18 +571,53 @@ void TestWindowSchedulingIntegration() {
   CHECK(total == 1);
 }
 
+void TestRecurringDeliveryGaps() {
+  VideoPlayoutBuffer buf(EwmaConfig());
+  int64_t next_capture = 0;
+  int64_t last_release = -1;
+  int64_t worst_gap = 0;
+  int released = 0;
+  for (int64_t now = 0; now < 9000; ++now) {
+    // A 62.5 fps source runs through outages every 512 ms. Shorter outages
+    // in the second phase should also reduce the capture-to-release delay.
+    const int outage_ms = now < 4096 ? 96 : 64;
+    const bool link_paused = now >= 512 && now < 6144 && now % 512 < outage_ms;
+    while (!link_paused && next_capture <= now) {
+      auto frame = MakeFrame();
+      frame->SetCapturedTimestamp(next_capture * 1000);
+      buf.Insert(MsToRtp(next_capture), next_capture == 0, now, std::move(frame), now);
+      next_capture += 16;
+    }
+    buf.Pump(now, [&](std::unique_ptr<ReceivedFrame> frame) {
+      CHECK(frame->CapturedTimestamp() == released * 16'000);
+      if (now >= 2048 && now < 4096) worst_gap = std::max(worst_gap, now - last_release);
+      if (now >= 5500 && now < 6144) CHECK(now - frame->CapturedTimestamp() / 1000 <= 80);
+      last_release = now;
+      ++released;
+    });
+    if (now == 1000) CHECK(buf.TargetDelayMs() == 0);  // a single outage
+  }
+  CHECK(worst_gap > 0 && worst_gap <= 32);
+  CHECK(buf.TargetDelayMs() == 0);
+  CHECK(released * 16 == next_capture);
+}
+
 }  // namespace
 
 int main() {
   // Legacy EWMA control arm.
   TestEwmaZeroJitterPassthrough();
   TestEwmaJitterSmoothing();
+  TestTargetDecreasePreservesDecodeOrder();
   TestBurstDeBursting();
   TestLateFrameImmediateRelease();
   TestPFrameChainPreservation();
   TestKeyframeFastForward();
   TestStaticPauseAnchorReset();
+  TestContinuousStreamDoesNotRebaseOnDelayedFrame();
   TestRtpWrap();
+  TestLongStreamRetainsPlayoutDelay();
+  TestRecurringDeliveryGaps();
   TestDeadlineReporting();
 
   // Windowed percentile estimator (wave-4D default arm).

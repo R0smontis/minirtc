@@ -10,6 +10,7 @@
 #ifndef _VIDEO_PLAYOUT_BUFFER_H_
 #define _VIDEO_PLAYOUT_BUFFER_H_
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <deque>
@@ -61,11 +62,10 @@ class ReceivedFrame;
 // arrival timeline and asks "when would this frame have been presented if the
 // network had zero jitter?":
 //
-//   anchor: a (rtp_timestamp, local_ms) pair pinned at a frame's completion.
-//   expected_arrival_ms(rtp) = anchor_local_ms + RtpDeltaMs(rtp, anchor_rtp)
-//     — the local time this frame *should* have completed, had the stream
-//     arrived with no jitter. RtpDeltaMs converts the 90 kHz RTP timestamp
-//     difference to milliseconds with 32-bit wrap safety.
+//   expected_arrival_ms(rtp) = anchor_local_ms + elapsed_rtp_ms
+//     — the local completion time on a jitter-free path. The clock adds
+//     adjacent RTP deltas before converting ticks to milliseconds, preserving
+//     fractional frames and the timeline through 32-bit timestamp wraps.
 //   arrival_offset_ms = completion_local_ms - expected_arrival_ms(rtp)
 //     — positive when this frame arrived late, negative when early.
 //
@@ -74,9 +74,8 @@ class ReceivedFrame;
 // anchor, so the anchor is pulled down immediately to re-baseline on the
 // earliest observed arrival. Over a sliding window the anchor is nudged back
 // up smoothly only to follow genuine clock drift or a step-up in RTT, never
-// in response to a single jittered packet. On a static pause (the source
-// stops producing frames, so the RTP clock stops advancing relative to local
-// time) or a discontinuity, the anchor resets to the resuming frame.
+// in response to a single jittered packet. A long RTP gap between adjacent
+// frames re-anchors on the resuming frame; anchor age alone does not.
 //
 // Each frame's playout instant is then:
 //
@@ -99,10 +98,8 @@ class ReceivedFrame;
 // completing frame's arrival_offset_ms, which UpdateAnchor already computes
 // as a byproduct of anchor maintenance. Positive offsets (late frames) are
 // pushed into a fixed-size ring covering the last window_ms; the observed
-// jitter is the p95 of the live samples, so a single outlier can never
-// dominate, the estimate never collapses inside a 2 s quiet gap, and the
-// numbers have a direct physical meaning: the queuing-plus-jitter delay the
-// late 5% of frames actually suffered. The target then applies asymmetric
+// jitter is the live p95 minus the minimum. A constant change in path delay
+// contributes no spread. The target then applies asymmetric
 // smoothing — fast attack (jitter spikes raise the target within a few
 // frames) and slow decay (the target steps down by at most decay_step_ms
 // per decay_interval_ms once jitter subsides).
@@ -117,7 +114,7 @@ class ReceivedFrame;
 // other value (or unset) keeps the legacy default.
 //
 // Zero-jitter passthrough. When the observed jitter is negligible (< 2 ms) —
-// in window mode, BOTH the windowed p95 and the RFC 3550 EWMA — the target
+// in window mode, BOTH the windowed spread and the RFC 3550 EWMA — the target
 // delay converges to exactly zero and frames release on completion with no
 // added latency: the LAN path is measurably unaffected.
 //
@@ -145,6 +142,10 @@ class VideoPlayoutBuffer {
     // MINIRTC_PLAYOUT_ESTIMATOR=window rather than as a silent behaviour
     // change. Explicitly-constructed Configs still choose freely.
     Estimator estimator = Estimator::kEwma;
+    bool absorb_recurring_gaps = true;
+    // Amount of a recurring interruption which may remain visible instead
+    // of delaying every input response by the full outage duration.
+    int gap_slack_ms = 16;
     // Multiplier applied to the observed jitter estimate (ms) to obtain the
     // target delay. The window estimator's observed quantity — the frame
     // completion arrival offset — is inherently max-biased: a frame completes
@@ -163,7 +164,7 @@ class VideoPlayoutBuffer {
     int max_target_ms = 120;
     // Below this observed jitter (ms) the target is exactly zero — the
     // zero-jitter passthrough that keeps the LAN path latency-neutral. In
-    // window mode BOTH the windowed p95 and the RFC 3550 EWMA must sit below
+    // window mode BOTH the windowed spread and the RFC 3550 EWMA must sit below
     // it, so a single jittered frame can never silently defeat the LAN gate
     // nor can a quiet EWMA window defeat genuine frame-level jitter.
     double zero_jitter_threshold_ms = 2.0;
@@ -220,10 +221,9 @@ class VideoPlayoutBuffer {
   VideoPlayoutBuffer(const VideoPlayoutBuffer&) = delete;
   VideoPlayoutBuffer& operator=(const VideoPlayoutBuffer&) = delete;
 
-  // Offer one completed frame. rtp_timestamp is the frame's 90 kHz RTP
-  // timestamp; is_keyframe marks an independently decodable frame;
-  // completion_local_ms is the local monotonic time the frame finished
-  // assembling. now_ms is the injected current time in the same clock domain.
+  // Offer one completed frame in assembly (RTP/decode) order. is_keyframe
+  // marks an independently decodable frame. completion_local_ms and now_ms
+  // are in the same local monotonic clock domain.
   //
   // The frame is either queued for scheduled release or — when already late —
   // returned immediately through the out-parameter-free path: the caller
@@ -265,7 +265,9 @@ class VideoPlayoutBuffer {
 
   // Current target delay derived from the smoothed jitter. Exposed for the
   // video_target_delay_ms network stat and for tests.
-  int TargetDelayMs() const { return target_delay_ms_; }
+  int TargetDelayMs() const {
+    return std::max(target_delay_ms_, gap_reserve_.delay_ms);
+  }
 
   bool Active() const { return anchor_valid_; }
 
@@ -275,7 +277,6 @@ class VideoPlayoutBuffer {
 
  private:
   struct QueuedFrame {
-    uint32_t rtp_timestamp = 0;
     bool is_keyframe = false;
     int64_t playout_time_ms = 0;
     std::unique_ptr<ReceivedFrame> frame;
@@ -283,9 +284,8 @@ class VideoPlayoutBuffer {
 
   // 90 kHz RTP clock.
   static constexpr int kRtpClockHz = 90000;
-  // RTP-timestamp gap (ms) beyond which the stream is treated as statically
-  // paused or discontinuous and the anchor resets on the next frame.
-  static constexpr int kStaticPauseThresholdMs = 1000;
+  // A gap longer than one second starts a new playout timeline.
+  static constexpr int kStaticPauseThresholdTicks = kRtpClockHz;
   // Sliding window over which the minimum arrival offset is tracked before
   // the anchor is allowed to drift back up.
   static constexpr int64_t kDriftWindowMs = 2000;
@@ -301,15 +301,14 @@ class VideoPlayoutBuffer {
   // HeadDue. 3 frames at 60 fps is ~50 ms of backed-up latency.
   static constexpr size_t kAccelerateBacklogDepth = 3;
 
-  // Signed difference of two RTP timestamps (b - a) in milliseconds, correct
-  // across 32-bit wrap. Positive when b is later than a.
-  static int64_t RtpDeltaMs(uint32_t b, uint32_t a) {
-    // uint32 subtraction wraps naturally; reinterpreting as int32 yields the
-    // signed delta in the range [-2^31, 2^31), which is correct for any gap
-    // under ~6.6 hours at 90 kHz.
-    const int32_t delta_ticks = static_cast<int32_t>(b - a);
-    return static_cast<int64_t>(delta_ticks) * 1000 / kRtpClockHz;
+  int64_t RtpElapsedMs() const {
+    return rtp_elapsed_ticks_ / (kRtpClockHz / 1000);
   }
+
+  // A recurring pause in delivery while the sender keeps capturing requires
+  // enough queued video to cover the missing time. A single pause or a
+  // source that stopped producing frames must not increase steady latency.
+  void ObserveDeliveryInterval(int32_t source_ticks, int64_t completion_ms);
 
   // The head frame if its playout instant has arrived (or it must be released
   // now under the acceleration policy), else nullptr.
@@ -369,8 +368,16 @@ class VideoPlayoutBuffer {
 
   // RTP-anchored minimum-arrival baseline.
   bool anchor_valid_ = false;
-  uint32_t anchor_rtp_ = 0;
+  int64_t rtp_elapsed_ticks_ = 0;
+  uint32_t last_rtp_ = 0;
   int64_t anchor_local_ms_ = 0;
+  struct {
+    int64_t last_completion_ms = -1;
+    int64_t last_gap_ms = -1;
+    int last_excess_ms = 0;
+    int goal_ms = 0;
+    int delay_ms = 0;
+  } gap_reserve_;
   // Sliding-window tracking for smooth upward drift.
   int64_t drift_window_start_ms_ = 0;
   int64_t drift_window_min_offset_ms_ = 0;
@@ -403,8 +410,8 @@ class VideoPlayoutBuffer {
   // Last time the slow-decay step was applied, so decay is rate-limited
   // rather than per-frame.
   int64_t last_decay_ms_ = -1;
-  // Number of unexpired samples as of the last WindowP95Ms evaluation.
-  int window_live_count_ = 0;
+  // Minimum live offset: a steady path delay must not count as jitter.
+  int32_t window_min_offset_ms_ = 0;
   // Fast-attack horizon: the last few frames' positive arrival offsets in a
   // tiny fixed ring. The percentile is the steady-state floor but inherently
   // slow to rise when the window is full of clean samples; this horizon is

@@ -26,8 +26,22 @@ The fork extends upstream minirtc in these independent areas:
 - **Adaptive video playout (jitter) buffer (D4)** — an RTP-anchored minimum-arrival
   scheduler on the video receive path that re-times completed-frame delivery to absorb
   network jitter instead of displaying it as frozen-and-bursting video. Zero-jitter
-  links converge to zero added delay; P-frame chains are never orphaned and superseded
-  deltas drop only behind a complete newer keyframe. Controlled by
+  links converge to zero added delay. Frames retain decode order even when a lower
+  jitter target or a re-anchored clock gives a newer frame an earlier deadline.
+  Continuous playback keeps its original time base across RTP timestamp wraps.
+  When delivery repeatedly stops mid-motion, the receiver gradually builds
+  enough playout delay to cover the observed interruption (up to 120 ms).
+  An isolated outage adds no reserve. It drains after 1.5 s without recurrence.
+  `MINIRTC_GAP_RESERVE=0` disables this additional delay for latency-sensitive sessions.
+  `MINIRTC_GAP_SLACK_MS` sets how many milliseconds of a recurring gap the
+  receiver leaves uncovered (0–32). More slack reduces input feedback delay.
+  Network timing uses frame assembly timestamps, and recovery of
+  later packets cannot skip release of already assembled, due frames.
+  The optional window estimator subtracts the live window's minimum offset so
+  a steady change in path delay is not mistaken for persistent jitter.
+  `MINIRTC_TRACE_VIDEO_GAPS=1` logs capture, assembly and decode-admission
+  intervals for gaps of at least 45 ms at the receiver's assembly queue exit.
+  Superseded deltas drop only behind a complete newer keyframe. Controlled by
   `MiniRtcParams::disable_video_jitter_buffer` and reported through the
   `video_target_delay_ms`/`audio_target_delay_ms` traffic-stats fields.
   The target-delay estimator ships in two shapes: the legacy RFC3550-style
@@ -37,6 +51,11 @@ The fork extends upstream minirtc in these independent areas:
   keeps the legacy estimator). The opt-in exists because same-binary A/B
   measured cadence parity rather than a net win, at +3-6 ms median latency
   cost on typical WAN — parity does not justify a silent default change.
+- A fully assembled keyframe can restart a stream with older packets still
+  missing. The receiver retires only NACKs through the admitted keyframe.
+- On Windows, the hardware Media Foundation encoder copies retained CPU NV12
+  frames straight into its input sample. CPU rescaling and OpenH264 fallback
+  continue to accept packed input.
 - **0 Hz screenshare (D5)** — an allocation-free static-frame detector that suppresses
   redundant capture/encode of unchanged screen content down to 0 Hz with a low-rate
   heartbeat, recovering instantly on the first changed frame.

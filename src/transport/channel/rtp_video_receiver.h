@@ -239,6 +239,12 @@ class RtpVideoReceiver : public ThreadBase {
   // published target delay are atomic because they cross thread boundaries
   // (the setter / the stats reader vs. the Process thread).
   VideoPlayoutBuffer playout_buffer_;
+  // Owned by Process(). Compare consecutive frame timestamps in each clock
+  // domain so sender/receiver clock offsets cannot appear as network delay.
+  bool trace_frame_gaps_ = false;
+  int64_t last_ready_ms_ = -1;
+  int64_t last_assembly_us_ = 0;
+  uint32_t last_ready_rtp_ = 0;
   // A single Pump can release several previously admitted frames at once.
   // Only the frames for which decode has no slot wait here, in playout order.
   std::deque<std::unique_ptr<ReceivedFrame>> deferred_playout_;

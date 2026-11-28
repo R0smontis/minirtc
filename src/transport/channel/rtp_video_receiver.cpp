@@ -90,6 +90,8 @@ RtpVideoReceiver::RtpVideoReceiver(std::shared_ptr<SystemClock> clock,
       nack_(std::make_unique<NackRequester>(clock_)) {
   SetPeriod(std::chrono::milliseconds(5));
   SetThreadName("RtpVideoReceiver");
+  const char* trace = std::getenv("MINIRTC_TRACE_VIDEO_GAPS");
+  trace_frame_gaps_ = trace && std::strcmp(trace, "1") == 0;
   last_recovery_stats_log_ms_ = clock_->CurrentTime().ms();
   rtcp_thread_ = std::thread(&RtpVideoReceiver::RtcpThread, this);
 
@@ -1249,7 +1251,7 @@ bool RtpVideoReceiver::Process() {
           last_complete_frame_ts_.has_value() &&
           !webrtc::AheadOf(it->first, *last_complete_frame_ts_);
       bool newer_complete_keyframe_available = false;
-      if ((awaiting_keyframe_ || it->second.recovery_escalated) &&
+      if ((!it->second.is_complete || has_blocking_nacks || awaiting_keyframe_) &&
           !(it->second.is_complete && it->second.is_keyframe)) {
         for (auto keyframe_it = std::next(it);
              keyframe_it != pending_frames_.end(); ++keyframe_it) {
@@ -1271,6 +1273,7 @@ bool RtpVideoReceiver::Process() {
         awaiting_keyframe_ = true;
         dropped_timestamp = it->first;
         dropped_frame = true;
+        MarkFrameDiscardedLocked(dropped_timestamp);
         pending_frames_.erase(it);
       } else if (it->second.is_complete && awaiting_keyframe_ &&
                  !it->second.is_keyframe) {
@@ -1283,7 +1286,7 @@ bool RtpVideoReceiver::Process() {
         MarkFrameDiscardedLocked(dropped_timestamp);
         pending_frames_.erase(it);
       } else if (it->second.is_complete &&
-                 (!has_blocking_nacks || (awaiting_keyframe_ && it->second.is_keyframe)) &&
+                 (!has_blocking_nacks || it->second.is_keyframe) &&
                  (it->second.is_keyframe || frame_age_ms <= kMaxFrameAssemblyMs)) {
         if (frame_admission_ && !frame_admission_(it->second.is_keyframe)) {
           recovery_admission_stalls_.fetch_add(1, std::memory_order_relaxed);
@@ -1295,7 +1298,9 @@ bool RtpVideoReceiver::Process() {
           if (now_ms - *since < video_recovery::kDecodeOutputTimeoutMs) break;
           recovery_timed_out = true;
         } else {
-          if (awaiting_keyframe_ && nack_ && it->second.last_sequence_number) {
+          // Assembly verified all packets in this access unit. Missing older
+          // sequence numbers cannot block an independently decodable frame.
+          if (it->second.is_keyframe && nack_ && it->second.last_sequence_number) {
             nack_->ClearUpTo(*it->second.last_sequence_number);
           }
           awaiting_keyframe_ = false;
@@ -1375,12 +1380,12 @@ bool RtpVideoReceiver::Process() {
               next_keyframe_request_ms_.load(std::memory_order_relaxed)) {
         SendKeyFrameRequest(false, failed_keyframe);
       }
-      return false;
+      break;
     }
 
     if (soft_stall_started) {
       recovery_soft_stalls_.fetch_add(1, std::memory_order_relaxed);
-      return false;
+      break;
     }
 
     if (request_soft_fir) {
@@ -1391,7 +1396,7 @@ bool RtpVideoReceiver::Process() {
                                              std::memory_order_relaxed);
         }
       }
-      return false;
+      break;
     }
 
     if (dropped_frame) {
@@ -1399,6 +1404,21 @@ bool RtpVideoReceiver::Process() {
     }
 
     if (completed_frame) {
+      if (trace_frame_gaps_) {
+        const int64_t assembly_us = completed_frame->ReceivedTimestamp();
+        if (last_ready_ms_ >= 0 && now_ms - last_ready_ms_ >= 45) {
+          const int32_t ticks = static_cast<int32_t>(recovery_timestamp - last_ready_rtp_);
+          LOG_INFO("Video delivery gap: stream={} source_ms={:.2f} assembly_ms={:.2f} "
+                   "ready_ms={} assembly_to_ready_ms={:.2f} keyframe={} target_ms={}",
+                   log_context_, ticks / 90.0, (assembly_us - last_assembly_us_) / 1000.0,
+                   now_ms - last_ready_ms_,
+                   (system_clock_->CurrentTimeUs() - assembly_us) / 1000.0,
+                   completed_keyframe, playout_buffer_.TargetDelayMs());
+        }
+        last_ready_ms_ = now_ms;
+        last_assembly_us_ = assembly_us;
+        last_ready_rtp_ = recovery_timestamp;
+      }
       OnCompleteRecoveryFrame(recovery_timestamp, completed_keyframe, now_ms,
                               recovery_request_generation);
       recovery_completed_frames_.fetch_add(1, std::memory_order_relaxed);
@@ -1411,10 +1431,11 @@ bool RtpVideoReceiver::Process() {
           on_receive_complete_frame_(std::move(completed_frame));
         }
       } else {
-        // Adaptive playout: hand the completed frame to the jitter buffer,
-        // which re-times delivery to absorb network jitter. The completion
-        // time is now_ms (extraction time). Release whatever is already due.
-        playout_buffer_.Insert(recovery_timestamp, completed_keyframe, now_ms,
+        // Assembly and decoder admission can be separated by a repair or a
+        // decode slot. Only the assembly time is a network arrival sample.
+        const auto completed_ms = webrtc::Timestamp::Micros(
+            completed_frame->ReceivedTimestamp()).ms();
+        playout_buffer_.Insert(recovery_timestamp, completed_keyframe, completed_ms,
                                std::move(completed_frame), now_ms);
         playout_buffer_.Pump(now_ms, [this](std::unique_ptr<ReceivedFrame> f) {
           DeliverPlayoutFrame(std::move(f));
@@ -1422,6 +1443,8 @@ bool RtpVideoReceiver::Process() {
       }
     }
   }
+  // Loss handling stops assembly for this pass, not the playout of frames
+  // that completed earlier and are already waiting for their deadlines.
   // Playout upkeep, once per pass rather than per extracted frame:
   //   1. Feed the latest smoothed network-jitter estimate into the buffer so
   //      its target delay tracks current conditions, and publish the target
@@ -1439,8 +1462,6 @@ bool RtpVideoReceiver::Process() {
       DeliverPlayoutFrame(std::move(f));
     });
   }
-
-
   return true;
 }
 

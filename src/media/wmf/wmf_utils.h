@@ -23,6 +23,8 @@
 #include <type_traits>
 #include <vector>
 
+struct MiniRtcNativeVideoFrame;
+
 namespace minirtc::wmf {
 using Microsoft::WRL::ComPtr;
 
@@ -61,7 +63,8 @@ class CodecThread {
 };
 
 HRESULT CreateSample(const uint8_t* data, size_t size, LONGLONG time,
-                     LONGLONG duration, ComPtr<IMFSample>& sample);
+                     LONGLONG duration, ComPtr<IMFSample>& sample,
+                     const MiniRtcNativeVideoFrame* native_nv12 = nullptr);
 HRESULT ReadOutput(IMFTransform* transform, DWORD stream_id,
                    ComPtr<IMFSample>& sample);
 HRESULT ReadBytes(IMFSample* sample, std::vector<uint8_t>& bytes);
