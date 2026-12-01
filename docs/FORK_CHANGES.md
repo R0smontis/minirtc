@@ -1,7 +1,7 @@
 # Fork Changes
 
 **Farlink minirtc** is a modified version of **minirtc** (<https://github.com/kunkundi/minirtc>),
-forked at upstream base commit `c3b26b8`. Fork modification date range: **2026-11-25 – 2026-11-29**.
+forked at upstream base commit `c3b26b8`. Fork modification date range: **2026-11-25 – 2026-11-30**.
 
 This file is the prominent notice of modification required by the GNU Lesser General
 Public License v3 §5(a) (which inherits the same clause from the GNU General Public
@@ -16,6 +16,8 @@ The fork extends upstream minirtc in these independent areas:
 
 - Desktop clients can change the recurring-gap video reserve for a connected peer with `MiniRtcSetVideoGapCompensation`. Disabling it removes the reserve from queued frame deadlines while preserving the base jitter delay.
 - The signaling login no longer negotiates a public announcement catalog. The catalog cache, parser and `MiniRtcSetAnnouncementCacheDirectory` API have been removed.
+
+- The video receiver acknowledges late RTP arrivals in congestion feedback even after discarding their frame. It also acknowledges negotiated repair packets when local FEC decoding is off. Only packets received on the network contribute to this feedback.
 
 - **Desktop scheduling** — codec writes run with submitted frames and ignore small, brief bitrate changes; significant decreases and lower user caps take effect on the next frame. The allocator reserves measured outbound data in place of the binary 10% activity reserve. Direct steady-state probes take one bounded step and respect settled loss; startup probing is unchanged. Network statistics count actual video RTP arrivals, excluding locally reconstructed packets, and normalize throughput by elapsed report time.
 

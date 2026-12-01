@@ -450,6 +450,19 @@ target("video_keyframe_recovery_test")
         "src/rtp/rtp_packet", "src/rtcp", "src/rtcp/rtcp_packet", "src/rtcp/rtp_feedback",
         "src/transport/channel", "src/qos", "src/fec", "src/frame", "src/media/video/playout")
 
+-- Regression: a media packet that arrives after its frame was abandoned must
+-- still be reported to RFC 8888 congestion-control feedback as received;
+-- otherwise the remote sender's loss tracker counts a delivered packet lost.
+target("video_obsolete_arrival_feedback_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/video_obsolete_arrival_feedback_test.cpp")
+    add_deps("minirtc")
+    add_packages("spdlog")
+    add_includedirs("src/api", "src/common", "src/log", "src/thread", "src/statistics",
+        "src/rtp/rtp_packet", "src/rtcp", "src/rtcp/rtcp_packet", "src/rtcp/rtp_feedback",
+        "src/transport/channel", "src/qos", "src/fec", "src/frame", "src/media/video/playout")
+
 -- Wave-5A data-channel transport benchmark: RingBuffer MPMC stress plus a
 -- loopback latency/loss harness wiring DataChannelSend to DataChannelReceive
 -- over an in-process simulated link. Links the static minirtc library so

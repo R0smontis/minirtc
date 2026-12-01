@@ -286,36 +286,49 @@ void RtpVideoReceiver::SetFecEnabled(bool enabled) {
   }
 }
 
+void RtpVideoReceiver::ReportCongestionControlArrival(const RtpPacket& packet,
+                                                      bool ecn_ect0) {
+  webrtc::RtpPacketReceived received;
+  if (!received.Build(packet.Buffer().data(), packet.Size())) {
+    return;
+  }
+  received.set_arrival_time(clock_->CurrentTime());
+  if (ecn_ect0) {
+    received.set_ecn(EcnMarking::kEct0);
+  }
+  received.set_payload_type_frequency(kVideoPayloadTypeFrequency);
+  received.SetAbsoluteSendTimeExtensionId(abs_send_time_ext_id_);
+  receive_side_congestion_controller_.OnReceivedPacket(received,
+                                                       MediaType::VIDEO);
+}
+
 void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet) {
   // Count actual RTP arrivals once. FEC reconstruction never enters here.
   if (io_statistics_)
     io_statistics_->UpdateVideoInboundBytes(static_cast<uint32_t>(packet.Size()));
   const bool repair = packet.PayloadType() == rtp::PAYLOAD_TYPE::RS_FEC;
+  const uint32_t auxiliary_ssrc = rtx_ssrc_.load();
+  if (repair && (!auxiliary_ssrc || packet.Ssrc() != auxiliary_ssrc)) return;
   const bool obsolete_repair = repair && IsFrameTimestampObsolete(packet.Timestamp());
+  // FEC, RTX and padding share the auxiliary sequence space. Report actual
+  // arrivals before any stream-semantic gate: a repair symbol this receiver
+  // cannot apply (or a late one) still reached the wire, and successful RTX
+  // must not be misreported as loss between two repair packets. Reconstructed
+  // media is never fed to BWE.
+  const bool actual_rtx = packet.PayloadType() == rtp::VideoRtxPayloadType(media_payload_type_) &&
+                          auxiliary_ssrc != 0 && packet.Ssrc() == auxiliary_ssrc;
+  if (repair || actual_rtx) {
+    ReportCongestionControlArrival(packet, /*ecn_ect0=*/false);
+  }
   FecSymbols recovered;
   {
     std::lock_guard<std::mutex> lock(fec_mtx_);
-    if (repair && (!fec_receiver_ || packet.Ssrc() != rtx_ssrc_.load())) return;
+    if (repair && !fec_receiver_) return;
     if (fec_receiver_ && !obsolete_repair &&
         (repair || (packet.PayloadType() == media_payload_type_ &&
                     packet.Ssrc() == remote_ssrc_.load()))) {
       recovered = fec_receiver_->AddPacket(
           packet.Buffer().data(), packet.Size(), clock_->CurrentTime().ms());
-    }
-  }
-  // FEC, RTX and padding share the auxiliary sequence space. Report actual
-  // arrivals, including late repairs, so successful RTX is not misreported as
-  // loss between two repair packets. Reconstructed media is never fed to BWE.
-  const bool actual_rtx = packet.PayloadType() == rtp::VideoRtxPayloadType(media_payload_type_) &&
-                          rtx_ssrc_.load() != 0 && packet.Ssrc() == rtx_ssrc_.load();
-  if (repair || actual_rtx) {
-    webrtc::RtpPacketReceived received;
-    if (received.Build(packet.Buffer().data(), packet.Size())) {
-      received.set_arrival_time(clock_->CurrentTime());
-      received.set_payload_type_frequency(kVideoPayloadTypeFrequency);
-      received.SetAbsoluteSendTimeExtensionId(abs_send_time_ext_id_);
-      receive_side_congestion_controller_.OnReceivedPacket(received,
-                                                           MediaType::VIDEO);
     }
   }
   for (const auto& bytes : recovered) {
@@ -353,15 +366,21 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
   if (is_media_payload &&
       IsFrameTimestampObsolete(media_packet->Timestamp())) {
     recovery_obsolete_packets_.fetch_add(1, std::memory_order_relaxed);
-    if (is_recovered) {
-      // A late RTX packet still satisfies its NACK even though its frame has
-      // deliberately been abandoned. Retiring the sequence number prevents
-      // needless retries without allowing the old frame to be resurrected.
+    // An obsolete frame cannot be decoded, but an original packet that reached
+    // the socket still counts as delivered. RTX was reported on its own SSRC;
+    // the reconstructed media packet never crossed the wire.
+    if (!is_recovered) {
+      ReportCongestionControlArrival(*media_packet, /*ecn_ect0=*/true);
+      if (io_statistics_) {
+        io_statistics_->IncrementVideoInboundRtpPacketCount();
+        io_statistics_->UpdateVideoPacketLossCount(media_packet->SequenceNumber());
+      }
+    }
+    if (RtxEnabled()) {
       std::lock_guard<std::mutex> lock(nack_mtx_);
       nack_->OnReceivedPacket(media_packet->SequenceNumber(), true);
-      if (is_rtx)
-        recovery_late_rtx_packets_.fetch_add(1, std::memory_order_relaxed);
     }
+    if (is_rtx) recovery_late_rtx_packets_.fetch_add(1, std::memory_order_relaxed);
     return;
   }
   if (is_rtx) {

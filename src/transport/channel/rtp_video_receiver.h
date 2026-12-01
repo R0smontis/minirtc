@@ -198,6 +198,11 @@ class RtpVideoReceiver : public ThreadBase {
   bool SendNack(const std::vector<uint16_t>& nack_list);
   void SendPreparedNackBatch(std::vector<uint16_t> nack_batch);
 
+  // Reports one physical RTP arrival to the congestion-control feedback
+  // generator. Only packets that actually arrived on the wire may be passed:
+  // reconstructed media is never an arrival and is never reported.
+  void ReportCongestionControlArrival(const RtpPacket& packet, bool ecn_ect0);
+
   void SendRR();
 
   void ReviseFrequencyAndJitter(int payload_type_frequency);
