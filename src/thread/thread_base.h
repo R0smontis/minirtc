@@ -57,6 +57,10 @@ class ThreadBase {
 
   std::atomic<bool> running_;
   std::atomic<bool> pause_;
+#ifdef _WIN32
+  void* wake_event_ = nullptr;
+  void* timer_ = nullptr;
+#endif
 };
 }  // namespace minirtc
 

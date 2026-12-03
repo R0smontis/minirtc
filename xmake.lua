@@ -830,3 +830,13 @@ target("svt_av1_roundtrip_test")
             "oleaut32", "strmiids")
     end
 target_end()
+
+target("task_queue_precision_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/task_queue_precision_test.cpp",
+        "src/thread/thread_base.cpp",
+        "src/log/log.cpp")
+    add_includedirs("src", "src/api", "src/log", "src/common", "src/thread")
+    add_packages("spdlog", "concurrentqueue")
+target_end()

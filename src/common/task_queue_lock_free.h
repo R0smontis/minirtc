@@ -40,33 +40,34 @@ class TaskQueueLockFree {
   ~TaskQueueLockFree() { Stop(); }
 
   void PostTask(AnyInvocable<void()> task) {
-    if (!task) {
+    if (!task || stop_flag_.load(std::memory_order_acquire)) {
+      return;
+    }
+
+    TaskItem item;
+    item.enqueue_time = std::chrono::steady_clock::now();
+    item.task = std::move(task);
+    task_queue_.enqueue(std::move(item));
+    pending_tasks_.fetch_add(1, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+
+    if (waiting_workers_.load(std::memory_order_relaxed) > 0) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      cond_var_.notify_one();
+    }
+  }
+
+  void Stop() {
+    bool expected = false;
+    if (!stop_flag_.compare_exchange_strong(expected, true,
+                                            std::memory_order_acq_rel)) {
       return;
     }
 
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      if (stop_flag_.load(std::memory_order_relaxed)) {
-        return;
-      }
-
-      TaskItem item;
-      item.enqueue_time = std::chrono::steady_clock::now();
-      item.task = std::move(task);
-      task_queue_.enqueue(std::move(item));
-      pending_tasks_.fetch_add(1, std::memory_order_release);
+      cond_var_.notify_all();
     }
-
-    cond_var_.notify_one();
-  }
-
-  void Stop() {
-    bool expected = false;
-    if (!stop_flag_.compare_exchange_strong(expected, true)) {
-      return;
-    }
-
-    cond_var_.notify_all();
 
     std::vector<std::thread> workers_to_join;
     {
@@ -163,12 +164,15 @@ class TaskQueueLockFree {
       }
 
       std::unique_lock<std::mutex> lock(mutex_);
+      waiting_workers_.fetch_add(1, std::memory_order_seq_cst);
       cond_var_.wait(lock, [this] {
-        return stop_flag_.load(std::memory_order_relaxed) ||
+        return stop_flag_.load(std::memory_order_acquire) ||
                pending_tasks_.load(std::memory_order_acquire) > 0;
       });
+      waiting_workers_.fetch_sub(1, std::memory_order_relaxed);
 
-      if (stop_flag_.load(std::memory_order_relaxed)) {
+      if (stop_flag_.load(std::memory_order_acquire) &&
+          pending_tasks_.load(std::memory_order_acquire) == 0) {
         break;
       }
     }
@@ -180,6 +184,7 @@ class TaskQueueLockFree {
 
   std::atomic<bool> stop_flag_{false};
   std::atomic<int> pending_tasks_{0};
+  std::atomic<int> waiting_workers_{0};
   moodycamel::ConcurrentQueue<TaskItem> task_queue_;
   std::vector<std::thread> workers_;
 

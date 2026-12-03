@@ -25,17 +25,24 @@ struct VideoChannelSend::FecSendState {
 void VideoChannelSend::EnqueueRepairs(const std::shared_ptr<FecSendState>& state,
                                      FecSymbols repairs) {
   auto pacer = state->pacer.lock();
-  if (!pacer || !state->active.load()) return;
+  if (!pacer || !state->active.load() || repairs.empty()) return;
+  std::vector<std::unique_ptr<webrtc::RtpPacketToSend>> packets;
+  packets.reserve(repairs.size());
+  const auto capture_time = webrtc::Timestamp::Micros(state->clock->CurrentTimeUs());
+  const auto fec_deadline = webrtc::Timestamp::Millis(state->sender.RepairDeadlineMs());
   for (auto& bytes : repairs) {
     auto repair = std::make_unique<webrtc::RtpPacketToSend>();
     if (!repair->Build(bytes.data(), static_cast<uint32_t>(bytes.size()))) continue;
     repair->set_packet_type(webrtc::RtpPacketMediaType::kForwardErrorCorrection);
-    repair->set_capture_time(webrtc::Timestamp::Micros(state->clock->CurrentTimeUs()));
-    repair->set_fec_deadline(webrtc::Timestamp::Millis(state->sender.RepairDeadlineMs()));
+    repair->set_capture_time(capture_time);
+    repair->set_fec_deadline(fec_deadline);
     repair->set_stream_name(state->channel);
     repair->set_allow_retransmission(false);
     repair->set_fec_protect_packet(false);
-    pacer->EnqueueRtpPacket(std::move(repair));
+    packets.push_back(std::move(repair));
+  }
+  if (!packets.empty()) {
+    pacer->EnqueueRtpPackets(packets);
   }
 }
 

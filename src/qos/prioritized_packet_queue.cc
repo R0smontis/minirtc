@@ -170,16 +170,15 @@ void PrioritizedPacketQueue::Push(Timestamp enqueue_time,
   }
   stream_queue = it->second.get();
 
-  auto enqueue_time_iterator =
-      enqueue_times_.insert(enqueue_times_.end(), enqueue_time);
+  const uint64_t enqueue_seq = enqueue_head_seq_ + enqueue_times_.size();
+  enqueue_times_.push_back({enqueue_time, true});
   RtpPacketMediaType packet_type = packet->packet_type().value();
   int prio_level =
       GetPriorityForType(packet_type, prioritize_audio_retransmission_
                                           ? packet->original_packet_type()
                                           : std::nullopt);
   PurgeOldPacketsAtPriorityLevel(prio_level, enqueue_time);
-  QueuedPacket queued_packed = {std::move(packet), enqueue_time,
-                                enqueue_time_iterator};
+  QueuedPacket queued_packed = {std::move(packet), enqueue_time, enqueue_seq};
   // In order to figure out how much time a packet has spent in the queue
   // while not in a paused state, we subtract the total amount of time the
   // queue has been paused so far, and when the packet is popped we subtract
@@ -293,7 +292,7 @@ Timestamp PrioritizedPacketQueue::LeadingPacketEnqueueTimeForRetransmission()
 
 Timestamp PrioritizedPacketQueue::OldestEnqueueTime() const {
   return enqueue_times_.empty() ? Timestamp::MinusInfinity()
-                                : enqueue_times_.front();
+                                : enqueue_times_.front().time;
 }
 
 TimeDelta PrioritizedPacketQueue::AverageQueueTime() const {
@@ -404,7 +403,14 @@ void PrioritizedPacketQueue::DequeuePacketInternal(QueuedPacket& packet) {
   // https://w3c.github.io/webrtc-stats/#dom-rtcoutboundrtpstreamstats-totalpacketsenddelay
   packet.packet->set_time_in_send_queue(time_in_non_paused_state);
 
-  enqueue_times_.erase(packet.enqueue_time_iterator);
+  const size_t offset = static_cast<size_t>(packet.enqueue_seq - enqueue_head_seq_);
+  if (offset < enqueue_times_.size()) {
+    enqueue_times_[offset].active = false;
+    while (!enqueue_times_.empty() && !enqueue_times_.front().active) {
+      enqueue_times_.pop_front();
+      ++enqueue_head_seq_;
+    }
+  }
 }
 
 void PrioritizedPacketQueue::MaybeUpdateTopPrioLevel() {

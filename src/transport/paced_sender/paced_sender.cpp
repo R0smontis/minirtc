@@ -670,9 +670,10 @@ void PacedSender::MaybeProcessPackets(
   // Protects against re-entry from transport feedback calling into the task
   // queue pacer.
   processing_packets_ = true;
-  auto cleanup = std::unique_ptr<PacedSender,
-                                 std::function<void(PacedSender*)>>(
-      this, [](PacedSender* sender) { sender->processing_packets_ = false; });
+  struct ProcessingGuard {
+    bool& flag;
+    ~ProcessingGuard() { flag = false; }
+  } cleanup{processing_packets_};
 
   FlushDeferredRtx();
   webrtc::Timestamp next_send_time = pacing_controller_.NextSendTime();
@@ -768,6 +769,7 @@ int PacedSender::EnqueueRtpPackets(
     std::vector<std::unique_ptr<RtpPacket>> &rtp_packets,
     int64_t captured_timestamp_us, const std::string &stream_name) {
   std::vector<std::unique_ptr<webrtc::RtpPacketToSend>> to_send_rtp_packets;
+  to_send_rtp_packets.reserve(rtp_packets.size());
   for (auto &rtp_packet : rtp_packets) {
     std::unique_ptr<webrtc::RtpPacketToSend> rtp_packet_to_send(
         static_cast<webrtc::RtpPacketToSend *>(rtp_packet.release()));

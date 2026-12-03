@@ -16,7 +16,6 @@
 #include <array>
 #include <cstdint>
 #include <deque>
-#include <list>
 #include <memory>
 #include <unordered_map>
 
@@ -111,7 +110,7 @@ class PrioritizedPacketQueue {
 
     std::unique_ptr<RtpPacketToSend> packet;
     Timestamp enqueue_time;
-    std::list<Timestamp>::iterator enqueue_time_iterator;
+    uint64_t enqueue_seq;
   };
 
   // Class containing packets for an RTP stream.
@@ -187,10 +186,14 @@ class PrioritizedPacketQueue {
   // The first index into `stream_by_prio_` that is non-empty.
   int top_active_prio_level_;
 
-  // Ordered list of enqueue times. Additions are always increasing and added to
-  // the end. QueuedPacket instances have a iterators into this list for fast
-  // removal.
-  std::list<Timestamp> enqueue_times_;
+  // Ordered deque of enqueue times with lazy deletion. Additions are always
+  // increasing and pushed to the back with monotonic enqueue_seq ids.
+  struct EnqueueTimeEntry {
+    Timestamp time;
+    bool active = true;
+  };
+  std::deque<EnqueueTimeEntry> enqueue_times_;
+  uint64_t enqueue_head_seq_ = 0;
 };
 
 }  // namespace webrtc
