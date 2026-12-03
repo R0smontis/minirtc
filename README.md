@@ -64,7 +64,7 @@ Successful initialization readback does not establish runtime support. Dynamic w
 Install Git, [Xmake](https://xmake.io/guide/quick-start.html#installation), and a C++17 compiler. Windows uses MSVC and the Windows SDK; the libyuv dependency also uses `clang-cl` on x64. macOS uses Xcode, and Linux uses GCC / Clang.
 
 ```sh
-git clone https://github.com/kunkundi/minirtc.git
+git clone https://github.com/R0smontis/minirtc.git
 cd minirtc
 xmake f -m release --USE_CUDA=false -y
 xmake b minirtc

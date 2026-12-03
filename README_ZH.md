@@ -64,7 +64,7 @@ ScreenContent 的可选 `CODECAPI_AVEncCommonBufferSize` 配置与平均码率�
 准备 Git、[Xmake](https://xmake.io/guide/quick-start.html#installation) 和 C++17 编译器。Windows 使用 MSVC 与 Windows SDK，x64 的 libyuv 依赖还使用 `clang-cl`；macOS 使用 Xcode，Linux 使用 GCC / Clang。
 
 ```sh
-git clone https://github.com/kunkundi/minirtc.git
+git clone https://github.com/R0smontis/minirtc.git
 cd minirtc
 xmake f -m release --USE_CUDA=false -y
 xmake b minirtc

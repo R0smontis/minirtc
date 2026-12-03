@@ -16,8 +16,10 @@
 
 ### 桌面平台
 
+单独构建 MiniRTC 时使用下面的命令。构建 FarLink 时，在 FarLink 仓库运行 `git submodule update --init --recursive`，即可获取该版本固定的 MiniRTC。
+
 ```sh
-git clone https://github.com/kunkundi/minirtc.git
+git clone https://github.com/R0smontis/minirtc.git
 cd minirtc
 xmake f -m release --USE_CUDA=false -y
 xmake b minirtc

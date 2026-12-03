@@ -16,8 +16,10 @@ Install Git, [Xmake](https://xmake.io/guide/quick-start.html#installation), and 
 
 ### Desktop platforms
 
+Use the commands below for a standalone MiniRTC build. When building FarLink, run `git submodule update --init --recursive` in the FarLink checkout to use its pinned MiniRTC revision.
+
 ```sh
-git clone https://github.com/kunkundi/minirtc.git
+git clone https://github.com/R0smontis/minirtc.git
 cd minirtc
 xmake f -m release --USE_CUDA=false -y
 xmake b minirtc
