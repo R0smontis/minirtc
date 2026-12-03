@@ -18,7 +18,6 @@
 #include <optional>
 #include <vector>
 
-#include "api/transport/network_types.h"
 #include "api/units/data_rate.h"
 #include "api/units/data_size.h"
 #include "api/units/time_delta.h"
@@ -129,17 +128,12 @@ void LossBasedBweV2::SetMinMaxBitrate(DataRate min_bitrate,
 }
 
 void LossBasedBweV2::UpdateBandwidthEstimate(
-    const std::vector<PacketResult>& packet_results,
+    const PacketLossTracker::SettledSample& sample,
     DataRate delay_based_estimate, bool in_alr, bool delay_overusing) {
   delay_based_estimate_ = delay_based_estimate;
   delay_overusing_ = delay_overusing;
 
-  if (packet_results.empty()) {
-    LOG_DEBUG("The estimate cannot be updated without any loss statistics.");
-    return;
-  }
-
-  if (!PushBackObservation(packet_results)) {
+  if (!PushBackObservation(sample)) {
     return;
   }
 
@@ -736,36 +730,23 @@ void LossBasedBweV2::NewtonsMethodUpdate(
 }
 
 bool LossBasedBweV2::PushBackObservation(
-    const std::vector<PacketResult>& packet_results) {
-  if (packet_results.empty()) {
-    return false;
-  }
+    const PacketLossTracker::SettledSample& sample) {
+  if (!sample.counts.packets) return false;
 
-  Timestamp last_send_time = Timestamp::MinusInfinity();
-  Timestamp first_send_time = Timestamp::PlusInfinity();
-  for (const PacketResult& packet : packet_results) {
-    if (packet.IsReceived()) {
-      partial_observation_.lost_packets.erase(
-          packet.sent_packet.sequence_number);
-    } else {
-      partial_observation_.lost_packets.emplace(
-          packet.sent_packet.sequence_number, packet.sent_packet.size);
-    }
-    // A late receipt corrects loss above; its bytes were already counted.
-    if (packet.previously_reported_lost) continue;
-    ++partial_observation_.num_packets;
-    partial_observation_.size += packet.sent_packet.size;
-    last_send_time = std::max(last_send_time, packet.sent_packet.send_time);
-    first_send_time = std::min(first_send_time, packet.sent_packet.send_time);
-  }
+  partial_observation_.counts.packets += sample.counts.packets;
+  partial_observation_.counts.lost += sample.counts.lost;
+  partial_observation_.size += sample.size;
+  partial_observation_.lost_size += sample.lost_size;
+  partial_observation_.last_send_time =
+      std::max(partial_observation_.last_send_time, sample.last_send_time);
 
   // This is the first packet report we have received.
   if (!IsValid(last_send_time_most_recent_observation_)) {
-    last_send_time_most_recent_observation_ = first_send_time;
+    last_send_time_most_recent_observation_ = sample.first_send_time;
   }
 
-  const TimeDelta observation_duration =
-      last_send_time - last_send_time_most_recent_observation_;
+  const TimeDelta observation_duration = partial_observation_.last_send_time -
+                                         last_send_time_most_recent_observation_;
   // Too small to be meaningful.
   // To consider: what if it is too long?, i.e. we did not receive any packets
   // for a long time, then all the packets we received are too old.
@@ -774,23 +755,21 @@ bool LossBasedBweV2::PushBackObservation(
     return false;
   }
 
-  last_send_time_most_recent_observation_ = last_send_time;
+  last_send_time_most_recent_observation_ = partial_observation_.last_send_time;
 
   Observation observation;
-  observation.num_packets = partial_observation_.num_packets;
-  observation.num_lost_packets = partial_observation_.lost_packets.size();
+  observation.num_packets = partial_observation_.counts.packets;
+  observation.num_lost_packets = partial_observation_.counts.lost;
   observation.num_received_packets =
       observation.num_packets - observation.num_lost_packets;
   observation.sending_rate =
       GetSendingRate(partial_observation_.size / observation_duration);
-  for (auto const& [key, packet_size] : partial_observation_.lost_packets) {
-    observation.lost_size += packet_size;
-  }
+  observation.lost_size = partial_observation_.lost_size;
   observation.size = partial_observation_.size;
   observation.id = num_observations_++;
   observations_[observation.id % config_.observation_window_size] = observation;
 
-  partial_observation_ = PartialObservation();
+  partial_observation_ = {};
   UpdateAverageReportedLossRatio();
   CalculateInstantUpperBound();
   return true;

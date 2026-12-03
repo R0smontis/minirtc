@@ -170,7 +170,6 @@ struct PacketResult {
 
   SentPacket sent_packet;
   Timestamp receive_time = Timestamp::PlusInfinity();
-  bool previously_reported_lost = false;
   EcnMarking ecn = EcnMarking::kNotEct;
 };
 

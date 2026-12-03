@@ -158,13 +158,16 @@ NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
     initial_constraints_.reset();
   }
 
-  bandwidth_estimation_->UpdateEstimate(msg.at_time);
   std::optional<int64_t> start_time_ms =
       alr_detector_->GetApplicationLimitedRegionStartTime();
   probe_controller_->SetAlrStartTime(
       start_time_ms
           ? std::optional<Timestamp>(Timestamp::Millis(*start_time_ms))
           : std::nullopt);
+  const auto settled_loss = UpdatePacketLoss(msg.at_time);
+  bandwidth_estimation_->UpdateLossBasedEstimator(
+      settled_loss, msg.at_time, delay_based_bwe_->last_state(),
+      start_time_ms.has_value(), /*has_transport_feedback=*/false);
 
   // Publish the current estimate before evaluating periodic ALR probes.
   MaybeTriggerOnNetworkChanged(&update, msg.at_time);
@@ -200,6 +203,8 @@ void CongestionControl::ClampConstraints() {
   if (starting_rate_ && starting_rate_ < min_data_rate_) {
     LOG_WARN("start bitrate smaller than min bitrate");
     starting_rate_ = min_data_rate_;
+  } else if (starting_rate_ && *starting_rate_ > max_data_rate_) {
+    starting_rate_ = max_data_rate_;
   }
 }
 
@@ -267,10 +272,12 @@ void CongestionControl::OnVideoSendPaused(bool paused, Timestamp /*at_time*/) {
 }
 
 void CongestionControl::SetMaxTargetBitrate(DataRate bitrate) {
-  if (!bitrate.IsFinite() || bitrate <= DataRate::Zero() ||
-      bitrate == max_data_rate_) {
+  if (!bitrate.IsFinite() || bitrate <= DataRate::Zero()) return;
+  if (initial_constraints_) {
+    initial_constraints_->max_data_rate = bitrate;
     return;
   }
+  if (bitrate == max_data_rate_) return;
   max_data_rate_ = bitrate;
   ClampConstraints();
   bandwidth_estimation_->SetMinMaxBitrate(min_data_rate_, max_data_rate_);
@@ -281,11 +288,12 @@ void CongestionControl::SetMaxTotalAllocatedBitrate(DataRate bitrate) {
   probe_controller_->SetMaxTotalAllocatedBitrate(bitrate);
 }
 
-void CongestionControl::UpdatePacketLoss(Timestamp at_time) {
+PacketLossTracker::SettledSample CongestionControl::UpdatePacketLoss(
+    Timestamp at_time) {
   const auto sample =
       loss_tracker_.Advance(at_time, bandwidth_estimation_->round_trip_time());
-  expected_packets_since_last_loss_update_ += sample.packets;
-  lost_packets_since_last_loss_update_ += sample.lost;
+  expected_packets_since_last_loss_update_ += sample.counts.packets;
+  lost_packets_since_last_loss_update_ += sample.counts.lost;
   const auto recent = loss_tracker_.recent();
   probe_controller_->SetTransportLossSample(recent.packets, recent.lost);
   if (at_time >= next_loss_update_ &&
@@ -305,6 +313,7 @@ void CongestionControl::UpdatePacketLoss(Timestamp at_time) {
     expected_packets_since_last_loss_update_ = 0;
     lost_packets_since_last_loss_update_ = 0;
   }
+  return sample;
 }
 
 NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
@@ -409,7 +418,9 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
     probe_bitrate.reset();
   }
 
-  UpdatePacketLoss(report.feedback_time);
+  // Delay and ACK estimators use original receipt timestamps immediately.
+  // Loss estimators wait for late receipts to correct provisional gaps.
+  const auto settled_loss = UpdatePacketLoss(report.feedback_time);
   int adopted_relay_probe_id = -1;
   if (pending_relay_probe_ && probe_controller_->IsProbeResultReady(
                                   pending_relay_probe_->id,
@@ -449,8 +460,8 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
                                                     result.target_bitrate);
   }
   bandwidth_estimation_->UpdateLossBasedEstimator(
-      report, result.delay_detector_state, probe_bitrate,
-      alr_start_time.has_value());
+      settled_loss, report.feedback_time, delay_based_bwe_->last_state(),
+      alr_start_time.has_value(), /*has_transport_feedback=*/true);
   Timestamp latest_send_time = Timestamp::MinusInfinity();
   DataSize non_probe_received = DataSize::Zero();
   const auto observation_start = probe_controller_->ProbeObservationStartTime();
@@ -493,7 +504,6 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
 
 void CongestionControl::MaybeTriggerOnNetworkChanged(
     NetworkControlUpdate* update, Timestamp at_time) {
-  UpdatePacketLoss(at_time);
   uint8_t fraction_loss = bandwidth_estimation_->fraction_loss();
   TimeDelta round_trip_time = bandwidth_estimation_->round_trip_time();
   DataRate loss_based_target_rate = bandwidth_estimation_->target_rate();

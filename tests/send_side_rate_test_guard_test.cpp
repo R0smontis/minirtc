@@ -51,9 +51,8 @@ struct Harness {
   void Feedback(int64_t ms, BandwidthUsage delay = BandwidthUsage::kBwNormal,
                 bool in_alr = false, int lost = -1, int total = -1) {
     if (lost >= 0) bwe.UpdatePacketsLost(lost, total, T(ms));
-    TransportPacketsFeedback feedback;
-    feedback.feedback_time = T(ms);
-    bwe.UpdateLossBasedEstimator(feedback, delay, std::nullopt, in_alr);
+    bwe.UpdateLossBasedEstimator({}, T(ms), delay, in_alr,
+                                 /*has_transport_feedback=*/true);
   }
 
   int64_t Target() const { return bwe.target_rate().bps(); }

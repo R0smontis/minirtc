@@ -42,28 +42,37 @@ void PacketLossTracker::OnFeedback(const TransportPacketsFeedback& report,
       continue;
     observations_.emplace(
         sent.sequence_number,
-        Observation{report.feedback_time, packet.IsReceived()});
+        Observation{report.feedback_time, sent.send_time, sent.size,
+                    packet.IsReceived()});
     pending_.push_back(sent.sequence_number);
     history_.push_back(sent.sequence_number);
   }
 }
 
-PacketLossTracker::Sample PacketLossTracker::Advance(Timestamp now,
-                                                     TimeDelta rtt) {
-  Sample result;
+PacketLossTracker::SettledSample PacketLossTracker::Advance(Timestamp now,
+                                                           TimeDelta rtt) {
+  SettledSample result;
   const auto grace = GracePeriod(rtt);
   while (!pending_.empty()) {
     auto& observation = observations_.at(pending_.front());
     if (now - observation.first_feedback < grace) break;
     observation.settled = true;
-    ++result.packets;
-    if (!observation.received) ++result.lost;
+    ++result.counts.packets;
+    result.size += observation.size;
+    if (!observation.received) {
+      ++result.counts.lost;
+      result.lost_size += observation.size;
+    }
+    result.first_send_time =
+        std::min(result.first_send_time, observation.send_time);
+    result.last_send_time =
+        std::max(result.last_send_time, observation.send_time);
     pending_.pop_front();
   }
-  if (result.packets) {
-    samples_.push_back({now, result});
-    recent_.packets += result.packets;
-    recent_.lost += result.lost;
+  if (result.counts.packets) {
+    samples_.push_back({now, result.counts});
+    recent_.packets += result.counts.packets;
+    recent_.lost += result.counts.lost;
   }
   while (!samples_.empty() &&
          now - samples_.front().at >= TimeDelta::Seconds(1)) {

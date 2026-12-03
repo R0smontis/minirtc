@@ -44,12 +44,7 @@ class CongestionControl {
   void OnProbeCompleted(int cluster_id, int sent_packets, Timestamp at_time);
   void OnProbeAborted(int cluster_id, Timestamp at_time, const char* reason);
   void OnVideoSendPaused(bool paused, Timestamp at_time);
-  // Raise the target-rate ceiling when the application video budget exceeds
-  // the process cap. Without this the estimate is clamped to
-  // MaxNetworkBitrateCap() no matter how capable the path is, which makes a
-  // raised bitrate limit useless on fast LANs. Runtime updates propagate to
-  // max_data_rate_, the bandwidth estimator's min/max, and the probe
-  // controller's max — see the implementation.
+  // Bound the send target and capacity probes, including initial startup.
   void SetMaxTargetBitrate(DataRate bitrate);
   void SetMaxTotalAllocatedBitrate(DataRate bitrate);
 
@@ -68,7 +63,7 @@ class CongestionControl {
   std::vector<ProbeClusterConfig> ResetConstraints(
       TargetRateConstraints new_constraints);
   PacerConfig GetPacingRates(Timestamp at_time) const;
-  void UpdatePacketLoss(Timestamp at_time);
+  PacketLossTracker::SettledSample UpdatePacketLoss(Timestamp at_time);
 
  private:
   const RelayQosConfig relay_config_;

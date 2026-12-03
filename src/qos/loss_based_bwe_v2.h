@@ -19,14 +19,13 @@
 
 #include <cstdint>
 #include <optional>
-#include <unordered_map>
 #include <vector>
 
-#include "api/transport/network_types.h"
 #include "api/units/data_rate.h"
 #include "api/units/data_size.h"
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
+#include "packet_loss_tracker.h"
 
 namespace minirtc {
 namespace webrtc {
@@ -72,10 +71,9 @@ class LossBasedBweV2 {
 
   void SetAcknowledgedBitrate(DataRate acknowledged_bitrate);
   void SetMinMaxBitrate(DataRate min_bitrate, DataRate max_bitrate);
-  void UpdateBandwidthEstimate(
-      const std::vector<PacketResult>& packet_results,
-      DataRate delay_based_estimate, bool in_alr,
-      bool delay_overusing = false);
+  void UpdateBandwidthEstimate(const PacketLossTracker::SettledSample& sample,
+                               DataRate delay_based_estimate, bool in_alr,
+                               bool delay_overusing = false);
 
  private:
   struct ChannelParameters {
@@ -144,12 +142,6 @@ class LossBasedBweV2 {
     int id = -1;
   };
 
-  struct PartialObservation {
-    int num_packets = 0;
-    std::unordered_map<int64_t, DataSize> lost_packets;
-    DataSize size = DataSize::Zero();
-  };
-
   struct PaddingInfo {
     DataRate padding_rate = DataRate::MinusInfinity();
     Timestamp padding_timestamp = Timestamp::MinusInfinity();
@@ -187,7 +179,7 @@ class LossBasedBweV2 {
   void NewtonsMethodUpdate(ChannelParameters& channel_parameters) const;
 
   // Returns false if no observation was created.
-  bool PushBackObservation(const std::vector<PacketResult>& packet_results);
+  bool PushBackObservation(const PacketLossTracker::SettledSample& sample);
   bool IsEstimateIncreasingWhenLossLimited(DataRate old_estimate,
                                            DataRate new_estimate);
   bool IsInLossLimitedState() const;
@@ -199,7 +191,7 @@ class LossBasedBweV2 {
   ChannelParameters current_best_estimate_;
   int num_observations_ = 0;
   std::vector<Observation> observations_;
-  PartialObservation partial_observation_;
+  PacketLossTracker::SettledSample partial_observation_;
   Timestamp last_send_time_most_recent_observation_ = Timestamp::PlusInfinity();
   Timestamp last_time_estimate_reduced_ = Timestamp::MinusInfinity();
   std::optional<DataRate> cached_instant_upper_bound_;

@@ -530,44 +530,46 @@ target("wide_fec_and_nack_test")
     -- spdlog-backed header.
     add_cxflags("-iquote", path.join(os.scriptdir(), "tests/shim"))
     add_packages("openfec")
--- Isolated send-controller replay: production CongestionControl (delay BWE,
--- loss-based BWE v2, probe controller, loss tracker) against a deterministic
--- paced 8 Mbps sender. Separates low-latency random loss from real
--- congestion, a strict policer, and a feedback blackout. Compiles only the
--- QoS object graph; `xmake b congestion_random_loss_test` builds it.
-target("congestion_random_loss_test")
-    set_kind("binary")
-    set_default(false)
-    add_files("tests/congestion_random_loss_test.cpp",
-        "src/qos/congestion_control.cpp",
-        "src/qos/send_side_bandwidth_estimation.cc",
-        "src/qos/loss_based_bwe_v2.cc",
-        "src/qos/delay_based_bwe.cc",
-        "src/qos/aimd_rate_control.cc",
-        "src/qos/probe_controller.cc",
-        "src/qos/probe_bitrate_estimator.cc",
-        "src/qos/acknowledged_bitrate_estimator.cc",
-        "src/qos/acknowledged_bitrate_estimator_interface.cc",
-        "src/qos/bitrate_estimator.cc",
-        "src/qos/alr_detector.cc",
-        "src/qos/packet_loss_tracker.cc",
-        "src/qos/bwe_defines.cc",
-        "src/qos/inter_arrival.cc",
-        "src/qos/inter_arrival_delta.cc",
-        "src/qos/trendline_estimator.cc",
-        "src/qos/overuse_detector.cc",
-        "src/qos/overuse_estimator.cc",
-        "src/qos/link_capacity_estimator.cc",
-        "src/qos/robust_throughput_estimator.cc",
-        "src/qos/interval_budget.cc",
-        "src/common/api/units/timestamp.cc",
-        "src/common/api/units/time_delta.cc",
-        "src/common/api/units/data_rate.cc",
-        "src/common/api/transport/network_types.cc")
-    local shim_dir = path.join(os.scriptdir(), "tests/shim")
-    add_includedirs(shim_dir, "src", "src/qos", "src/common", "src/api",
-        "src/log", "src/transport", "src/frame")
-    add_cxflags("-iquote", shim_dir)
+-- The send-side regression replays compile only the QoS object graph.
+local function congestion_replay_test(name)
+    target(name)
+        set_kind("binary")
+        set_default(false)
+        add_files("tests/" .. name .. ".cpp",
+            "src/qos/congestion_control.cpp",
+            "src/qos/send_side_bandwidth_estimation.cc",
+            "src/qos/loss_based_bwe_v2.cc",
+            "src/qos/delay_based_bwe.cc",
+            "src/qos/aimd_rate_control.cc",
+            "src/qos/probe_controller.cc",
+            "src/qos/probe_bitrate_estimator.cc",
+            "src/qos/acknowledged_bitrate_estimator.cc",
+            "src/qos/acknowledged_bitrate_estimator_interface.cc",
+            "src/qos/bitrate_estimator.cc",
+            "src/qos/alr_detector.cc",
+            "src/qos/packet_loss_tracker.cc",
+            "src/qos/bwe_defines.cc",
+            "src/qos/inter_arrival.cc",
+            "src/qos/inter_arrival_delta.cc",
+            "src/qos/trendline_estimator.cc",
+            "src/qos/overuse_detector.cc",
+            "src/qos/overuse_estimator.cc",
+            "src/qos/link_capacity_estimator.cc",
+            "src/qos/robust_throughput_estimator.cc",
+            "src/qos/interval_budget.cc",
+            "src/common/api/units/timestamp.cc",
+            "src/common/api/units/time_delta.cc",
+            "src/common/api/units/data_rate.cc",
+            "src/common/api/transport/network_types.cc")
+        local shim_dir = path.join(os.scriptdir(), "tests/shim")
+        add_includedirs(shim_dir, "src", "src/qos", "src/common", "src/api",
+            "src/log", "src/transport", "src/frame")
+        add_cxflags("-iquote", shim_dir)
+    target_end()
+end
+
+congestion_replay_test("congestion_random_loss_test")
+congestion_replay_test("congestion_feedback_recovery_test")
 
 -- Narrow regression for the SendSideBandwidthEstimation rate-test state
 -- machine: RTT/severe-loss backoff must win, in_alr must not be tested, and a

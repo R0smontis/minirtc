@@ -273,7 +273,6 @@ TransportFeedbackAdapter::ProcessCongestionControlFeedback(
                             feedback_receive_time.ms());
     PacketResult result;
     result.sent_packet = packet_feedback->sent;
-    result.previously_reported_lost = packet_feedback->reported_lost;
     if (packet_info.arrival_time_offset.IsFinite()) {
       result.receive_time = report_offset - packet_info.arrival_time_offset;
       supports_ecn &= packet_info.ecn != EcnMarking::kNotEct;

@@ -271,15 +271,17 @@ void SendSideBandwidthEstimation::SetAcknowledgedRate(
 }
 
 void SendSideBandwidthEstimation::UpdateLossBasedEstimator(
-    const TransportPacketsFeedback& report, BandwidthUsage delay_detector_state,
-    std::optional<DataRate> /*probe_bitrate*/, bool in_alr) {
+    const PacketLossTracker::SettledSample& sample, Timestamp at_time,
+    BandwidthUsage delay_detector_state, bool in_alr,
+    bool has_transport_feedback) {
   loss_based_bwe_->UpdateBandwidthEstimate(
-      report.packet_feedbacks, delay_based_limit_, in_alr,
+      sample, delay_based_limit_, in_alr,
       delay_detector_state == BandwidthUsage::kBwOverusing);
-  UpdateEstimate(report.feedback_time);
-  UpdateRateSensitivityTest(report.feedback_time,
-                            last_fraction_loss_ / 255.0f,
-                            delay_detector_state, in_alr);
+  UpdateEstimate(at_time);
+  if (has_transport_feedback) {
+    UpdateRateSensitivityTest(at_time, last_fraction_loss_ / 255.0f,
+                              delay_detector_state, in_alr);
+  }
 }
 
 void SendSideBandwidthEstimation::UpdateRateSensitivityTest(

@@ -19,7 +19,6 @@
 #include <memory>
 #include <optional>
 #include <utility>
-#include <vector>
 
 #include "api/transport/bandwidth_usage.h"
 #include "api/transport/network_types.h"
@@ -116,10 +115,10 @@ class SendSideBandwidthEstimation {
   int GetMinBitrate() const;
   void SetAcknowledgedRate(std::optional<DataRate> acknowledged_rate,
                            Timestamp at_time);
-  void UpdateLossBasedEstimator(const TransportPacketsFeedback& report,
-                                BandwidthUsage delay_detector_state,
-                                std::optional<DataRate> probe_bitrate,
-                                bool in_alr);
+  void UpdateLossBasedEstimator(const PacketLossTracker::SettledSample& sample,
+                                Timestamp at_time,
+                                BandwidthUsage delay_detector_state, bool in_alr,
+                                bool has_transport_feedback);
 
  private:
   friend class GoogCcStatePrinter;

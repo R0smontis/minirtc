@@ -23,17 +23,26 @@ class PacketLossTracker {
     int packets = 0;
     int lost = 0;
   };
+  struct SettledSample {
+    Sample counts;
+    DataSize size = DataSize::Zero();
+    DataSize lost_size = DataSize::Zero();
+    Timestamp first_send_time = Timestamp::PlusInfinity();
+    Timestamp last_send_time = Timestamp::MinusInfinity();
+  };
 
   void Reset(Timestamp now);
   void OnFeedback(const TransportPacketsFeedback& report,
                   bool include_probes = true);
-  Sample Advance(Timestamp now, TimeDelta rtt);
+  SettledSample Advance(Timestamp now, TimeDelta rtt);
   Sample recent() const { return recent_; }
   static TimeDelta GracePeriod(TimeDelta rtt);
 
  private:
   struct Observation {
     Timestamp first_feedback;
+    Timestamp send_time;
+    DataSize size;
     bool received;
     bool settled = false;
   };
