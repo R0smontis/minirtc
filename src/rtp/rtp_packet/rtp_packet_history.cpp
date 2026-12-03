@@ -95,7 +95,8 @@ void RtpPacketHistory::SetRtt(webrtc::TimeDelta rtt) {
 
 void RtpPacketHistory::PutRtpPacket(
     std::unique_ptr<webrtc::RtpPacketToSend> rtp_packet, int64_t send_time) {
-  RemoveDeadPackets();
+  const webrtc::Timestamp now = clock_->CurrentTime();
+  RemoveDeadPackets(now);
   const uint16_t rtp_seq_no = rtp_packet->SequenceNumber();
   int packet_index = GetPacketIndex(rtp_packet->SequenceNumber());
   if (packet_index >= 0 &&
@@ -121,11 +122,16 @@ void RtpPacketHistory::PutRtpPacket(
   // A discontinuous sequence jump can expand the deque by more than one slot
   // in this insertion. Cull again so the hard capacity also holds for that
   // case, not only for the normal contiguous path.
-  RemoveDeadPackets();
+  if (packet_history_.size() > kMaxCapacity) {
+    RemoveDeadPackets(now);
+  }
 }
 
 void RtpPacketHistory::RemoveDeadPackets() {
-  webrtc::Timestamp now = clock_->CurrentTime();
+  RemoveDeadPackets(clock_->CurrentTime());
+}
+
+void RtpPacketHistory::RemoveDeadPackets(webrtc::Timestamp now) {
   webrtc::TimeDelta packet_duration =
       rtt_.IsFinite()
           ? (std::max)(kMinPacketDurationRtt * rtt_, kMinPacketDuration)

@@ -1281,32 +1281,19 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       }
     }
 
-#if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
-    using StageClock = std::chrono::steady_clock;
-    const bool sample_timings = get_logger()->should_log(spdlog::level::debug);
-    const auto copy_start = sample_timings ? StageClock::now() : StageClock::time_point{};
-#endif
-    RawFrame raw_frame = native_frame
-                             ? RawFrame(*native_frame)
-                             : RawFrame(
-                                   reinterpret_cast<const uint8_t*>(
-                                       video_frame->data),
-                                   video_frame->size, video_frame->width,
-                                   video_frame->height);
-#if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
-    const auto copy_us = sample_timings
-        ? std::chrono::duration_cast<std::chrono::microseconds>(StageClock::now() - copy_start).count()
-        : 0;
-#endif
-    raw_frame.SetCapturedTimestamp(
+    const uint32_t frame_width =
+        native_frame ? native_frame->width : video_frame->width;
+    const uint32_t frame_height =
+        native_frame ? native_frame->height : video_frame->height;
+    const int64_t captured_timestamp_us =
         video_frame->captured_timestamp != 0
             ? static_cast<int64_t>(video_frame->captured_timestamp)
-            : clock_->CurrentTimeUs());
+            : clock_->CurrentTimeUs();
 
     // Adapt against the viewer's useful source size. This keeps recovery and
     // bandwidth probes from repeatedly trying to exceed the viewport ceiling.
     const auto [source_width, source_height] = FitVideoResolution(
-        raw_frame.Width(), raw_frame.Height(), video_resolution_width_,
+        frame_width, frame_height, video_resolution_width_,
         video_resolution_height_);
     if (context->source_width <= 0 || context->source_height <= 0 ||
         context->source_width != source_width ||
@@ -1400,9 +1387,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     std::shared_ptr<TaskQueueLockFree> encode_queue = task_queue_encode_;
 
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
-    if (sample_timings) {
-      context->encode_copy_timing.Add(clock_->CurrentTimeMs(), copy_us, kQueueDelayWindowMs);
-    }
+    const bool sample_timings = get_logger()->should_log(spdlog::level::debug);
+    const uint64_t timing_generation = context->encode_timing_generation;
 #endif
     const uint64_t settings_generation = context->video_settings_generation;
     // Clamp even the first frame and any stale adaptation target after a
@@ -1427,10 +1413,40 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       context->video_stage_encode_eligible_since_ms.store(clock_->CurrentTimeMs(),
                                                           std::memory_order_relaxed);
     }
+    // Release stream_senders_mutex_ before copying the CPU frame buffer and
+    // posting onto the lock-free encode queue so stats/control paths do not
+    // contend on multi-MB memcpy at 4K.
+    lock.unlock();
+
+#if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
+    using StageClock = std::chrono::steady_clock;
+    const auto copy_start =
+        sample_timings ? StageClock::now() : StageClock::time_point{};
+#endif
+    RawFrame raw_frame =
+        native_frame
+            ? RawFrame(*native_frame)
+            : RawFrame(reinterpret_cast<const uint8_t*>(video_frame->data),
+                       video_frame->size, video_frame->width,
+                       video_frame->height);
+    raw_frame.SetCapturedTimestamp(captured_timestamp_us);
+#if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
+    if (sample_timings) {
+      const auto copy_us =
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              StageClock::now() - copy_start)
+              .count();
+      if (auto ctx = weak_context.lock()) {
+        std::unique_lock stat_lock(stream_senders_mutex_);
+        ctx->encode_copy_timing.Add(clock_->CurrentTimeMs(), copy_us,
+                                    kQueueDelayWindowMs);
+      }
+    }
+#endif
     encode_queue->PostTask([weak_self, weak_context, encode_queue, channel_name,
                             force_i_frame, target_width, target_height, settings_generation,
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
-                            sample_timings, timing_generation = context->encode_timing_generation,
+                            sample_timings, timing_generation,
 #endif
                             frame = std::move(raw_frame)]() mutable {
       auto self = weak_self.lock();
@@ -5623,7 +5639,7 @@ void IceTransportController::ApplyVideoBitrateOnEncodeQueue(
     context->applied_target_bitrate = target_bitrate;
     context->last_bitrate_write_ms = now_ms;
     context->video_rate_control.OnEncoderRateApplied(
-        target_bitrate, media_config_.max_frame_rate, now_ms);
+        target_bitrate, EffectiveFrameRateCap(context), now_ms);
   }
   LOG_INFO("encoder_target_applied: channel={} target_bps={} at_ms={}",
            channel_name, target_bitrate, now_ms);

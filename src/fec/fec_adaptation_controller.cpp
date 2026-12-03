@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 namespace minirtc {
 const char *FecDecisionName(FecDecision reason) {
@@ -61,22 +62,36 @@ void FecFeedbackTracker::Feedback(int64_t id, bool received, int64_t now_ms) {
 std::map<uint32_t, FecFeedbackSnapshot>
 FecFeedbackTracker::Snapshot(int64_t now_ms, int64_t rtt_ms) {
   Prune(now_ms);
-  std::map<uint32_t, FecFeedbackSnapshot> result;
-  std::map<uint32_t, size_t> runs;
-  std::map<uint32_t, size_t> payloads, media_bytes;
+  struct SsrcAccum {
+    uint32_t ssrc = 0;
+    FecFeedbackSnapshot snap{};
+    size_t run = 0;
+    size_t payloads = 0;
+    size_t media_bytes = 0;
+  };
+  std::vector<SsrcAccum> accums;
+  accums.reserve(4);
+  auto find_or_add = [&](uint32_t ssrc) -> SsrcAccum& {
+    for (auto& a : accums) {
+      if (a.ssrc == ssrc) return a;
+    }
+    accums.push_back(SsrcAccum{ssrc});
+    return accums.back();
+  };
   // Wait after a negative report for reordering, but do not wait a full RTT.
   const int64_t grace = std::clamp<int64_t>(rtt_ms / 4, 20, 100);
   const int64_t end = now_ms - grace;
-  for (const auto &entry : packets_) {
-    const auto &p = entry.second;
+  for (const auto& entry : packets_) {
+    const auto& p = entry.second;
     if (!p.committed)
       continue;
-    auto &s = result[p.ssrc];
+    auto& acc = find_or_add(p.ssrc);
+    auto& s = acc.snap;
     if (now_ms - p.sent_ms < 1000 && now_ms >= p.sent_ms) {
       s.sent_bps[static_cast<size_t>(p.kind)] += int64_t(p.bytes) * 8;
       if (p.kind == FecPacketKind::kMedia) {
-        payloads[p.ssrc] += p.payload;
-        media_bytes[p.ssrc] += p.bytes;
+        acc.payloads += p.payload;
+        acc.media_bytes += p.bytes;
       }
     }
     if (p.kind != FecPacketKind::kMedia)
@@ -86,21 +101,22 @@ FecFeedbackTracker::Snapshot(int64_t now_ms, int64_t rtt_ms) {
     s.feedback_generation = std::max(s.feedback_generation, p.generation);
     if (p.first_feedback_ms < end - 1000 || p.first_feedback_ms > end ||
         p.first_feedback_ms < 0) {
-      runs[p.ssrc] = 0;
+      acc.run = 0;
       continue;
     }
     ++s.samples;
     if (!p.received) {
       ++s.lost;
-      s.max_loss_run = std::max(s.max_loss_run, ++runs[p.ssrc]);
+      s.max_loss_run = std::max(s.max_loss_run, ++acc.run);
     } else {
-      runs[p.ssrc] = 0;
+      acc.run = 0;
     }
   }
-  for (auto &item : result) {
-    if (media_bytes[item.first])
-      item.second.payload_fraction =
-          double(payloads[item.first]) / media_bytes[item.first];
+  std::map<uint32_t, FecFeedbackSnapshot> result;
+  for (auto& acc : accums) {
+    if (acc.media_bytes)
+      acc.snap.payload_fraction = double(acc.payloads) / acc.media_bytes;
+    result.emplace(acc.ssrc, acc.snap);
   }
   return result;
 }

@@ -96,6 +96,7 @@ class RtpPacketHistory {
   };
 
   void RemoveDeadPackets();
+  void RemoveDeadPackets(webrtc::Timestamp now);
   bool VerifyRtt(const StoredPacket& packet) const;
   StoredPacket* GetStoredPacket(uint16_t sequence_number);
 
