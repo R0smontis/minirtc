@@ -149,6 +149,40 @@ bool IsPicture(bool hevc, unsigned type) {
   return hevc ? type <= 31 : (type >= 1 && type <= 5);
 }
 
+bool IsH264EightBit420(const std::vector<uint8_t>& sps) {
+  if (sps.size() < 4) return false;
+  switch (sps[1]) {  // profile_idc, following the one-byte NAL header.
+    case 66:  // Baseline
+    case 77:  // Main
+    case 88:  // Extended
+      return true;  // These profiles imply 8-bit 4:2:0.
+    // High, scalable, multiview, and depth profiles specify the fields.
+    case 44:
+    case 83:
+    case 86:
+    case 100:
+    case 110:
+    case 118:
+    case 122:
+    case 128:
+    case 134:
+    case 138:
+    case 139:
+    case 244:
+      break;
+    default:
+      return false;
+  }
+  const auto rbsp = hevc_sps_detail::UnescapeRbsp(sps.data() + 1, sps.size() - 1);
+  hevc_sps_detail::BitReader reader(rbsp.data(), rbsp.size());
+  reader.ReadBits(24);  // profile, constraints, level
+  reader.ReadUE();     // seq_parameter_set_id
+  return reader.ReadUE() == 1 &&  // chroma_format_idc
+         reader.ReadUE() == 0 &&  // bit_depth_luma_minus8
+         reader.ReadUE() == 0 &&  // bit_depth_chroma_minus8
+         !reader.overflow();
+}
+
 }  // namespace
 
 class VideoToolboxDecoder::Impl {
@@ -167,12 +201,12 @@ class VideoToolboxDecoder::Impl {
 
  private:
   bool SessionReady() const {
-    return decompression_session_ && !session_needs_recovery_.load();
+    return decompression_session_ && !format_pending_ && !session_needs_recovery_.load();
   }
   std::optional<int> DecodeLocked(const ReceivedFrame& frame,
                                   std::function<void(const DecodedFrame*)>& on_decoded,
                                   bool inline_only);
-  bool CreateSession();
+  bool ConfigureAtKeyFrame();
   static void DecodeCallback(void* decompression_output_ref_con, void* source_frame_ref_con,
                              OSStatus status, VTDecodeInfoFlags info_flags,
                              CVImageBufferRef image_buffer, CMTime pts, CMTime duration);
@@ -198,6 +232,8 @@ class VideoToolboxDecoder::Impl {
   mutable std::mutex submission_mutex_;
   VTDecompressionSessionRef decompression_session_;
   CMVideoFormatDescriptionRef format_desc_;
+  bool format_pending_ = false;  // Parameter sets may arrive before the picture.
+  int32_t output_pixel_format_ = 0;
   bool chroma_mode_logged_ = false;
   std::array<std::vector<uint8_t>, 3> parameter_sets_;
 
@@ -319,7 +355,7 @@ std::optional<int> VideoToolboxDecoder::Impl::DecodeLocked(
         parameters_changed = true;
         if (inline_only) return false;  // Let the worker install the new sets.
         parameter_sets_[set].assign(nalu.data, nalu.data + nalu.size);
-        session_needs_recovery_.store(true);
+        format_pending_ = true;
       }
       return true;
     }
@@ -344,8 +380,7 @@ std::optional<int> VideoToolboxDecoder::Impl::DecodeLocked(
         parameter_sets_[kSps].empty() || parameter_sets_[kPps].empty()) {
       return -1;
     }
-    LOG_INFO("Creating/recovering {} decompression session at keyframe", GetDecoderName());
-    if (!CreateSession()) return -1;
+    if (!ConfigureAtKeyFrame()) return -1;
   }
 
   CMBlockBufferRef block_buffer = nullptr;
@@ -447,7 +482,82 @@ std::string VideoToolboxDecoder::Impl::GetDecoderName() const {
   return hevc_ ? "VideoToolbox (H.265)" : "VideoToolbox (H.264)";
 }
 
-bool VideoToolboxDecoder::Impl::CreateSession() {
+bool VideoToolboxDecoder::Impl::ConfigureAtKeyFrame() {
+  CMVideoFormatDescriptionRef next_format = nullptr;
+  const auto& vps = parameter_sets_[kVps];
+  const auto& sps = parameter_sets_[kSps];
+  const auto& pps = parameter_sets_[kPps];
+  const uint8_t* sets[] = {vps.data(), sps.data(), pps.data()};
+  const size_t sizes[] = {vps.size(), sps.size(), pps.size()};
+  OSStatus status = hevc_
+      ? CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+            nullptr, 3, sets, sizes, 4, nullptr, &next_format)
+      : CMVideoFormatDescriptionCreateFromH264ParameterSets(
+            nullptr, 2, sets + 1, sizes + 1, 4, &next_format);
+  if (status != noErr) {
+    LOG_ERROR("Failed to create {} format description: {}", GetDecoderName(), status);
+    return false;
+  }
+
+  int32_t pixel_format = native_video_output_
+      ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+      : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+  // The native consumer reads range from the CVPixelBuffer. Keep explicit
+  // 8-bit 4:2:0 video-range sources in their encoded range to avoid a
+  // VideoToolbox pixel transfer to full range.
+  const bool native_video_range = native_video_output_ &&
+      CMFormatDescriptionGetExtension(next_format, kCMFormatDescriptionExtension_FullRangeVideo) ==
+          kCFBooleanFalse;
+  if (hevc_ && !sps.empty()) {
+    // Decode-side mirror of the encoder's verification: the incoming SPS is
+    // the bitstream's own ground truth. chroma_format_idc=3 means the remote
+    // encoder truly emitted 4:4:4 — requesting the matching output format
+    // keeps the decoded chroma intact instead of letting VideoToolbox
+    // decimate it to 4:2:0 on output. Bit depth picks the 10-bit (x444/xf44)
+    // or 8-bit (444v) biplanar variant.
+    if (const auto chroma = ParseHevcSpsChroma(sps.data(), sps.size())) {
+      if (chroma->chroma_format_idc == 3) {
+        const bool ten_bit = chroma->bit_depth_luma_minus8 > 0;
+        // The encoder pipeline pairs full-range xf44 capture with full-range
+        // output; VideoToolbox converts transparently when the encoded
+        // bitstream's VUI says otherwise, so full-range is the safe default.
+        pixel_format = ten_bit
+            ? kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
+            : kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange;
+        if (!chroma_mode_logged_) {
+          chroma_mode_logged_ = true;
+          LOG_INFO(
+              "VideoToolbox decoder true-color output: chroma_format_idc=3, "
+              "bit_depth={}, requesting {}",
+              chroma->bit_depth_luma_minus8 + 8, ten_bit ? "xf44" : "444v");
+        }
+      } else if (native_video_range && chroma->chroma_format_idc == 1 &&
+                 chroma->bit_depth_luma_minus8 == 0 && chroma->bit_depth_chroma_minus8 == 0) {
+        pixel_format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+      }
+    }
+  } else if (native_video_range && IsH264EightBit420(sps)) {
+    pixel_format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+  }
+  // Rate-control changes can replace the SPS/PPS without changing the picture
+  // layout. The frame's CMSampleBuffer carries the new format to VideoToolbox.
+  // A range change that selects a new pixel format needs a new session:
+  // destination-image attributes are fixed when the session is created.
+  if (decompression_session_ && format_pending_ && output_pixel_format_ == pixel_format &&
+      !session_needs_recovery_.load()) {
+    const auto from = CMVideoFormatDescriptionGetDimensions(format_desc_);
+    const auto to = CMVideoFormatDescriptionGetDimensions(next_format);
+    if (from.width == to.width && from.height == to.height &&
+        VTDecompressionSessionCanAcceptFormatDescription(decompression_session_, next_format)) {
+      CFRelease(format_desc_);
+      format_desc_ = next_format;
+      format_pending_ = false;
+      LOG_INFO("{} accepted a compatible format change at {}x{}", GetDecoderName(), to.width, to.height);
+      return true;
+    }
+  }
+  LOG_INFO("Creating/recovering {} decompression session at keyframe", GetDecoderName());
+  session_needs_recovery_.store(true);
   if (decompression_session_) {
     VTDecompressionSessionWaitForAsynchronousFrames(decompression_session_);
     VTDecompressionSessionInvalidate(decompression_session_);
@@ -465,20 +575,7 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
   // WaitForAsynchronousFrames above can deliver errors from the old session.
   // Clear them only after it has drained; callbacks never recreate a session.
   session_needs_recovery_.store(false);
-  const auto& vps = parameter_sets_[kVps];
-  const auto& sps = parameter_sets_[kSps];
-  const auto& pps = parameter_sets_[kPps];
-  const uint8_t* sets[] = {vps.data(), sps.data(), pps.data()};
-  const size_t sizes[] = {vps.size(), sps.size(), pps.size()};
-  OSStatus status = hevc_
-      ? CMVideoFormatDescriptionCreateFromHEVCParameterSets(
-            nullptr, 3, sets, sizes, 4, nullptr, &format_desc_)
-      : CMVideoFormatDescriptionCreateFromH264ParameterSets(
-            nullptr, 2, sets + 1, sizes + 1, 4, &format_desc_);
-  if (status != noErr) {
-    LOG_ERROR("Failed to create {} format description: {}", GetDecoderName(), status);
-    return false;
-  }
+  format_desc_ = next_format;
 
   VTDecompressionOutputCallbackRecord callback = {};
   callback.decompressionOutputCallback = &DecodeCallback;
@@ -504,35 +601,6 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
   CFMutableDictionaryRef output_attributes = CFDictionaryCreateMutable(
       kCFAllocatorDefault, 3, &kCFTypeDictionaryKeyCallBacks,
       &kCFTypeDictionaryValueCallBacks);
-  int32_t pixel_format = native_video_output_
-      ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-      : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-  if (hevc_ && !sps.empty()) {
-    // Decode-side mirror of the encoder's verification: the incoming SPS is
-    // the bitstream's own ground truth. chroma_format_idc=3 means the remote
-    // encoder truly emitted 4:4:4 — requesting the matching output format
-    // keeps the decoded chroma intact instead of letting VideoToolbox
-    // decimate it to 4:2:0 on output. Bit depth picks the 10-bit (x444/xf44)
-    // or 8-bit (444v) biplanar variant.
-    if (const auto chroma = ParseHevcSpsChroma(sps.data(), sps.size())) {
-      if (chroma->chroma_format_idc == 3) {
-        const bool ten_bit = chroma->bit_depth_luma_minus8 > 0;
-        // The encoder pipeline pairs full-range xf44 capture with full-range
-        // output; VideoToolbox converts transparently when the encoded
-        // bitstream's VUI says otherwise, so full-range is the safe default.
-        pixel_format = ten_bit
-            ? kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
-            : kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange;
-        if (!chroma_mode_logged_) {
-          chroma_mode_logged_ = true;
-          LOG_INFO(
-              "VideoToolbox decoder true-color output: chroma_format_idc=3, "
-              "bit_depth={}, requesting {}",
-              chroma->bit_depth_luma_minus8 + 8, ten_bit ? "xf44" : "444v");
-        }
-      }
-    }
-  }
   CFNumberRef pixel_format_number = CFNumberCreate(
       kCFAllocatorDefault, kCFNumberSInt32Type, &pixel_format);
   CFDictionarySetValue(output_attributes, kCVPixelBufferPixelFormatTypeKey,
@@ -558,6 +626,8 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
   // Failure to set the property (unsupported configuration) is harmless:
   // the session behaves exactly as before.
   if (status == noErr && decompression_session_) {
+    output_pixel_format_ = pixel_format;
+    format_pending_ = false;
     VTSessionSetProperty(decompression_session_,
                          kVTDecompressionPropertyKey_RealTime,
                          kCFBooleanTrue);

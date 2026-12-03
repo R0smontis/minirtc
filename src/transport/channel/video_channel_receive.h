@@ -8,6 +8,7 @@
 #define _VIDEO_CHANNEL_RECEIVE_H_
 
 #include <atomic>
+#include <mutex>
 
 #include "clock/system_clock.h"
 #include "ice_agent.h"
@@ -48,6 +49,7 @@ class VideoChannelReceive : public MediaChannel {
   /// Returns false while the decode consumer is behind; completed frames stay
   /// queued in that case. Settable before or after Initialize().
   void SetFrameAdmissionFunc(std::function<bool(bool is_keyframe)> frame_admission);
+  void NotifyDecodeSlotAvailable();
 
   /// Disable the adaptive video playout (jitter) buffer on the receiver.
   /// Settable before or after Initialize(); forwards live when the receiver
@@ -76,6 +78,8 @@ class VideoChannelReceive : public MediaChannel {
   uint32_t rtx_ssrc_ = 0;
   std::shared_ptr<IceAgent> ice_agent_ = nullptr;
   std::shared_ptr<IOStatistics> ice_io_statistics_ = nullptr;
+  // A decoder callback can wake this channel while Initialize replaces its receiver.
+  std::mutex decode_wakeup_mutex_;
   std::unique_ptr<RtpVideoReceiver> rtp_video_receiver_ = nullptr;
   std::optional<uint8_t> abs_send_time_ext_id_;
   std::function<bool(bool is_keyframe)> frame_admission_;

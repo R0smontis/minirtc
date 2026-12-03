@@ -280,6 +280,7 @@ class IceTransportController
   static constexpr int kMaxDecodeBacklog = 2;
   struct DecodeBacklog {
     std::atomic<int> pending{0};
+    std::weak_ptr<VideoChannelReceive> receiver;
     // Includes the currently running fallback, not just undispatched tasks.
     std::atomic<int> on_worker{0};
     int64_t last_submission_ms = 0;  // Accessed only on the RTP delivery thread.
@@ -287,7 +288,11 @@ class IceTransportController
   struct DecodeReservation {
     explicit DecodeReservation(const std::shared_ptr<DecodeBacklog>& backlog)
         : backlog(backlog), previously_pending(backlog->pending.fetch_add(1)) {}
-    ~DecodeReservation() { --backlog->pending; }
+    ~DecodeReservation() {
+      if (backlog->pending.fetch_sub(1) == kMaxDecodeBacklog) {
+        if (auto receiver = backlog->receiver.lock()) receiver->NotifyDecodeSlotAvailable();
+      }
+    }
     std::shared_ptr<DecodeBacklog> backlog;
     const int previously_pending;
   };

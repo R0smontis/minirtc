@@ -79,6 +79,12 @@ class DelayBasedBwe {
   friend class GoogCcStatePrinter;
   void IncomingPacketFeedback(const PacketResult& packet_feedback,
                               Timestamp at_time);
+  // Applies a settled probe without replaying its packet spacing into the
+  // delay detector. A probe burst and the sparse frames around it are not one
+  // send/receive pattern; mixing them can turn the burst tail into a delay
+  // trend and back the estimate off to the application's output rate.
+  Result ApplyProbeResult(DataRate bitrate, Timestamp at_time,
+                          std::optional<DataRate> acked_bitrate, bool in_alr);
   Result MaybeUpdateEstimate(std::optional<DataRate> acked_bitrate,
                              std::optional<DataRate> probe_bitrate,
                              bool recovered_from_overuse, bool in_alr,

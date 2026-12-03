@@ -51,7 +51,8 @@ class NackRequester {
   ~NackRequester();
 
  public:
-  std::vector<uint16_t> OnReceivedPacket(uint16_t seq_num, bool is_recovered);
+  enum class PacketSource { kOriginal, kRtx, kFec, kObsoleteOriginal };
+  std::vector<uint16_t> OnReceivedPacket(uint16_t seq_num, PacketSource source);
 
   std::vector<uint16_t> ProcessNacks();
   void OnNackBatchSent(const std::vector<uint16_t>& nack_batch,

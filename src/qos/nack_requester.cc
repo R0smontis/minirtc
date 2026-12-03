@@ -61,7 +61,7 @@ std::vector<uint16_t> NackRequester::ProcessNacks() {
 }
 
 std::vector<uint16_t> NackRequester::OnReceivedPacket(uint16_t seq_num,
-                                                      bool is_recovered) {
+                                                      PacketSource source) {
   if (!initialized_) {
     newest_seq_num_ = seq_num;
     initialized_ = true;
@@ -78,7 +78,7 @@ std::vector<uint16_t> NackRequester::OnReceivedPacket(uint16_t seq_num,
       // cannot be attributed to a specific request. Sampling from the first
       // request in that case folds retransmission backoff into the RTT and can
       // keep subsequent frames blocked for seconds.
-      if (is_recovered && nack_list_it->second.retries == 1 &&
+      if (source == PacketSource::kRtx && nack_list_it->second.retries == 1 &&
           !nack_list_it->second.sent_at_time.IsInfinite()) {
         const int64_t rtt_sample_ms =
             (clock_->CurrentTime() - nack_list_it->second.sent_at_time).ms();
@@ -86,13 +86,13 @@ std::vector<uint16_t> NackRequester::OnReceivedPacket(uint16_t seq_num,
       }
       nack_list_.erase(nack_list_it);
     }
-    if (!is_recovered) {
+    if (source == PacketSource::kOriginal) {
       UpdateReorderingStatistics(seq_num);
     }
     return {};
   }
 
-  if (is_recovered) {
+  if (source != PacketSource::kOriginal) {
     recovered_list_.insert(seq_num);
 
     // Remove old ones so we don't accumulate recovered packets.

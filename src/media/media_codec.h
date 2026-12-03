@@ -289,6 +289,10 @@ class MediaCodec {
   virtual std::string GetEncoderName() const { return ""; }
 
   virtual std::string GetDecoderName() const { return ""; }
+
+  // Called from an output callback on sustained encoder admission drops. Only
+  // signal here: a hardware session must be reconfigured on its encode queue.
+  virtual void NotifyEncoderOverload() {}
 };
 }  // namespace minirtc
 

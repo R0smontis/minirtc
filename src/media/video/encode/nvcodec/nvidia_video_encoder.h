@@ -6,10 +6,9 @@
 #include <functional>
 #include <memory>
 
-#include "NvEncoderCuda.h"
+#include "NvEncoder.h"
 #include "log.h"
 #include "media_codec.h"
-#include "nvcodec_common.h"
 
 namespace minirtc {
 
@@ -22,6 +21,8 @@ class NvidiaVideoEncoder : public MediaCodec {
   NvidiaVideoEncoder(std::shared_ptr<SystemClock> clock,
                      VideoCodecType codec = VideoCodecType::H264);
   virtual ~NvidiaVideoEncoder();
+
+  static bool IsSupported(VideoCodecType codec);
 
   int Init(const MediaCodecConfig& config) override;
 
@@ -91,8 +92,11 @@ class NvidiaVideoEncoder : public MediaCodec {
 
  private:
   std::shared_ptr<SystemClock> clock_ = nullptr;
+#if USE_CUDA
   int index_of_gpu_ = 0;
   CUdevice cuda_device_ = 0;
+  CUcontext cuda_context_ = nullptr;
+#endif
 
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
   // Microseconds spent in the two synchronous stages of the last Encode().
@@ -121,7 +125,9 @@ class NvidiaVideoEncoder : public MediaCodec {
   uint32_t key_frame_interval_ = 3000;
   uint32_t average_bitrate_ = MINIRTC_AVERAGE_BITRATE;
   uint32_t max_bitrate_ = static_cast<uint32_t>(MaxEncoderBitrateCap());
+  // Effective target frame rate: the last successfully applied reconfiguration.
   uint32_t max_fps_ = 60;
+  uint32_t min_fps_ = MINIRTC_MIN_FRAME_RATE;
   MediaCodecConfig initial_config_;
   NvEncoder* encoder_ = nullptr;
 #ifdef _WIN32
@@ -129,7 +135,6 @@ class NvidiaVideoEncoder : public MediaCodec {
   int64_t retry_backend_at_ms_ = 0;
   NvEncoderD3D11* directx_ = nullptr;  // Owned by encoder_.
 #endif
-  CUcontext cuda_context_ = nullptr;
   std::vector<std::vector<uint8_t>> encoded_packets_;
   std::vector<uint32_t> encoded_packet_qps_;
   unsigned char* encoded_image_ = nullptr;

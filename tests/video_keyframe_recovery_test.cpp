@@ -53,5 +53,35 @@ int main() {
     std::fprintf(stderr, "a lost parent blocked a complete IDR or a dependent delta escaped\n");
     return 1;
   }
+  // No new RTP and no periodic pass: the existing delta can only advance
+  // when the decoder releases capacity and notifies the receiver.
+  bool has_capacity = false;
+  bool refused = false;
+  receiver.SetPeriod(std::chrono::hours(1));
+  receiver.SetFrameAdmissionFunc([&](bool) {
+    std::lock_guard guard(mutex);
+    if (!has_capacity) {
+      refused = true;
+      available.notify_one();
+    }
+    return has_capacity;
+  });
+  if (!frame(116, 13500, 1, 9)) return 1;
+  receiver.Start();
+  lock.lock();
+  const bool held = available.wait_for(lock, std::chrono::seconds(2), [&] { return refused; });
+  has_capacity = true;
+  lock.unlock();
+  receiver.NotifyDecodeSlotAvailable();
+  lock.lock();
+  const bool resumed = available.wait_for(lock, std::chrono::seconds(2), [&] {
+    return delivered.back() == 9;
+  });
+  lock.unlock();
+  receiver.Stop();
+  if (!held || !resumed || delivered != std::vector<uint8_t>{1, 3, 4, 7, 8, 9}) {
+    std::fputs("decoder slot release failed to resume ordered delivery\n", stderr);
+    return 1;
+  }
   std::puts("video_keyframe_recovery_test: passed");
 }

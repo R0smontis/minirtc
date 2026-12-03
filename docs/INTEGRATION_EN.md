@@ -33,7 +33,7 @@ xmake f -p linux -a x86_64 -m release \
 xmake b minirtc
 ```
 
-On Windows, use `--USE_CUDA=true` with `CUDA_PATH` or `--CUDA_DIR`. A CUDA build also requires `hardware_acceleration=true` in `MiniRtcParams` to request the hardware path. VideoToolbox on Apple platforms does not require CUDA.
+Windows x64 includes D3D11 NVENC in the default build. To add NVDEC and CUDA-based NVENC, set `--USE_CUDA=true` and provide the SDK through `CUDA_PATH` or `--CUDA_DIR`. Set `hardware_acceleration=true` in `MiniRtcParams` to request a hardware codec. Apple platforms use VideoToolbox.
 
 ### iOS
 

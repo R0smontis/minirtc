@@ -1,7 +1,6 @@
 #include "nvcodec_api.h"
 
-#ifdef _WIN32
-#else
+#ifndef _WIN32
 #include <dlfcn.h>
 #endif
 
@@ -14,10 +13,14 @@ namespace minirtc {
 // Successful loads are process-lifetime. Unloading NVIDIA's driver modules
 // while codecs or driver callbacks may still exist leaves cached entry points
 // dangling and lets one transport invalidate another.
-static bool cuda_driver_loaded = false;
 static bool nvencode_api_loaded = false;
-static bool nvdecode_api_loaded = false;
 static std::mutex nvcodec_dll_mutex;
+
+#if USE_CUDA
+static bool cuda_driver_loaded = false;
+static bool nvdecode_api_loaded = false;
+static void* nvcuda_dll = nullptr;
+static void* nvcuvid_dll = nullptr;
 
 TcuInit cuInit_ld = NULL;
 TcuDeviceGet cuDeviceGet_ld = NULL;
@@ -60,24 +63,17 @@ TcuvidCtxLockDestroy cuvidCtxLockDestroy_ld = NULL;
 TcuvidCreateVideoParser cuvidCreateVideoParser_ld = NULL;
 TcuvidParseVideoData cuvidParseVideoData_ld = NULL;
 TcuvidDestroyVideoParser cuvidDestroyVideoParser_ld = NULL;
+#endif
 
 TNvEncodeAPICreateInstance NvEncodeAPICreateInstance_ld = NULL;
 TNvEncodeAPIGetMaxSupportedVersion NvEncodeAPIGetMaxSupportedVersion_ld = NULL;
 
-#ifdef _WIN32
-static HMODULE nvcuda_dll = NULL;
-static HMODULE nvcuvid_dll = NULL;
-static HMODULE nvencodeapi_dll = NULL;
-#else
-static void* nvcuda_dll = NULL;
-static void* nvcuvid_dll = NULL;
-static void* nvencodeapi_dll = NULL;
-#endif
+static void* nvencodeapi_dll = nullptr;
 
 static int LoadLibraryHelper(void** library, const char* winLib,
                              const char* linuxLib) {
 #ifdef _WIN32
-  *library = LoadLibraryA(winLib);
+  *library = LoadLibraryExA(winLib, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
 #else
   *library = dlopen(linuxLib, RTLD_LAZY);
 #endif
@@ -103,6 +99,7 @@ static void FreeLibraryHelper(void** library) {
   }
 }
 
+#if USE_CUDA
 static void ResetCudaFunctions() {
   cuInit_ld = NULL;
   cuDeviceGet_ld = NULL;
@@ -147,6 +144,7 @@ static void ResetNvDecodeFunctions() {
   cuvidParseVideoData_ld = NULL;
   cuvidDestroyVideoParser_ld = NULL;
 }
+#endif
 
 static void ResetNvEncodeFunctions() {
   NvEncodeAPICreateInstance_ld = NULL;
@@ -156,7 +154,7 @@ static void ResetNvEncodeFunctions() {
 static int LoadFunctionHelper(void* library, void** func,
                               const char* funcName) {
 #ifdef _WIN32
-  *func = GetProcAddress((HMODULE)library, funcName);
+  *func = reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(library), funcName));
 #else
   *func = dlsym(library, funcName);
 #endif
@@ -167,6 +165,7 @@ static int LoadFunctionHelper(void* library, void** func,
   return 0;
 }
 
+#if USE_CUDA
 int LoadCudaDriver() {
   std::lock_guard<std::mutex> lock(nvcodec_dll_mutex);
 
@@ -268,13 +267,13 @@ int LoadNvDecodeApi() {
   LOG_INFO("Load NVDEC API success");
   return 0;
 }
+#endif
 
 int LoadNvEncodeApi() {
-  if (LoadCudaDriver() != 0) return -1;
   std::lock_guard<std::mutex> lock(nvcodec_dll_mutex);
   if (nvencode_api_loaded) return 0;
 
-  if (LoadLibraryHelper(reinterpret_cast<void**>(&nvencodeapi_dll),
+  if (LoadLibraryHelper(&nvencodeapi_dll,
                         "nvEncodeAPI64.dll", "libnvidia-encode.so.1") != 0) {
     return -1;
   }
@@ -284,7 +283,7 @@ int LoadNvEncodeApi() {
       LoadFunctionHelper(nvencodeapi_dll,
                          (void**)&NvEncodeAPIGetMaxSupportedVersion_ld,
                          "NvEncodeAPIGetMaxSupportedVersion") != 0) {
-    FreeLibraryHelper(reinterpret_cast<void**>(&nvencodeapi_dll));
+    FreeLibraryHelper(&nvencodeapi_dll);
     ResetNvEncodeFunctions();
     return -1;
   }
@@ -294,6 +293,7 @@ int LoadNvEncodeApi() {
   return 0;
 }
 
+#if USE_CUDA
 int LoadNvCodecDll() {
   const int encode = LoadNvEncodeApi();
   const int decode = LoadNvDecodeApi();
@@ -342,5 +342,6 @@ int LoadCudaGraphicsInterop() {
   LOG_INFO("Load CUDA/OpenGL interop API success");
   return 0;
 }
+#endif
 #endif
 }  // namespace minirtc

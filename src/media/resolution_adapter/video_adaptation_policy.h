@@ -321,6 +321,29 @@ public:
     return NextHigherFrameRateCap(current_cap, configured_fps) != 0;
   }
 
+  // Whether bandwidth pressure may proactively spend frame rate to buy
+  // pixels. MaintainFrameRate exists to keep the configured cadence: under a
+  // bandwidth squeeze it must shrink resolution, not halve the frame rate and
+  // then let the larger spatial rung pass the probe at the lowered bar.
+  // Balanced and MaintainResolution users explicitly chose pixels over motion,
+  // so the proactive temporal trade remains theirs.
+  static bool ShouldTradeFpsCapForBandwidth(
+      MiniRtcVideoDegradationPreference preference) {
+    return preference != MiniRtcVideoDegradationPreference::MaintainFrameRate;
+  }
+
+  // Whether a cap step-up must wait for the spatial size to return to native.
+  // That requirement protects pixel-priority modes from a bandwidth-driven
+  // cap/fps ping-pong, but it is a ratchet for MaintainFrameRate: when the
+  // link cannot afford native at any cap, the cap can never climb back even
+  // though the encoder sustains the lower cadence. Frame-rate priority
+  // recovers on encoder health alone; the reactive frame-health ladder still
+  // steps it down again if the higher cadence cannot be held.
+  static bool FpsCapStepUpNeedsNativeResolution(
+      MiniRtcVideoDegradationPreference preference) {
+    return preference != MiniRtcVideoDegradationPreference::MaintainFrameRate;
+  }
+
   // Env kill-switch resolution, kept as a pure function of the raw value so
   // the exact parsing contract is unit-testable. Default on; MINIRTC_FPS_CAP_LADDER=0
   // reverts to the static max_frame_rate behavior for exact A/B measurement.

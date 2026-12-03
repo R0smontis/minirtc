@@ -7,19 +7,22 @@
 #ifndef _NVCODEC_API_H_
 #define _NVCODEC_API_H_
 
-#if __WIN32__
+#ifdef _WIN32
 #include <Windows.h>
 #endif
 
 #include <iostream>
 
+#include "nvEncodeAPI.h"
+#if USE_CUDA
 #include "cuda.h"
 #include "cuviddec.h"
-#include "nvEncodeAPI.h"
 #include "nvcuvid.h"
+#endif
 
 namespace minirtc {
 
+#if USE_CUDA
 // nvcuda.dll
 typedef CUresult (*TcuInit)(unsigned int Flags);
 
@@ -141,19 +144,19 @@ extern TcuvidCreateVideoParser cuvidCreateVideoParser_ld;
 extern TcuvidParseVideoData cuvidParseVideoData_ld;
 extern TcuvidDestroyVideoParser cuvidDestroyVideoParser_ld;
 
+int LoadNvCodecDll();
+int LoadCudaDriver();
+int LoadNvDecodeApi();
+#endif
+
 // nvEncodeAPI64.dll
-typedef NVENCSTATUS (*TNvEncodeAPICreateInstance)(
-    NV_ENCODE_API_FUNCTION_LIST *functionList);
-typedef NVENCSTATUS (*TNvEncodeAPIGetMaxSupportedVersion)(uint32_t *version);
+using TNvEncodeAPICreateInstance = decltype(&::NvEncodeAPICreateInstance);
+using TNvEncodeAPIGetMaxSupportedVersion = decltype(&::NvEncodeAPIGetMaxSupportedVersion);
 
 extern TNvEncodeAPICreateInstance NvEncodeAPICreateInstance_ld;
 extern TNvEncodeAPIGetMaxSupportedVersion NvEncodeAPIGetMaxSupportedVersion_ld;
 
-int LoadNvCodecDll();
-// A failed load in one direction must not unload the other direction's API.
-int LoadCudaDriver();
 int LoadNvEncodeApi();
-int LoadNvDecodeApi();
 
 }  // namespace minirtc
 #endif

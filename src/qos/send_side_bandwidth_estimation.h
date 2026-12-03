@@ -145,6 +145,10 @@ class SendSideBandwidthEstimation {
   // TODO(srte): This seems to be called even when limits haven't changed, that
   // should be cleaned up.
   void ApplyTargetLimits(Timestamp at_time);
+  // Runs the controlled target dip and turns its loss response into a
+  // temporary capacity ceiling.
+  void UpdateRateSensitivityTest(Timestamp at_time, float loss,
+                                 BandwidthUsage delay_state, bool in_alr);
 
   std::unique_ptr<LossBasedBweV2> loss_based_bwe_ =
       std::make_unique<LossBasedBweV2>();
@@ -159,6 +163,22 @@ class SendSideBandwidthEstimation {
 
   std::optional<DataRate> acknowledged_rate_;
   DataRate current_target_;
+  // Controlled loss-sensitivity test: a short, small target dip distinguishes
+  // random loss (loss unchanged) from a rate-dependent policer/bottleneck
+  // (loss falls when the rate falls). A later small step up checks whether the
+  // capacity ceiling can be raised again. The result is a temporary ceiling.
+  bool loss_test_active_ = false;
+  bool loss_test_upward_ = false;
+  Timestamp loss_test_start_ = Timestamp::MinusInfinity();
+  Timestamp loss_test_last_update_ = Timestamp::MinusInfinity();
+  Timestamp next_loss_test_time_ = Timestamp::MinusInfinity();
+  int loss_test_samples_ = 0;
+  DataRate loss_test_baseline_target_;
+  DataRate loss_test_test_target_;
+  DataRate loss_test_baseline_ceiling_;
+  float loss_test_baseline_loss_ = 0.0f;
+  float loss_test_lowest_loss_ = 1.0f;
+  std::optional<DataRate> rate_ceiling_;
   DataRate last_logged_target_;
   DataRate min_bitrate_configured_;
   DataRate max_bitrate_configured_;

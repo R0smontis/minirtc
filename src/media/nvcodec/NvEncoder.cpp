@@ -497,12 +497,30 @@ void NvEncoder::GetEncodedPacket(std::vector<NV_ENC_OUTPUT_PTR> &vOutputBuffer,
   int iEnd = bOutputDelay ? m_iToSend - m_nOutputDelay : m_iToSend;
   for (; m_iGot < iEnd; m_iGot++) {
     WaitForCompletionEvent(m_iGot % m_nEncoderBuffer);
-    NV_ENC_LOCK_BITSTREAM lockBitstreamData = {NV_ENC_LOCK_BITSTREAM_VER};
-    lockBitstreamData.outputBitstream =
-        vOutputBuffer[m_iGot % m_nEncoderBuffer];
-    lockBitstreamData.doNotWait = false;
-    lockBitstreamData.getRCStats = 1;
-    NVENC_API_CALL(m_nvenc.nvEncLockBitstream(m_hEncoder, &lockBitstreamData));
+    const auto outputBitstream = vOutputBuffer[m_iGot % m_nEncoderBuffer];
+    NV_ENC_LOCK_BITSTREAM lockBitstreamData;
+    const auto lockBitstream = [&](bool doNotWait) {
+      lockBitstreamData = {NV_ENC_LOCK_BITSTREAM_VER};
+      lockBitstreamData.outputBitstream = outputBitstream;
+      lockBitstreamData.doNotWait = doNotWait;
+      lockBitstreamData.getRCStats = 1;
+      return m_nvenc.nvEncLockBitstream(m_hEncoder, &lockBitstreamData);
+    };
+    bool doNotWait = false;
+#if defined(_WIN32)
+    // D3D11 async mode reaches here after the completion event signals.
+    doNotWait = m_eDeviceType == NV_ENC_DEVICE_TYPE_DIRECTX &&
+                !m_bIsDX12Encode && m_initializeParams.enableEncodeAsync;
+#endif
+    auto lockStatus = lockBitstream(doNotWait);
+    if (doNotWait && lockStatus == NV_ENC_ERR_LOCK_BUSY) {
+      lockStatus = lockBitstream(false);
+    }
+    if (lockStatus != NV_ENC_SUCCESS) {
+      NVENC_THROW_ERROR("nvEncLockBitstream returned error " +
+                            std::to_string(lockStatus),
+                        lockStatus);
+    }
 
     uint8_t *pData = (uint8_t *)lockBitstreamData.bitstreamBufferPtr;
     if (vPacket.size() < i + 1) {

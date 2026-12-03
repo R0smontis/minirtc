@@ -24,8 +24,13 @@ VideoChannelReceive::VideoChannelReceive(
 VideoChannelReceive::~VideoChannelReceive() {}
 
 void VideoChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
-  rtp_video_receiver_ =
-      std::make_unique<RtpVideoReceiver>(clock_, ice_io_statistics_);
+  auto receiver = std::make_unique<RtpVideoReceiver>(clock_, ice_io_statistics_);
+  {
+    std::lock_guard lock(decode_wakeup_mutex_);
+    receiver.swap(rtp_video_receiver_);
+  }
+  // Joining the previous RTP thread must not block its last decode notification.
+  receiver.reset();
   rtp_video_receiver_->SetLogContext(channel_name_);
   rtp_video_receiver_->SetMediaConfig(ssrc_, rtx_ssrc_, payload_type);
   rtp_video_receiver_->SetFecEnabled(fec_enabled_);
@@ -80,6 +85,11 @@ void VideoChannelReceive::SetFrameAdmissionFunc(
   if (rtp_video_receiver_) {
     rtp_video_receiver_->SetFrameAdmissionFunc(frame_admission_);
   }
+}
+
+void VideoChannelReceive::NotifyDecodeSlotAvailable() {
+  std::lock_guard lock(decode_wakeup_mutex_);
+  if (rtp_video_receiver_) rtp_video_receiver_->NotifyDecodeSlotAvailable();
 }
 
 void VideoChannelReceive::SetVideoJitterBufferDisabled(bool disabled) {

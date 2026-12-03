@@ -43,6 +43,7 @@
 #include "rtp_fec.h"
 
 using namespace minirtc;
+using PacketSource = NackRequester::PacketSource;
 
 namespace {
 
@@ -417,15 +418,15 @@ int main() {
     nack.SetFecActive(true);
     nack.UpdateRtt(30);  // base delay clamp(30/4,0,10) = 7ms;
                          // FEC holdoff clamp(30/3,6,12) = 10ms — must dominate.
-    nack.OnReceivedPacket(100, false);
-    nack.OnReceivedPacket(101, false);
-    auto fired = nack.OnReceivedPacket(103, false);  // 102 missing
+    nack.OnReceivedPacket(100, PacketSource::kOriginal);
+    nack.OnReceivedPacket(101, PacketSource::kOriginal);
+    auto fired = nack.OnReceivedPacket(103, PacketSource::kOriginal);  // 102 missing
     size_t nacks_at_t0 = fired.size();
     clock->Advance(8);
     auto fired2 = nack.ProcessNacks();
     size_t nacks_at_t8 = fired2.size();
     clock->Advance(1);
-    nack.OnReceivedPacket(102, /*is_recovered=*/true);
+    nack.OnReceivedPacket(102, PacketSource::kFec);
     clock->Advance(5);
     auto fired3 = nack.ProcessNacks();
     size_t nacks_after_repair = fired3.size();
@@ -446,8 +447,8 @@ int main() {
     NackRequester nack(clock);
     nack.SetFecActive(true);
     nack.UpdateRtt(30);
-    nack.OnReceivedPacket(200, false);
-    auto fired = nack.OnReceivedPacket(205, false);  // 201..204 missing
+    nack.OnReceivedPacket(200, PacketSource::kOriginal);
+    auto fired = nack.OnReceivedPacket(205, PacketSource::kOriginal);  // 201..204 missing
     clock->Advance(8);
     auto fired2 = nack.ProcessNacks();
     size_t total = fired.size() + fired2.size();
@@ -457,8 +458,8 @@ int main() {
     auto clock2 = std::make_shared<ManualClock>(2000);
     NackRequester nack2(clock2);
     nack2.UpdateRtt(30);
-    nack2.OnReceivedPacket(200, false);
-    nack2.OnReceivedPacket(205, false);
+    nack2.OnReceivedPacket(200, PacketSource::kOriginal);
+    nack2.OnReceivedPacket(205, PacketSource::kOriginal);
     clock2->Advance(8);
     auto fired3 = nack2.ProcessNacks();
     std::printf("    fec-active=false burst nacks after 8 ms: %zu\n",
@@ -474,15 +475,43 @@ int main() {
     auto clock = std::make_shared<ManualClock>(3000);
     NackRequester nack(clock);
     nack.UpdateRtt(30);
-    nack.OnReceivedPacket(300, false);
-    nack.OnReceivedPacket(301, false);
-    auto fired = nack.OnReceivedPacket(303, false);
+    nack.OnReceivedPacket(300, PacketSource::kOriginal);
+    nack.OnReceivedPacket(301, PacketSource::kOriginal);
+    auto fired = nack.OnReceivedPacket(303, PacketSource::kOriginal);
     clock->Advance(8);
     auto fired2 = nack.ProcessNacks();
     size_t total = fired.size() + fired2.size();
     std::printf("    fec-off isolated-loss nacks after 8 ms: %zu (want 1)\n",
                 total);
     CHECK(total == 1);
+  }
+
+  std::puts("\n[4d] Only a retransmission can sample RTT after a NACK");
+  {
+    auto clock = std::make_shared<ManualClock>(4000);
+    NackRequester nack(clock);
+    nack.SetFecActive(true);
+    nack.UpdateRtt(150);
+    nack.OnReceivedPacket(400, PacketSource::kOriginal);
+    nack.OnReceivedPacket(404, PacketSource::kOriginal);
+    clock->Advance(12);
+    const auto batch = nack.ProcessNacks();
+    CHECK(batch == (std::vector<uint16_t>{401, 402, 403}));
+    nack.OnNackBatchSent(batch, true);
+
+    clock->Advance(10);
+    nack.OnReceivedPacket(401, PacketSource::kFec);
+    CHECK(nack.RttMs() == 150);
+    nack.OnReceivedPacket(402, PacketSource::kObsoleteOriginal);
+    CHECK(nack.RttMs() == 150);
+
+    // Both arrivals above cancel their pending retries. The remaining gap
+    // gets one genuine RTX response and still contributes an RTT sample.
+    clock->Advance(170);
+    CHECK(nack.ProcessNacks() == (std::vector<uint16_t>{403}));
+    nack.OnReceivedPacket(403, PacketSource::kRtx);
+    CHECK(nack.RttMs() > 150);
+    CHECK(!nack.HasPendingNacks());
   }
 
   std::printf("\n=== %s: %d failure%s ===\n",

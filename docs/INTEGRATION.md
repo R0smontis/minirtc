@@ -33,7 +33,7 @@ xmake f -p linux -a x86_64 -m release \
 xmake b minirtc
 ```
 
-Windows 可使用 `--USE_CUDA=true` 配合 `CUDA_PATH` 或 `--CUDA_DIR` 指定 SDK。编入 CUDA 后仍需在 `MiniRtcParams` 中设置 `hardware_acceleration=true`；Apple 的 VideoToolbox 不需要 CUDA。
+Windows x64 默认构建已包含 D3D11 NVENC。需要 NVDEC 或 CUDA 输入的 NVENC 时，再设置 `--USE_CUDA=true`，通过 `CUDA_PATH` 或 `--CUDA_DIR` 指定 SDK 路径。要启用硬件编解码，请在 `MiniRtcParams` 中设置 `hardware_acceleration=true`。Apple 平台使用 VideoToolbox。
 
 ### iOS
 

@@ -1234,7 +1234,15 @@ int IceTransport::AddDataStream(const std::string& stream_id, bool reliable) {
 void IceTransport::AppendLocalSenderSsrcAttributes(
     bool include_video_rtx, std::string& video_attributes,
     std::string& audio_attributes, std::string& data_attributes) {
+  const bool remote_accepts = remote_accepts_video_.load(std::memory_order_relaxed);
+  if (direct_policy_.enabled()) {
+    const bool sends = remote_accepts && !video_stream_ids_.empty();
+    const bool receives = remote_sends_video_ && (on_receive_video_ || on_receive_encoded_video_);
+    if (!sends) video_attributes += receives ? "a=recvonly\n" : "a=inactive\n";
+    else if (!receives) video_attributes += "a=sendonly\n";
+  }
   for (const auto& stream_id : video_stream_ids_) {
+    if (!remote_accepts) break;
     const uint32_t ssrc =
         ice_transport_controller_->AddVideoSendChannel(stream_id);
     video_senders_ssrc_[stream_id] = ssrc;
@@ -1571,10 +1579,21 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
          candidate_start != std::string::npos ? candidate_start : end_of_sdp});
     std::string video_sdp =
         remote_sdp.substr(video_start, video_end - video_start);
+    if (direct_policy_.enabled()) {
+      const auto direction = GetMediaDirection(video_sdp);
+      remote_accepts_video_.store(direction == RtpExtensionDirection::kSendRecv ||
+                                  direction == RtpExtensionDirection::kRecvOnly,
+                                  std::memory_order_relaxed);
+      remote_sends_video_ = direction == RtpExtensionDirection::kSendRecv ||
+                            direction == RtpExtensionDirection::kSendOnly;
+    }
     ParseSsrcFromSdpAndRemove(video_sdp, video_ssrc_map, "video",
                               &video_rtx_ssrc_map);
-    video_receivers_ssrc_ = video_ssrc_map;
-    video_receivers_rtx_ssrc_ = video_rtx_ssrc_map;
+    if (!direct_policy_.enabled() ||
+        (remote_sends_video_ && (on_receive_video_ || on_receive_encoded_video_))) {
+      video_receivers_ssrc_ = std::move(video_ssrc_map);
+      video_receivers_rtx_ssrc_ = std::move(video_rtx_ssrc_map);
+    }
     media_stream_sdp += video_sdp;
   }
 
@@ -1897,6 +1916,7 @@ std::vector<rtp::PAYLOAD_TYPE> IceTransport::GetNegotiatedCapabilities() {
 
 int IceTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                                  const std::string& stream_name) {
+  if (!remote_accepts_video_.load(std::memory_order_relaxed)) return -1;
   if (!component_state_tracker_.IsUsable()) {
     const NiceComponentState state = state_.load();
     LOG_ERROR("Ice is not connected, state = [{}]",

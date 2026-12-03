@@ -20,6 +20,7 @@ std::unique_ptr<NvEncoderD3D11> NvEncoderD3D11::Create(uint32_t width,
     if (FAILED(adapter->GetDesc1(&desc)) || desc.VendorId != 0x10de ||
         (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
       continue;
+    if (LoadNvEncodeApi() != 0) return {};
     ComPtr<ID3D11Device> device;
     if (SUCCEEDED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN,
                                     nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,

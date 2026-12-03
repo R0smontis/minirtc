@@ -64,6 +64,11 @@ constexpr int kWidth = 320;
 constexpr int kHeight = 192;
 constexpr uint8_t kBandValues[4] = {0, 2, 253, 255};
 constexpr int kBandCount = 4;
+constexpr uint8_t kVideoRangeBandValues[kBandCount] = {16, 71, 180, 235};
+constexpr uint8_t kVideoRangeCb = 100;
+constexpr uint8_t kVideoRangeCr = 152;
+constexpr int64_t kDecodeCaptureUs = 1'000'000;
+constexpr int64_t kDecodeReceiveUs = 1'017'000;
 // Tolerances for the lossy round trip. Flat interiors compress almost
 // exactly at a generous bitrate, so the spread inside one band and the
 // deviation of the two interior bands from their input level stay in low
@@ -152,14 +157,17 @@ int CopyOwnerToNv12(void* owner, uint8_t* destination, size_t destination_size) 
   return result;
 }
 
-bool CreateNativeInput(int width, int height, NativeInput* out) {
+bool CreateNativeInput(int width, int height, NativeInput* out,
+                       bool full_range = true) {
   CVPixelBufferRef pixel_buffer = nullptr;
   NSDictionary* attributes = @{
     (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
     (id)kCVPixelBufferMetalCompatibilityKey : @YES,
   };
+  const OSType format = full_range ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                                   : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
   if (CVPixelBufferCreate(
-          nullptr, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+          nullptr, width, height, format,
           (__bridge CFDictionaryRef)attributes, &pixel_buffer) != kCVReturnSuccess ||
       !pixel_buffer) {
     std::printf("FAIL: could not create input CVPixelBuffer\n");
@@ -188,15 +196,25 @@ bool CreateNativeInput(int width, int height, NativeInput* out) {
   const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 0);
   const size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 1);
   const int band_height = height / kBandCount;
+  const uint8_t* bands = full_range ? kBandValues : kVideoRangeBandValues;
   for (int band = 0; band < kBandCount; ++band) {
     const int row_begin = band * band_height;
     const int row_end = (band == kBandCount - 1) ? height : row_begin + band_height;
     for (int row = row_begin; row < row_end; ++row) {
-      memset(y_plane + row * y_stride, kBandValues[band], width);
+      memset(y_plane + row * y_stride, bands[band], width);
     }
   }
   for (int row = 0; row < height / 2; ++row) {
-    memset(uv_plane + row * uv_stride, 128, width);
+    auto* uv = uv_plane + row * uv_stride;
+    const int band = row * 2 / band_height;
+    if (full_range || band == 0 || band == kBandCount - 1) {
+      memset(uv, 128, width);
+    } else {
+      for (int x = 0; x < width; x += 2) {
+        uv[x] = kVideoRangeCb;
+        uv[x + 1] = kVideoRangeCr;
+      }
+    }
   }
   CVPixelBufferUnlockBaseAddress(pixel_buffer, 0);
 
@@ -277,6 +295,8 @@ struct DecodedOutput {
   size_t y_stride = 0;
   size_t uv_stride = 0;
   OSType pixel_format = 0;
+  int64_t captured_us = 0;
+  int64_t received_us = 0;
   bool bt709 = false;
   bool had_matrix_attachment = false;
   bool native_descriptor = false;
@@ -294,16 +314,21 @@ struct DecodeResult {
 // borrowed CVPixelBuffer descriptor; the planes are copied inside the
 // callback, which is the only scope where the descriptor is valid.
 DecodedOutput DecodeOneFrame(VideoToolboxDecoder* decoder,
-                             const uint8_t* bits, size_t size) {
+                             const uint8_t* bits, size_t size,
+                             bool inline_decode = false) {
   auto state = std::make_shared<DecodeResult>();
 
   auto received = std::make_unique<ReceivedFrame>(bits, size);
-  received->SetCapturedTimestamp(0);
-  received->SetReceivedTimestamp(0);
-  const int rc = decoder->Decode(
-      std::move(received), [state](const DecodedFrame* decoded) {
+  received->SetCapturedTimestamp(kDecodeCaptureUs);
+  received->SetReceivedTimestamp(kDecodeReceiveUs);
+  std::function<void(const DecodedFrame*)> on_decoded =
+      [state](const DecodedFrame* decoded) {
         std::lock_guard<std::mutex> lock(state->mutex);
         state->output.fired = true;
+        if (decoded) {
+          state->output.captured_us = decoded->CapturedTimestamp();
+          state->output.received_us = decoded->ReceivedTimestamp();
+        }
         const MiniRtcNativeVideoFrame* native =
             decoded ? decoded->NativeFrame() : nullptr;
         if (native && native->type == MiniRtcNativeVideoFrameCVPixelBuffer &&
@@ -339,7 +364,12 @@ DecodedOutput DecodeOneFrame(VideoToolboxDecoder* decoder,
           }
         }
         state->cv.notify_all();
-      });
+      };
+  const int rc = inline_decode
+      ? decoder->TryDecodeInline(*received, on_decoded).value_or(-1)
+      : decoder->Decode(std::move(received), std::move(on_decoded));
+  // Inline submission may return before VideoToolbox consumes its sample.
+  received.reset();
   DecodedOutput output;
   if (rc != 0) {
     return output;  // submission rejected — fired stays false
@@ -428,6 +458,21 @@ std::vector<NaluSpan> ParseNalus(const std::vector<uint8_t>& bits, bool hevc) {
     spans.push_back(span);
   }
   return spans;
+}
+
+std::vector<uint8_t> WithMixedStartCodes(const std::vector<uint8_t>& bits,
+                                         const std::vector<NaluSpan>& spans) {
+  constexpr uint8_t kStartCode[] = {0, 0, 0, 1};
+  std::vector<uint8_t> mixed;
+  mixed.reserve(bits.size());
+  for (size_t i = 0; i < spans.size(); ++i) {
+    const auto& span = spans[i];
+    mixed.insert(mixed.end(), std::begin(kStartCode) + (i % 2 == 0),
+                 std::end(kStartCode));
+    mixed.insert(mixed.end(), bits.begin() + span.offset,
+                 bits.begin() + span.offset + span.size);
+  }
+  return mixed;
 }
 
 bool IsParameterSetType(unsigned type, bool hevc) {
@@ -807,6 +852,58 @@ struct CodecHarness {
   std::unique_ptr<VideoToolboxEncoder> encoder;
 };
 
+void TestNativeRangeSwitch(VideoToolboxDecoder& decoder, VideoCodecType codec,
+                           const EncodedOutput& full_key) {
+  NativeInput studio_input;
+  CodecHarness studio(codec);
+  if (!CreateNativeInput(kWidth, kHeight, &studio_input, /*full_range=*/false) ||
+      !studio.InitEncoder()) {
+    ++failures;
+    return;
+  }
+  const auto key = EncodeOneFrame(studio.encoder.get(), studio_input.descriptor, 0);
+  const auto delta = EncodeOneFrame(studio.encoder.get(), studio_input.descriptor, 16'666);
+  CHECK(key.fired && key.keyframe && !key.bits.empty());
+  CHECK(delta.fired && !delta.keyframe && !delta.bits.empty());
+  if (key.bits.empty() || delta.bits.empty()) return;
+
+  const auto verify_studio = [&](const DecodedOutput& picture) {
+    CHECK(picture.native_descriptor && picture.width == kWidth && picture.height == kHeight);
+    CHECK(picture.pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+    CHECK(picture.bt709 && !picture.y_plane.empty() && !picture.uv_plane.empty());
+    if (picture.width != kWidth || picture.height != kHeight ||
+        picture.y_plane.empty() || picture.uv_plane.empty()) return;
+    for (int band = 0; band < kBandCount; ++band) {
+      const auto sample = SampleBand(picture, band, kHeight / kBandCount);
+      CHECK(std::abs(sample.mean_x1000 - kVideoRangeBandValues[band] * 1000) <=
+            kMaxInteriorError * 1000);
+    }
+    const size_t chroma = (3 * kHeight / (4 * kBandCount)) * picture.uv_stride + kWidth / 2;
+    CHECK(std::abs(picture.uv_plane[chroma] - kVideoRangeCb) <= kMaxInteriorError);
+    CHECK(std::abs(picture.uv_plane[chroma + 1] - kVideoRangeCr) <= kMaxInteriorError);
+  };
+
+  {
+    VideoToolboxDecoder fresh(studio.clock, /*native_video_output=*/true, codec);
+    CHECK(fresh.Init() == 0);
+    verify_studio(DecodeOneFrame(&fresh, key.bits.data(), key.bits.size()));
+  }
+  CHECK(!CanDecodeInlineBits(decoder, key.bits));
+  verify_studio(DecodeOneFrame(&decoder, key.bits.data(), key.bits.size()));
+  CHECK(CanDecodeInlineBits(decoder, delta.bits));
+  verify_studio(DecodeOneFrame(&decoder, delta.bits.data(), delta.bits.size(), /*inline_decode=*/true));
+
+  CHECK(!CanDecodeInlineBits(decoder, full_key.bits));
+  const auto full = DecodeOneFrame(&decoder, full_key.bits.data(), full_key.bits.size());
+  CHECK(full.native_descriptor && full.width == kWidth && full.height == kHeight);
+  CHECK(full.pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+  CHECK(full.bt709 && !full.y_plane.empty());
+  if (full.width == kWidth && full.height == kHeight && !full.y_plane.empty()) {
+    CHECK(SampleBand(full, 0, kHeight / kBandCount).mean_x1000 <= 4'000);
+    CHECK(SampleBand(full, 3, kHeight / kBandCount).mean_x1000 >= 251'000);
+  }
+}
+
 void RunCodecSuite(VideoCodecType codec, const NativeInput& input) {
   const bool hevc = codec == VideoCodecType::H265;
   std::printf("\n=== %s suite ===\n", CodecName(codec));
@@ -1032,24 +1129,35 @@ void RunCodecSuite(VideoCodecType codec, const NativeInput& input) {
   // here is attributable.
   const auto first_sets =
       ParameterSetBytes(key_output.bits, ParseNalus(key_output.bits, hevc), hevc);
-  const auto idr_sets =
-      ParameterSetBytes(idr_output.bits, ParseNalus(idr_output.bits, hevc), hevc);
+  const auto idr_nalus = ParseNalus(idr_output.bits, hevc);
+  const auto idr_sets = ParameterSetBytes(idr_output.bits, idr_nalus, hevc);
   std::printf("  parameter sets: first keyframe %zu bytes, forced IDR %zu bytes, "
               "byte-identical=%s\n",
               first_sets.size(), idr_sets.size(),
               first_sets == idr_sets ? "yes" : "NO");
   CHECK(!idr_sets.empty());
   CHECK(first_sets == idr_sets);
-  const bool same_params_idr = CanDecodeInlineBits(decoder, idr_output.bits);
+  const auto mixed_idr = WithMixedStartCodes(idr_output.bits, idr_nalus);
+  const bool same_params_idr = CanDecodeInlineBits(decoder, mixed_idr);
   CHECK(same_params_idr == true);
   std::printf("  warm decoder same-params IDR: %s (expected true)\n",
               same_params_idr ? "true" : "FALSE");
+  const auto mixed_picture = DecodeOneFrame(&decoder, mixed_idr.data(),
+                                            mixed_idr.size(), /*inline_decode=*/true);
+  CHECK(mixed_picture.native_descriptor && mixed_picture.width == kWidth &&
+        mixed_picture.height == kHeight && mixed_picture.pixel_format == key_decoded.pixel_format);
+  CHECK(mixed_picture.captured_us == kDecodeCaptureUs &&
+        mixed_picture.received_us == kDecodeReceiveUs);
+  CHECK(!mixed_picture.y_plane.empty());
+  if (!mixed_picture.y_plane.empty() && mixed_picture.height == kHeight) {
+    CHECK(SampleBand(mixed_picture, 3, band_height).mean_x1000 -
+          SampleBand(mixed_picture, 0, band_height).mean_x1000 > 240'000);
+  }
 
   // (d) Changed parameter sets: mutate SPS/PPS bytes inside the IDR access
   // unit. Raw-byte comparison against the cached sets flags the change,
   // which forces a format-description rebuild — never inline-decodable.
-  const auto mutated = MutateParameterSets(idr_output.bits,
-                                           ParseNalus(idr_output.bits, hevc), hevc);
+  const auto mutated = MutateParameterSets(idr_output.bits, idr_nalus, hevc);
   CHECK(!mutated.empty());
   // The mutation must actually differ from the emitted bytes, otherwise
   // this step proves nothing.
@@ -1076,7 +1184,7 @@ void RunCodecSuite(VideoCodecType codec, const NativeInput& input) {
   // recreate the session and produce output — CanDecodeInline=false never
   // means undecodable, only "must take the slow path".
   const DecodedOutput recovered =
-      DecodeOneFrame(&decoder, idr_output.bits.data(), idr_output.bits.size());
+      DecodeOneFrame(&decoder, mixed_idr.data(), mixed_idr.size());
   CHECK(recovered.fired);
   CHECK(recovered.native_descriptor);
   CHECK(!recovered.y_plane.empty());
@@ -1084,6 +1192,34 @@ void RunCodecSuite(VideoCodecType codec, const NativeInput& input) {
     const BandStats recovered_dark = SampleBand(recovered, 0, band_height);
     std::printf("  post-recovery decode produced output; dark band mean=%.3f\n",
                 recovered_dark.mean_x1000 / 1000.0);
+  }
+
+  TestNativeRangeSwitch(decoder, codec, key_output);
+
+  // A live encoder can replace parameter sets on overload, then change size
+  // while the same receiver keeps displaying the stream.
+  harness.encoder->NotifyEncoderOverload();
+  harness.encoder->ForceIdr();
+  auto verify_picture = [&](const MiniRtcNativeVideoFrame& frame, int64_t pts) {
+    const auto encoded = EncodeOneFrame(harness.encoder.get(), frame, pts);
+    CHECK(encoded.fired && !encoded.bits.empty());
+    if (encoded.bits.empty()) return;
+    const auto picture = DecodeOneFrame(&decoder, encoded.bits.data(), encoded.bits.size());
+    CHECK(picture.native_descriptor && picture.width == frame.width && picture.height == frame.height);
+    CHECK(picture.pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+    CHECK(picture.bt709 && !picture.y_plane.empty());
+    if (!picture.y_plane.empty() && picture.height == frame.height) {
+      const int rows = picture.height / kBandCount;
+      CHECK(SampleBand(picture, 3, rows).mean_x1000 - SampleBand(picture, 0, rows).mean_x1000 > 240'000);
+    }
+  };
+  verify_picture(input.descriptor, 50'000);
+  verify_picture(input.descriptor, 66'666);
+  NativeInput portrait;
+  if (CreateNativeInput(kHeight, kWidth, &portrait)) {
+    verify_picture(portrait.descriptor, 83'333);
+  } else {
+    ++failures;
   }
 }
 

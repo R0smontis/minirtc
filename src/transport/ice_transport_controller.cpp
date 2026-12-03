@@ -862,6 +862,7 @@ uint32_t IceTransportController::AddVideoReceiveChannel(
                                          std::make_shared<DecodeReservation>(backlog));
           }
         });
+    backlog->receiver = video_channel;
     video_channel->SetFrameAdmissionFunc([weak_self, backlog](bool keyframe) {
       auto self = weak_self.lock();
       if (!self || !self->is_running_.load() || !self->task_queue_decode_) return false;
@@ -2195,6 +2196,13 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     }
   }
 
+  if (encoded_frame_rate_window_updated && !zero_hz_idle && !capture_limited &&
+      media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent &&
+      sustained_high_encode_queue_drop && context->encoded_frame_rate_ready &&
+      context->measured_encoded_frame_rate < minimum_upgrade_frame_rate && context->codec) {
+    context->codec->NotifyEncoderOverload();
+  }
+
   // Resolution priority adapts temporal load through the frame dropper before
   // encoding. Keep its spatial detail while the network budget recovers.
   if (maintain_resolution) {
@@ -2537,12 +2545,8 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
                                      sustained_high_pacer_rejection,
                                      sustained_high_encode_queue_drop));
 
-  // D6a: before any spatial downgrade, consume temporal headroom. The pressure
-  // evidence here is broader than the spatial trigger above — it also fires
-  // for the frame-health signals that only MaintainFrameRate turns into a
-  // spatial step — because sacrificing 144->96 or 120->60 preserves razor-sharp
-  // native resolution, which every mode wants before blurring pixels. The
-  // ladder is a no-op unless the session is high-FPS and the feature is on.
+  // The same pressure can move the temporal or spatial ladder. The selected
+  // preference decides which one may move on this measurement window.
   const bool fps_ladder_pressure =
       startup_critical_encode_backlog || sustained_encode_backlog ||
       VideoAdaptationPolicy::ShouldDowngradeForFrameHealth(
@@ -2862,6 +2866,14 @@ void IceTransportController::ApplyFpsCapTransition(
     const char* cause, int64_t now_ms) {
   const int old_cap = EffectiveFrameRateCap(context);
   if (new_cap <= 0 || new_cap == old_cap) return;
+  // An active resolution probe is judging the encoder against the cadence it
+  // was launched at. Changing the cap now rewrites that frame-rate bar
+  // mid-trial: a 90->60 step landing inside a 1 s probe turned a measured
+  // 76 fps (below the 90 fps bar of 82) into a pass against the 60 fps bar of
+  // 55 and kept a size the launch cadence could not sustain. The probe's own
+  // backlog/frame-rate verdict ends it within a bounded window; defer the cap
+  // decision until then so the trial measures one operating point.
+  if (context->resolution_upgrade_probe_active) return;
   LOG_INFO("FPS cap step {}: {} -> {} (configured={}, cause={})",
            new_cap < old_cap ? "down" : "up", old_cap, new_cap,
            media_config_.max_frame_rate, cause);
@@ -2936,12 +2948,18 @@ void IceTransportController::EvaluateFpsCapLadder(
       now_ms - context->fps_cap_last_transition_ms >=
           VideoAdaptationPolicy::kFpsCapStepDownCooldownMs;
 
-  // Step down: the same pressure evidence that would otherwise trigger a
-  // spatial downgrade first consumes temporal headroom. This is strictly
-  // preferred for high-FPS screen content because it preserves native pixels.
+  // Fine spatial steps keep motion smooth without committing to a much lower
+  // cadence. At the spatial floor, reducing cadence can still relieve load.
   if (should_downgrade_for_health && stepdown_cooled &&
       VideoAdaptationPolicy::ShouldStepDownFpsCapBeforeResolution(
           configured, cap, pref, capture_limited)) {
+    if (pref == MiniRtcVideoDegradationPreference::MaintainFrameRate && resolution_adapter_) {
+      const auto lower = resolution_adapter_->GetNextLowerResolution(
+          context->target_width.value_or(context->source_width),
+          context->target_height.value_or(context->source_height),
+          context->source_width, context->source_height);
+      if (lower.first > 0) return;
+    }
     const int next = VideoAdaptationPolicy::NextLowerFrameRateCap(cap);
     ApplyFpsCapTransition(channel_name, context, next, "frame_health", now_ms);
     return;
@@ -2976,12 +2994,14 @@ void IceTransportController::EvaluateFpsCapLadder(
   // Anti-oscillation guard: encoded-rate health is measured at the encoder,
   // which the network does not limit, so a capped stream almost always reads
   // healthy and would step straight back up — only for the bandwidth ceiling
-  // to force it down again (an observed 48<->60 ping-pong). Resolution is the
-  // priority in every mode, so only recover the cap once the spatial size has
-  // itself recovered to native: while bandwidth still holds the resolution
-  // below the source, a higher cap would just re-tighten the same ceiling and
-  // cost pixels. Once native is restored the bandwidth constraint is no longer
-  // the binding one and a healthy cadence genuinely means temporal headroom.
+  // to force it down again (an observed 48<->60 ping-pong). Pixel-priority
+  // modes recover the cap only once the spatial size is native: a higher cap
+  // would shrink the affordable size and cost pixels. MaintainFrameRate is
+  // the opposite contract — it recovers the configured cadence on encoder
+  // health alone, because waiting for native would ratchet the cap down
+  // forever whenever the link cannot afford native at any cadence. A cadence
+  // change is also deferred while a spatial probe is measuring at the current
+  // one (ApplyFpsCapTransition enforces the same rule).
   const int64_t source_area =
       static_cast<int64_t>(context->source_width) * context->source_height;
   const int64_t current_area =
@@ -2989,9 +3009,13 @@ void IceTransportController::EvaluateFpsCapLadder(
       context->target_height.value_or(context->source_height);
   const bool resolution_at_native =
       source_area <= 0 || current_area >= source_area;
+  const bool native_required =
+      VideoAdaptationPolicy::FpsCapStepUpNeedsNativeResolution(
+          media_config_.video_degradation_preference);
+  const bool resolution_recovered = !native_required || resolution_at_native;
   if (!should_downgrade_for_health && healthy_now && stepup_held &&
       stepup_cooled && not_blocked && !capture_limited &&
-      resolution_at_native &&
+      !context->resolution_upgrade_probe_active && resolution_recovered &&
       VideoAdaptationPolicy::ShouldStepUpFpsCap(configured, cap)) {
     const int next =
         VideoAdaptationPolicy::NextHigherFrameRateCap(cap, configured);
@@ -4967,6 +4991,8 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
               target_width > 0 && target_height > 0 &&
               static_cast<int64_t>(target_width) * target_height <
                   static_cast<int64_t>(source_width) * source_height &&
+              VideoAdaptationPolicy::ShouldTradeFpsCapForBandwidth(
+                  media_config_.video_degradation_preference) &&
               VideoAdaptationPolicy::ShouldStepDownFpsCapBeforeResolution(
                   media_config_.max_frame_rate, EffectiveFrameRateCap(context),
                   media_config_.video_degradation_preference,
@@ -5223,6 +5249,8 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
                 VideoAdaptationPolicy::IsFpsCapLadderRelevant(
                     media_config_.max_frame_rate) &&
                 !context->zero_hz_detector.idle() &&
+                VideoAdaptationPolicy::ShouldTradeFpsCapForBandwidth(
+                    media_config_.video_degradation_preference) &&
                 VideoAdaptationPolicy::ShouldStepDownFpsCapBeforeResolution(
                     media_config_.max_frame_rate, EffectiveFrameRateCap(context),
                     media_config_.video_degradation_preference,

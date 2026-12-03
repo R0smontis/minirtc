@@ -13,11 +13,12 @@
 #include "video_toolbox/video_toolbox_encoder.h"
 #endif
 
-#if USE_CUDA && (defined(_WIN32) || (defined(__linux__) && defined(__x86_64__)))
-#define MINIRTC_HAS_CUDA_ENCODER 1
+#if (defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__) || USE_CUDA)) || \
+    (USE_CUDA && defined(__linux__) && defined(__x86_64__))
+#define MINIRTC_HAS_NVENC 1
 #include "nvcodec/nvidia_video_encoder.h"
 #else
-#define MINIRTC_HAS_CUDA_ENCODER 0
+#define MINIRTC_HAS_NVENC 0
 #endif
 
 #if defined(__ANDROID__)
@@ -60,8 +61,8 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateVideoEncoder(
 #endif
   if (codec_type == VideoCodecType::H265) {
     if (!hardware_acceleration) return nullptr;
-#if MINIRTC_HAS_CUDA_ENCODER
-    if (CheckIsCudaHevcEncodeSupported())
+#if MINIRTC_HAS_NVENC
+    if (NvidiaVideoEncoder::IsSupported(codec_type))
       return std::make_unique<NvidiaVideoEncoder>(clock, codec_type);
 #endif
 #if defined(_WIN32) || defined(_WIN64)
@@ -86,8 +87,8 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateVideoEncoder(
 
 #if defined(_WIN32) || defined(_WIN64)
   if (hardware_acceleration) {
-#if USE_CUDA
-    if (CheckIsCudaEncodeSupported()) {
+#if MINIRTC_HAS_NVENC
+    if (NvidiaVideoEncoder::IsSupported(codec_type)) {
       return std::make_unique<NvidiaVideoEncoder>(clock);
     }
 #endif
@@ -111,7 +112,7 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateVideoEncoder(
 #else
 #if USE_CUDA
   if (hardware_acceleration) {
-    if (CheckIsHardwareAccelerationSupported(VideoCodecType::H264)) {
+    if (NvidiaVideoEncoder::IsSupported(codec_type)) {
       return std::make_unique<NvidiaVideoEncoder>(clock);
     } else {
       return nullptr;
@@ -132,9 +133,8 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
   if (codec_type == VideoCodecType::H264 ||
       codec_type == VideoCodecType::H265) {
     if (hardware_acceleration) {
-#if MINIRTC_HAS_CUDA_ENCODER
-      if (codec_type == VideoCodecType::H265 ? CheckIsCudaHevcEncodeSupported()
-                                             : CheckIsCudaEncodeSupported()) {
+#if MINIRTC_HAS_NVENC
+      if (NvidiaVideoEncoder::IsSupported(codec_type)) {
         if (auto encoder = TryInitEncoder(
                 std::make_unique<NvidiaVideoEncoder>(clock, codec_type),
                 config)) {
@@ -187,8 +187,8 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateWindowsFallbackEncoder(
 bool VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
     VideoCodecType codec_type) {
   if (codec_type == VideoCodecType::H265) {
-#if MINIRTC_HAS_CUDA_ENCODER
-    if (CheckIsCudaHevcEncodeSupported()) return true;
+#if MINIRTC_HAS_NVENC
+    if (NvidiaVideoEncoder::IsSupported(codec_type)) return true;
 #endif
 #if defined(_WIN32) || defined(_WIN64)
     return WmfVideoEncoder::IsSupported(codec_type);
@@ -205,15 +205,15 @@ bool VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
     return false;
   }
 #if defined(_WIN32) || defined(_WIN64)
-#if USE_CUDA
-  if (CheckIsCudaEncodeSupported()) return true;
+#if MINIRTC_HAS_NVENC
+  if (NvidiaVideoEncoder::IsSupported(codec_type)) return true;
 #endif
   return WmfVideoEncoder::IsSupported(codec_type);
 #elif defined(__APPLE__)
   return true;
 #elif defined(__linux__) && (defined(__x86_64__) || defined(__amd64__)) && \
     USE_CUDA
-  return CheckIsCudaEncodeSupported();
+  return NvidiaVideoEncoder::IsSupported(codec_type);
 #else
   return false;
 #endif

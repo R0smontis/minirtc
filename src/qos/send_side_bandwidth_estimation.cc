@@ -162,6 +162,13 @@ void SendSideBandwidthEstimation::OnRouteChange(double loss_recovery_max_increas
   loss_based_bwe_ = std::make_unique<LossBasedBweV2>(loss_recovery_max_increase);
   loss_based_state_ = LossBasedState::kDelayBasedEstimate;
   acknowledged_rate_.reset();
+  loss_test_active_ = false;
+  loss_test_upward_ = false;
+  loss_test_start_ = Timestamp::MinusInfinity();
+  loss_test_last_update_ = Timestamp::MinusInfinity();
+  next_loss_test_time_ = Timestamp::MinusInfinity();
+  loss_test_samples_ = 0;
+  rate_ceiling_.reset();
   min_bitrate_history_.clear();
   link_capacity_ = LinkCapacityTracker();
   rtt_backoff_ = RttBasedBackoff();
@@ -264,12 +271,143 @@ void SendSideBandwidthEstimation::SetAcknowledgedRate(
 }
 
 void SendSideBandwidthEstimation::UpdateLossBasedEstimator(
-    const TransportPacketsFeedback& report,
-    BandwidthUsage /*delay_detector_state*/,
+    const TransportPacketsFeedback& report, BandwidthUsage delay_detector_state,
     std::optional<DataRate> /*probe_bitrate*/, bool in_alr) {
-  loss_based_bwe_->UpdateBandwidthEstimate(report.packet_feedbacks,
-                                           delay_based_limit_, in_alr);
+  loss_based_bwe_->UpdateBandwidthEstimate(
+      report.packet_feedbacks, delay_based_limit_, in_alr,
+      delay_detector_state == BandwidthUsage::kBwOverusing);
   UpdateEstimate(report.feedback_time);
+  UpdateRateSensitivityTest(report.feedback_time,
+                            last_fraction_loss_ / 255.0f,
+                            delay_detector_state, in_alr);
+}
+
+void SendSideBandwidthEstimation::UpdateRateSensitivityTest(
+    Timestamp at_time, float loss, BandwidthUsage delay_state, bool in_alr) {
+  // The loss tracker publishes on a one-second cadence; wait past one full
+  // window before sampling the lower/higher rate.
+  constexpr TimeDelta kSettle = TimeDelta::Millis(2000);
+  constexpr TimeDelta kTestDuration = TimeDelta::Millis(2600);
+
+  if (loss_test_active_) {
+    const bool risk =
+        in_alr || delay_state == BandwidthUsage::kBwOverusing ||
+        loss >= 0.20f || rtt_backoff_.IsRttAboveLimit();
+    const bool feedback_gap =
+        loss_test_last_update_.IsFinite() &&
+        at_time - loss_test_last_update_ > TimeDelta::Millis(500);
+    if (risk || feedback_gap) {
+      // A real backoff or a sparse-feedback window must win. Cancel without a
+      // capacity conclusion; leave the target UpdateEstimate just produced.
+      loss_test_active_ = false;
+      loss_test_samples_ = 0;
+      if (loss_test_upward_)
+        rate_ceiling_ = loss_test_baseline_ceiling_;
+      ApplyTargetLimits(at_time);
+      return;
+    }
+    // Hold the controlled rate for the whole window; the ordinary estimator
+    // may publish anything, but the test must exercise the chosen rate.
+    UpdateTargetBitrate(loss_test_test_target_, at_time);
+    loss_test_last_update_ = at_time;
+    const TimeDelta elapsed = at_time - loss_test_start_;
+    if (!loss_test_upward_ && elapsed <= TimeDelta::Millis(500)) {
+      // A fresh drop can still be climbing when the test starts. Keep the
+      // pre-test maximum as the baseline so the comparison is not anchored to
+      // the first low sample of a large loss transition.
+      loss_test_baseline_loss_ = std::max(loss_test_baseline_loss_, loss);
+    }
+    if (elapsed >= kSettle && elapsed <= kTestDuration) {
+      loss_test_lowest_loss_ = std::min(loss_test_lowest_loss_, loss);
+      ++loss_test_samples_;
+    }
+    if (elapsed < kTestDuration) return;
+
+    if (loss_test_samples_ < 4) {
+      // Do not turn one late sample into a capacity conclusion.
+      loss_test_active_ = false;
+      loss_test_samples_ = 0;
+      if (loss_test_upward_)
+        rate_ceiling_ = loss_test_baseline_ceiling_;
+      ApplyTargetLimits(at_time);
+      return;
+    }
+    loss_test_active_ = false;
+    loss_test_samples_ = 0;
+    if (loss_test_upward_) {
+      // Accept headroom only if the higher rate did not add material loss.
+      if (loss_test_lowest_loss_ <= loss_test_baseline_loss_ + 0.015f) {
+        rate_ceiling_ = loss_test_test_target_;
+        next_loss_test_time_ = at_time + TimeDelta::Seconds(5);
+      } else {
+        rate_ceiling_ = loss_test_baseline_ceiling_;
+        next_loss_test_time_ = at_time + TimeDelta::Seconds(20);
+      }
+    } else {
+      // The lower rate removed the loss: keep it as the verified ceiling.
+      if (loss_test_lowest_loss_ <= loss_test_baseline_loss_ - 0.03f) {
+        rate_ceiling_ = loss_test_test_target_;
+        next_loss_test_time_ = at_time + TimeDelta::Seconds(10);
+      } else {
+        // Loss did not respond to rate: random/inherent. Undo the dip.
+        rate_ceiling_.reset();
+        UpdateTargetBitrate(loss_test_baseline_target_, at_time);
+        next_loss_test_time_ = at_time + TimeDelta::Seconds(10);
+      }
+    }
+    ApplyTargetLimits(at_time);
+    return;
+  }
+
+  if (in_alr || loss >= 0.20f ||
+      delay_state == BandwidthUsage::kBwOverusing ||
+      rtt_backoff_.IsRttAboveLimit()) {
+    return;
+  }
+
+  if (rate_ceiling_ && loss <= 0.02f &&
+      at_time >= next_loss_test_time_ &&
+      current_target_ >= *rate_ceiling_ * 0.98) {
+    // Low loss at the verified ceiling: raise the ceiling by 5% and check
+    // that the extra rate does not add loss. This is the recovery path after a
+    // real capacity increase.
+    const DataRate target = *rate_ceiling_ * 1.05;
+    if (target > GetUpperLimit()) return;
+    loss_test_active_ = true;
+    loss_test_upward_ = true;
+    loss_test_start_ = at_time;
+    loss_test_last_update_ = at_time;
+    loss_test_samples_ = 0;
+    loss_test_baseline_ceiling_ = *rate_ceiling_;
+    loss_test_baseline_loss_ = loss;
+    loss_test_lowest_loss_ = 1.0f;
+    loss_test_test_target_ = target;
+    rate_ceiling_ = target;
+    UpdateTargetBitrate(target, at_time);
+    return;
+  }
+
+  if (first_report_time_.IsInfinite() ||
+      at_time - first_report_time_ < TimeDelta::Seconds(3) ||
+      at_time < next_loss_test_time_ ||
+      current_target_ <= min_bitrate_configured_ * 2) {
+    return;
+  }
+
+  if (loss >= 0.05f && delay_state != BandwidthUsage::kBwOverusing) {
+    // A short 10% dip gives the loss estimator a controlled rate change.
+    // Random loss does not move; a policer or shallow bottleneck does.
+    loss_test_active_ = true;
+    loss_test_upward_ = false;
+    loss_test_start_ = at_time;
+    loss_test_last_update_ = at_time;
+    loss_test_samples_ = 0;
+    loss_test_baseline_target_ = current_target_;
+    loss_test_baseline_loss_ = loss;
+    loss_test_lowest_loss_ = 1.0f;
+    loss_test_test_target_ = current_target_ * 0.9;
+    UpdateTargetBitrate(loss_test_test_target_, at_time);
+  }
 }
 
 void SendSideBandwidthEstimation::UpdatePacketsLost(int64_t packets_lost,
@@ -496,6 +634,7 @@ void SendSideBandwidthEstimation::MaybeLogLowBitrateWarning(DataRate bitrate,
 void SendSideBandwidthEstimation::UpdateTargetBitrate(DataRate new_bitrate,
                                                       Timestamp at_time) {
   new_bitrate = std::min(new_bitrate, GetUpperLimit());
+  if (rate_ceiling_) new_bitrate = std::min(new_bitrate, *rate_ceiling_);
   if (new_bitrate < min_bitrate_configured_) {
     MaybeLogLowBitrateWarning(new_bitrate, at_time);
     new_bitrate = min_bitrate_configured_;

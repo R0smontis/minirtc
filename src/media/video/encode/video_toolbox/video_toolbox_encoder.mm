@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <mutex>
 #include <unordered_map>
@@ -59,6 +60,7 @@ class VideoToolboxEncoder::Impl {
     return speed_priority_supported_.load();
   }
   int SetPrioritizeEncodingSpeedOverQuality(bool prioritize_speed);
+  void NotifyEncoderOverload() { overload_requested_.store(true, std::memory_order_relaxed); }
   int GetResolution(int* width, int* height);
   // Number of frames submitted to VideoToolbox whose output callback has not
   // fired yet. This is exactly the size of the pending-callback map: a frame
@@ -84,11 +86,12 @@ class VideoToolboxEncoder::Impl {
   };
 
   int CreateCompressionSession(int width, int height, bool try_realtime_options,
-                               VTCompressionSessionRef* session_out);
+                               VTCompressionSessionRef* session_out, bool require_speed = false);
   int TryCompressionSession(int width, int height, CFDictionaryRef encoder_spec,
                             bool low_latency, bool try_spatial_aq,
-                            VTCompressionSessionRef* session_out);
+                            VTCompressionSessionRef* session_out, bool require_speed = false);
   int ResetEncodeResolution(int width, int height);
+  void TryThroughputSession();
   int ApplyBitrateProperties(VTCompressionSessionRef session, int bitrate, bool low_latency);
   int ApplyEncodingSpeedPriority(VTCompressionSessionRef session,
                                  bool prioritize_speed);
@@ -120,22 +123,13 @@ class VideoToolboxEncoder::Impl {
                                         CMSampleBufferRef sampleBuffer);
   void* RegisterFrameCallback(
       function<int(const EncodedFrame&)> callback);
-  bool TakeFrameCallback(void* source_frame_ref_con,
-                         FrameCallbackContext* context);
+  bool TakeFrameCallback(void* source_frame_ref_con, bool has_output,
+                         bool dropped, FrameCallbackContext* context);
   void CancelFrameCallback(void* context);
   void CancelPendingFrameCallbacks();
   void FinishActiveCallback();
   void WaitForActiveCallbacks();
   void RecordSessionFailure(OSStatus status, uint64_t generation);
-  // The compression output callback is the only place a synchronously dropped
-  // frame is observable: VideoToolbox reports success on EncodeFrame yet hands
-  // back a NULL sample buffer with kVTEncodeInfo_FrameDropped. Left untracked,
-  // a resolution/frame-rate combination the hardware cannot service streams a
-  // black screen forever with no error surfaced anywhere. Count consecutive
-  // dropped outputs; once they clearly dominate, fail the session so the
-  // encoder rebuilds (and adaptation can lower the load) instead of staying silent.
-  void NoteDroppedOutputFrame(uint64_t generation, bool dropped_by_encoder);
-  void NoteProducedOutputFrame();
 
  private:
   std::shared_ptr<SystemClock> clock_;
@@ -167,6 +161,8 @@ class VideoToolboxEncoder::Impl {
   int seq_ = 0;
   bool prioritize_encoding_speed_ = false;
   bool low_latency_active_ = false;
+  std::atomic<bool> overload_requested_{false};
+  bool throughput_trial_attempted_ = false;
 #if TARGET_OS_OSX && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
   bool desktop_realtime_rate_control_ = false;
 #endif
@@ -180,14 +176,11 @@ class VideoToolboxEncoder::Impl {
   // before its first frame. Only ever touched on the encode queue.
   int applied_color_matrix_ = 0;
 
-  // Crisp-refresh pulse state. quality_refresh_pending_ is set by
-  // RequestQualityRefresh() (capture thread) and consumed once inside
-  // Encode() (encode queue), where it applies the boosted quality/bitrate
-  // for exactly one high-budget delta frame. refresh_frames_remaining_
-  // then counts down the boosted window so the transient rate-control
-  // state restores on the next motion frame instead of sticking.
+  // The capture thread requests a refresh. The encode queue owns the active
+  // pulse: positive counts submissions left, zero restores before the next
+  // submission, and -1 means the hardware is using its normal budget.
   std::atomic<int> quality_refresh_pending_{0};
-  int refresh_frames_remaining_ = 0;
+  int refresh_frames_remaining_ = -1;
   // Steady-state quality requested for screen content. Quality is a
   // session property: we restore it when the refresh window ends.
   float baseline_quality_ = 0.75f;
@@ -195,25 +188,22 @@ class VideoToolboxEncoder::Impl {
   // Encode one frame boosted, then one follow-up frame at elevated budget
   // so the refinement propagates through the short GOP before restoring.
   static constexpr int kRefreshFrameCount = 2;
-  static constexpr const char* kEnvCrispRefresh = "MINIRTC_CRISP_REFRESH";
   // Set to true when the live compression session accepted
   // kVTCompressionPropertyKey_Quality; governs whether the refresh pulse
   // touches the quality property or only the bitrate budget.
   bool quality_supported_ = false;
-  // Count of frames encoded since the crisp-refresh pulse was applied;
-  // used by ApplyRefreshPropertiesLocked to decide when to restore.
-  int refresh_applied_frames_ = -1;
 
   VTCompressionSessionRef session_ = nullptr;
+  CVPixelBufferPoolRef upload_pool_ = nullptr;  // CPU NV12 input at the session's current size.
   mutex lock_;
   atomic<uint64_t> session_generation_{0};
   // Readers in transport/adaptation must never wait for a VideoToolbox call.
   // Publish both dimensions together so a resize cannot expose a mixed pair.
   atomic<uint64_t> resolution_snapshot_{0};
   atomic<uint64_t> failed_generation_{0};
-  // Consecutive output callbacks that produced no sample, reset on real output.
-  // Atomic because output callbacks must never acquire lock_.
-  atomic<int> consecutive_dropped_outputs_{0};
+  // Protected by callback_lock_, reset before submission to each new session.
+  int consecutive_dropped_outputs_ = 0;
+  bool awaiting_first_realtime_output_ = false;
   int64_t next_recovery_attempt_ms_ = 0;
 
   mutex callback_lock_;
@@ -277,6 +267,7 @@ VideoToolboxEncoder::Impl::~Impl() {
       CFRelease(session_);
       session_ = nullptr;
     }
+    if (upload_pool_) CVPixelBufferPoolRelease(upload_pool_);
   }
 
   CancelPendingFrameCallbacks();
@@ -332,7 +323,8 @@ int VideoToolboxEncoder::Impl::Init(const MediaCodecConfig& config) {
 }
 
 int VideoToolboxEncoder::Impl::CreateCompressionSession(
-    int width, int height, bool try_realtime_options, VTCompressionSessionRef* session_out) {
+    int width, int height, bool try_realtime_options, VTCompressionSessionRef* session_out,
+    bool require_speed) {
   if (!session_out || width <= 0 || height <= 0 || width % 2 != 0 || height % 2 != 0) {
     LOG_ERROR("Invalid VideoToolbox encoder resolution [{}x{}]", width, height);
     return -1;
@@ -356,10 +348,9 @@ int VideoToolboxEncoder::Impl::CreateCompressionSession(
         kCFBooleanTrue);
   }
 #else
-  CFDictionarySetValue(
-      encoder_spec, hevc_ ? kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder
-                          : kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
-      kCFBooleanTrue);
+  CFDictionarySetValue(encoder_spec, (hevc_ || require_speed)
+      ? kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder
+      : kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder, kCFBooleanTrue);
 #endif
 
 #if TARGET_OS_OSX && __MAC_OS_X_VERSION_MAX_ALLOWED >= 110300
@@ -377,14 +368,14 @@ int VideoToolboxEncoder::Impl::CreateCompressionSession(
   }
 #endif
   const int result = TryCompressionSession(width, height, encoder_spec, false,
-                                           try_realtime_options, session_out);
+                                           try_realtime_options, session_out, require_speed);
   CFRelease(encoder_spec);
   return result;
 }
 
 int VideoToolboxEncoder::Impl::TryCompressionSession(
     int width, int height, CFDictionaryRef encoder_spec, bool low_latency,
-    [[maybe_unused]] bool try_spatial_aq, VTCompressionSessionRef* session_out) {
+    [[maybe_unused]] bool try_spatial_aq, VTCompressionSessionRef* session_out, bool require_speed) {
   VTCompressionSessionRef new_session = nullptr;
   const CMVideoCodecType codec = hevc_ ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
   OSStatus status = VTCompressionSessionCreate(nullptr, width, height, codec, encoder_spec,
@@ -396,14 +387,18 @@ int VideoToolboxEncoder::Impl::TryCompressionSession(
   }
 
   const bool speed_priority_supported =
-      ApplyEncodingSpeedPriority(new_session, prioritize_encoding_speed_) == 0;
+      ApplyEncodingSpeedPriority(new_session, require_speed || prioritize_encoding_speed_) == 0;
+  if (require_speed && !speed_priority_supported) {
+    VTCompressionSessionInvalidate(new_session);
+    CFRelease(new_session);
+    return -1;
+  }
   VTSessionSetProperty(new_session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
   VTSessionSetProperty(new_session, kVTCompressionPropertyKey_MoreFramesBeforeStart,
                        kCFBooleanFalse);
   VTSessionSetProperty(new_session, kVTCompressionPropertyKey_AllowFrameReordering,
                        kCFBooleanFalse);
-  CFStringRef profile = low_latency ? kVTProfileLevel_H264_High_AutoLevel
-                                    : kVTProfileLevel_H264_High_5_2;
+  CFStringRef profile = kVTProfileLevel_H264_High_AutoLevel;
   if (hevc_) {
     profile = kVTProfileLevel_HEVC_Main_AutoLevel;
     VTSessionSetProperty(new_session, kVTCompressionPropertyKey_AllowOpenGOP, kCFBooleanFalse);
@@ -483,7 +478,7 @@ int VideoToolboxEncoder::Impl::TryCompressionSession(
       VTSessionSetProperty(new_session, kVTCompressionPropertyKey_Quality,
                            baseline_quality_ref);
   CFRelease(baseline_quality_ref);
-  quality_supported_ = quality_status == noErr;
+  const bool quality_supported = quality_status == noErr;
 
   if (ApplyBitrateProperties(new_session, average_bitrate_, low_latency) != 0) {
     VTCompressionSessionInvalidate(new_session);
@@ -518,11 +513,13 @@ int VideoToolboxEncoder::Impl::TryCompressionSession(
     VTCompressionSessionInvalidate(new_session);
     CFRelease(new_session);
     if (applied_aq) {
-      return TryCompressionSession(width, height, encoder_spec, low_latency, false, session_out);
+      return TryCompressionSession(width, height, encoder_spec, low_latency, false, session_out,
+                                   require_speed);
     }
     return -1;
   }
 
+  quality_supported_ = quality_supported;
   low_latency_active_ = low_latency;
   speed_priority_supported_.store(speed_priority_supported);
   *session_out = new_session;
@@ -536,6 +533,7 @@ int VideoToolboxEncoder::Impl::ResetEncodeResolution(int width, int height) {
   const bool retry_failed_session =
       session_ && failed_generation_.load() == session_generation_.load() &&
       width == previous_width && height == previous_height;
+  throughput_trial_attempted_ = false;
   // Revoke pending output before invalidation so it cannot be delivered as
   // frames from the replacement session.
   session_generation_.fetch_add(1);
@@ -546,9 +544,18 @@ int VideoToolboxEncoder::Impl::ResetEncodeResolution(int width, int height) {
     CFRelease(session_);
     session_ = nullptr;
   }
+  if (upload_pool_ && (width != previous_width || height != previous_height)) {
+    CVPixelBufferPoolRelease(upload_pool_);
+    upload_pool_ = nullptr;
+  }
 
   VTCompressionSessionRef new_session = nullptr;
-  if (CreateCompressionSession(width, height, !retry_failed_session, &new_session) != 0) {
+  // A spatial upgrade is judged within half a second. Configure the fast
+  // encoder before that trial when the session already prioritizes high FPS.
+  if (!retry_failed_session && screen_content_ && max_fps_ > 60 && prioritize_encoding_speed_) {
+    CreateCompressionSession(width, height, false, &new_session, /*require_speed=*/true);
+  }
+  if (!new_session && CreateCompressionSession(width, height, !retry_failed_session, &new_session) != 0) {
     next_recovery_attempt_ms_ = clock_->CurrentTimeMs() + 1000;
     return -1;
   }
@@ -567,6 +574,25 @@ int VideoToolboxEncoder::Impl::ResetEncodeResolution(int width, int height) {
   return 0;
 }
 
+void VideoToolboxEncoder::Impl::TryThroughputSession() {
+  if (!low_latency_active_ || throughput_trial_attempted_) return;
+  throughput_trial_attempted_ = true;
+  // The low-latency encoder can accept a size but serialize frames too slowly.
+  // Prepare the replacement first: unsupported hardware keeps its live stream.
+  VTCompressionSessionRef replacement = nullptr;
+  if (CreateCompressionSession(width_, height_, false, &replacement, /*require_speed=*/true) != 0)
+    return;
+  session_generation_.fetch_add(1);
+  CancelPendingFrameCallbacks();
+  VTCompressionSessionInvalidate(session_);
+  CFRelease(session_);
+  session_ = replacement;
+  applied_color_matrix_ = 0;
+  ResetCodecState();  // New codec configuration and IDR; never a delta from the old session.
+  LOG_INFO("{} switched to standard rate control after encoder overload at {}x{}@{}",
+           GetEncoderName(), width_, height_, max_fps_);
+}
+
 int VideoToolboxEncoder::Impl::ApplyBitrateProperties(VTCompressionSessionRef session,
                                                       int bitrate, bool low_latency) {
   if (!session || bitrate <= 0) {
@@ -575,7 +601,9 @@ int VideoToolboxEncoder::Impl::ApplyBitrateProperties(VTCompressionSessionRef se
   }
 
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 130000
-  if (!low_latency) {
+  // A desktop bitrate target is a budget, not an instruction to pad simple
+  // motion up to link capacity. Reserve strict CBR for non-screen sources.
+  if (!low_latency && !screen_content_) {
     if (@available(macOS 13.0, *)) {
       CFNumberRef bit_rate_ref =
           CFNumberCreate(nullptr, kCFNumberSInt32Type, &bitrate);
@@ -623,7 +651,7 @@ int VideoToolboxEncoder::Impl::ApplyBitrateProperties(VTCompressionSessionRef se
   const bool omit_data_rate_limits =
       low_latency || DataRateLimitsDisabledFromEnv();
   if (!omit_data_rate_limits) {
-    int data_rate_bytes = std::max(1, bitrate * 3 / 16);
+    int data_rate_bytes = static_cast<int>(std::max<int64_t>(1, int64_t{bitrate} * 3 / 16));
     double data_rate_seconds = 0.5;
     CFNumberRef data_rate_bytes_number =
         CFNumberCreate(nullptr, kCFNumberIntType, &data_rate_bytes);
@@ -672,7 +700,7 @@ void VideoToolboxEncoder::Impl::ApplyInputColorPropertiesLocked(
     VTCompressionSessionRef session, CVPixelBufferRef pixel_buffer) {
   if (!session || !pixel_buffer) return;
   // The untagged NV12 API contract is BT.601 (sdr_color.h), and
-  // CreateNV12PixelBufferFromData tags its buffers 601 explicitly; an
+  // the CPU NV12 upload tags its buffers 601 explicitly. An
   // absent attachment on native input therefore means 601 as well. Only
   // an explicit ITU_R_709_2 attachment (Wave 6C SCK native capture)
   // selects the 709 family.
@@ -713,86 +741,17 @@ void VideoToolboxEncoder::Impl::ApplyInputColorPropertiesLocked(
 
 void VideoToolboxEncoder::Impl::ApplyRefreshPropertiesLocked(
     VTCompressionSessionRef session, bool active) {
-  if (!session) return;
-  if (active) {
-    // Crisp-refresh pulse: elevate the quality floor and temporarily boost
-    // the bitrate budget. The refresh frame is a high-budget P-frame — NOT
-    // an IDR — so every residual block is refined to near-lossless
-    // sharpness at a fraction of the IDR byte cost. The boosted budget is
-    // deliberately generous (min of 2x target / 12 Mbps floor / encoder
-    // cap) because the pulse lasts only kRefreshFrameCount frames: even a
-    // full-rate overshoot costs under a megabit in total.
-    if (quality_supported_) {
-      const float refresh_quality = kRefreshQuality;
-      CFNumberRef quality_ref =
-          CFNumberCreate(nullptr, kCFNumberFloat32Type, &refresh_quality);
-      VTSessionSetProperty(session, kVTCompressionPropertyKey_Quality,
-                           quality_ref);
-      CFRelease(quality_ref);
-    }
-    const int refresh_bitrate = std::min<int>(
-        max_bitrate_, std::max<int64_t>(
-                          static_cast<int64_t>(average_bitrate_) * 2,
-                          12'000'000));
-    CFNumberRef bit_rate_ref =
-        CFNumberCreate(nullptr, kCFNumberSInt32Type, &refresh_bitrate);
-    VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate,
-                         bit_rate_ref);
-    CFRelease(bit_rate_ref);
-    // Scale the burst window with the refresh budget on the standard
-    // rate-control path. Under low-latency RC the clamp is never set at
-    // all (Sunshine vt_encoder.mm: the clamp crushes QP exactly on the
-    // full-screen transitions the pulse is designed to refine).
-    if (!low_latency_active_ && !DataRateLimitsDisabledFromEnv()) {
-      int bytes = std::max(1, refresh_bitrate * 3 / 16);
-      double seconds = 0.5;
-      CFNumberRef bytes_number =
-          CFNumberCreate(nullptr, kCFNumberIntType, &bytes);
-      CFNumberRef seconds_number =
-          CFNumberCreate(nullptr, kCFNumberDoubleType, &seconds);
-      const void* values[2] = {bytes_number, seconds_number};
-      CFArrayRef limits =
-          CFArrayCreate(nullptr, values, 2, &kCFTypeArrayCallBacks);
-      VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits,
-                           limits);
-      CFRelease(bytes_number);
-      CFRelease(seconds_number);
-      CFRelease(limits);
-    }
-  } else {
-    // Restore steady-state: baseline quality + the transport-controlled
-    // average bitrate and burst window. Bitrate restoration must use the
-    // CURRENT average_bitrate_ — the transport may have re-targeted rate
-    // control while the pulse was active.
-    if (quality_supported_) {
-      CFNumberRef quality_ref =
-          CFNumberCreate(nullptr, kCFNumberFloat32Type, &baseline_quality_);
-      VTSessionSetProperty(session, kVTCompressionPropertyKey_Quality,
-                           quality_ref);
-      CFRelease(quality_ref);
-    }
-    CFNumberRef bit_rate_ref =
-        CFNumberCreate(nullptr, kCFNumberSInt32Type, &average_bitrate_);
-    VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate,
-                         bit_rate_ref);
-    CFRelease(bit_rate_ref);
-    if (!low_latency_active_ && !DataRateLimitsDisabledFromEnv()) {
-      int bytes = std::max(1, average_bitrate_ * 3 / 16);
-      double seconds = 0.5;
-      CFNumberRef bytes_number =
-          CFNumberCreate(nullptr, kCFNumberIntType, &bytes);
-      CFNumberRef seconds_number =
-          CFNumberCreate(nullptr, kCFNumberDoubleType, &seconds);
-      const void* values[2] = {bytes_number, seconds_number};
-      CFArrayRef limits =
-          CFArrayCreate(nullptr, values, 2, &kCFTypeArrayCallBacks);
-      VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits,
-                           limits);
-      CFRelease(bytes_number);
-      CFRelease(seconds_number);
-      CFRelease(limits);
-    }
+  if (quality_supported_) {
+    const float quality = active ? kRefreshQuality : baseline_quality_;
+    CFNumberRef value = CFNumberCreate(nullptr, kCFNumberFloat32Type, &quality);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_Quality, value);
+    CFRelease(value);
   }
+  // Two frames at 1.5x spend at most one extra frame's target budget.
+  // Use the current transport target even when it changed during the pulse.
+  const int bitrate = active ? static_cast<int>(std::min<int64_t>(
+      max_bitrate_, int64_t{average_bitrate_} * 3 / 2)) : average_bitrate_;
+  ApplyBitrateProperties(session, bitrate, low_latency_active_);
 }
 
 void VideoToolboxEncoder::Impl::ResetCodecState() {
@@ -800,6 +759,12 @@ void VideoToolboxEncoder::Impl::ResetCodecState() {
   // delta frame at the new resolution.
   seq_ = 0;
   force_idr_ = true;
+  refresh_frames_remaining_ = -1;
+  {
+    lock_guard<mutex> guard(callback_lock_);
+    consecutive_dropped_outputs_ = 0;
+    awaiting_first_realtime_output_ = low_latency_active_;
+  }
   // Chroma truth belongs to the session generation: a rebuilt session
   // re-verifies from its own first emitted keyframe SPS.
   verified_chroma_idc_.store(-1);
@@ -810,33 +775,36 @@ void VideoToolboxEncoder::Impl::ResetCodecState() {
   }
 }
 
-static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t width,
-                                                      size_t height) {
+static CVPixelBufferRef CopyNV12ToPixelBuffer(const uint8_t* source, size_t width,
+                                             size_t height, CVPixelBufferPoolRef& pool) {
+  if (!pool) {
+    NSDictionary* attributes = @{
+      (id)kCVPixelBufferWidthKey : @(width),
+      (id)kCVPixelBufferHeightKey : @(height),
+      (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+      (id)kCVPixelBufferIOSurfacePropertiesKey : @{}
+    };
+    if (CVPixelBufferPoolCreate(nullptr, nullptr, (__bridge CFDictionaryRef)attributes,
+                                &pool) != kCVReturnSuccess) return nullptr;
+  }
   CVPixelBufferRef pixelBuffer = nullptr;
-
-  NSDictionary* pixelAttributes = @{(id)kCVPixelBufferIOSurfacePropertiesKey : @{}};
-
-  CVReturn status =
-      CVPixelBufferCreate(nullptr, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                          (__bridge CFDictionaryRef)pixelAttributes, &pixelBuffer);
-  if (status != kCVReturnSuccess || !pixelBuffer) {
+  if (CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &pixelBuffer) != kCVReturnSuccess)
+    return nullptr;
+  if (CVPixelBufferLockBaseAddress(pixelBuffer, 0) != kCVReturnSuccess) {
+    CVPixelBufferRelease(pixelBuffer);
     return nullptr;
   }
-
-  CVPixelBufferLockBaseAddress(pixelBuffer, 0);
-
-  uint8_t* dstY = (uint8_t*)CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0);
-  size_t strideY = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0);
-  const uint8_t* srcY = (const uint8_t*)data;
-  for (size_t row = 0; row < height; ++row) {
-    memcpy(dstY + row * strideY, srcY + row * width, width);
-  }
-
-  uint8_t* dstUV = (uint8_t*)CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1);
-  size_t strideUV = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1);
-  const uint8_t* srcUV = (const uint8_t*)(data + width * height);
-  for (size_t row = 0; row < height / 2; ++row) {
-    memcpy(dstUV + row * strideUV, srcUV + row * width, width);
+  for (size_t plane = 0; plane < 2; ++plane) {
+    auto* destination = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, plane));
+    const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, plane);
+    const size_t rows = plane == 0 ? height : height / 2;
+    if (width == stride) {
+      std::memcpy(destination, source, width * rows);
+    } else {
+      for (size_t row = 0; row < rows; ++row)
+        std::memcpy(destination + row * stride, source + row * width, width);
+    }
+    source += width * rows;
   }
 
   // Tag the BT.601 matrix explicitly so the encoder cannot guess BT.709
@@ -904,27 +872,15 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
           CVPixelBufferGetHeight(pixel_buffer), pixel_format);
       return -1;
     }
-    CVPixelBufferRetain(pixel_buffer);
-  } else {
-    pixel_buffer = CreateNV12PixelBufferFromData(
-        reinterpret_cast<const char*>(raw_frame.Buffer()), raw_frame.Width(),
-        raw_frame.Height());
-    if (!pixel_buffer) {
-      LOG_ERROR("Failed to create VideoToolbox pixel buffer [{}x{}]", raw_width,
-                raw_height);
-      return -1;
-    }
   }
 
   const bool recovering =
       !session_ || failed_generation_.load() == session_generation_.load();
   if (recovering && clock_->CurrentTimeMs() < next_recovery_attempt_ms_) {
-    CFRelease(pixel_buffer);
     return -1;
   }
   if (recovering || raw_width != width_ || raw_height != height_) {
     if (ResetEncodeResolution(raw_width, raw_height) != 0) {
-      CFRelease(pixel_buffer);
       LOG_ERROR("Failed to reset VideoToolbox encoder resolution to {}x{}",
                 raw_width, raw_height);
       return -1;
@@ -933,6 +889,18 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
       next_recovery_attempt_ms_ = clock_->CurrentTimeMs() + 1000;
       LOG_INFO("VideoToolbox encoder session recovered at {}x{}", raw_width,
                raw_height);
+    }
+    overload_requested_.store(false, std::memory_order_relaxed);
+  } else if (overload_requested_.exchange(false, std::memory_order_relaxed)) {
+    TryThroughputSession();
+  }
+  if (has_native_pixel_buffer) {
+    CVPixelBufferRetain(pixel_buffer);
+  } else {
+    pixel_buffer = CopyNV12ToPixelBuffer(raw_frame.Buffer(), raw_width, raw_height, upload_pool_);
+    if (!pixel_buffer) {
+      LOG_ERROR("Failed to upload VideoToolbox pixel buffer [{}x{}]", raw_width, raw_height);
+      return -1;
     }
   }
 
@@ -944,10 +912,12 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
       session_) {
     ApplyRefreshPropertiesLocked(session_, true);
     refresh_frames_remaining_ = kRefreshFrameCount;
-    refresh_applied_frames_ = 0;
     LOG_INFO("{} crisp refresh pulse: quality={} boosted budget for {} frames",
              GetEncoderName(), quality_supported_ ? kRefreshQuality : -1.0f,
              kRefreshFrameCount);
+  } else if (refresh_frames_remaining_ == 0) {
+    ApplyRefreshPropertiesLocked(session_, false);
+    refresh_frames_remaining_ = -1;
   }
 
 #ifdef SAVE_RECEIVED_NV12_STREAM
@@ -1024,20 +994,9 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
     return -2;
   }
 
-  // Count down the crisp-refresh window after a successful submission. The
-  // restore is deliberately tied to ENCODED frames, not wall time, so the
-  // pulse covers exactly kRefreshFrameCount frames of refinement — with an
-  // idle capture those may be spaced by the heartbeat cadence, with motion
-  // they are back-to-back. Restoring on the last boosted frame means the
-  // NEXT motion frame returns to normal target bitrate immediately, as the
-  // spec requires.
-  if (refresh_frames_remaining_ > 0) {
-    --refresh_frames_remaining_;
-    ++refresh_applied_frames_;
-    if (refresh_frames_remaining_ == 0 && session_) {
-      ApplyRefreshPropertiesLocked(session_, false);
-    }
-  }
+  // VT accepts frames asynchronously. Restoring here can change the budget
+  // while the final refresh frame is still being processed by the driver.
+  if (refresh_frames_remaining_ > 0) --refresh_frames_remaining_;
 
   if (has_native_pixel_buffer && !native_input_logged_.exchange(true)) {
     LOG_INFO(
@@ -1073,7 +1032,7 @@ void* VideoToolboxEncoder::Impl::RegisterFrameCallback(
 }
 
 bool VideoToolboxEncoder::Impl::TakeFrameCallback(
-    void* source_frame_ref_con, FrameCallbackContext* context) {
+    void* source_frame_ref_con, bool has_output, bool dropped, FrameCallbackContext* context) {
   if (!source_frame_ref_con || !context) {
     return false;
   }
@@ -1088,8 +1047,21 @@ bool VideoToolboxEncoder::Impl::TakeFrameCallback(
   *context = std::move(it->second);
   pending_frame_callbacks_.erase(it);
   frames_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
-  if (shutting_down_) {
+  if (shutting_down_ || context->generation != session_generation_.load()) {
     return false;
+  }
+  if (has_output) {
+    consecutive_dropped_outputs_ = 0;
+    awaiting_first_realtime_output_ = false;
+  } else if (dropped && ++consecutive_dropped_outputs_ == 8) {
+    if (awaiting_first_realtime_output_) {
+      // RTVC can accept the configuration and drop every input. Let the encode
+      // queue open standard rate control once at the same size and frame rate.
+      failed_generation_.store(context->generation);
+      LOG_WARN("{} dropped its first 8 frames; retrying with standard rate control", GetEncoderName());
+    } else {
+      LOG_WARN("{} dropped 8 consecutive frames at generation {}", GetEncoderName(), context->generation);
+    }
   }
   ++active_callbacks_;
   return true;
@@ -1145,31 +1117,6 @@ void VideoToolboxEncoder::Impl::RecordSessionFailure(OSStatus status,
   }
 }
 
-void VideoToolboxEncoder::Impl::NoteDroppedOutputFrame(uint64_t generation,
-                                                       bool dropped_by_encoder) {
-  // Only hardware-reported drops count toward failure. A NULL buffer without
-  // the drop flag is a benign transient (e.g. reordering) and must not tear
-  // down a healthy session.
-  if (!dropped_by_encoder) {
-    return;
-  }
-  const int consecutive = consecutive_dropped_outputs_.fetch_add(1) + 1;
-  // Log a sustained run of hardware drops, but never fail the session over it.
-  // An earlier version called RecordSessionFailure here so the rebuild path
-  // would re-run adaptation, but the rebuild recreates the identical
-  // resolution/frame rate, so it cannot lower the load: the encoder just
-  // re-dropped every frame after each costly invalidate/recreate cycle. That
-  // turned a degraded-but-working pipeline (e.g. 4K HEVC at high fps still
-  // delivering partial output) into one that produced nothing at all. Hardware
-  // drops are a load signal for the adaptation layer, not a session fault.
-  if (consecutive == 8) {
-    LOG_WARN("VideoToolbox encoder dropped {} consecutive output frames "
-             "(generation={}): encoder cannot sustain this resolution/frame "
-             "rate at the current bitrate; relying on adaptation to lower load",
-             consecutive, generation);
-  }
-  (void)generation;
-}
 
 
 
@@ -1298,9 +1245,6 @@ std::string VideoToolboxEncoder::Impl::DumpSessionConfiguration() const {
       "hardware_accelerated"));
   return out;
 }
-void VideoToolboxEncoder::Impl::NoteProducedOutputFrame() {
-  consecutive_dropped_outputs_.store(0);
-}
 
 int VideoToolboxEncoder::Impl::ForceIdr() {
   force_idr_ = true;
@@ -1342,9 +1286,6 @@ int VideoToolboxEncoder::Impl::SetPrioritizeEncodingSpeedOverQuality(
   if (!session_ || !SupportsDynamicEncodingSpeedPriority()) {
     return -1;
   }
-  if (prioritize_encoding_speed_ == prioritize_speed) {
-    return 0;
-  }
   if (ApplyEncodingSpeedPriority(session_, prioritize_speed) != 0) {
     return -1;
   }
@@ -1373,7 +1314,9 @@ void VideoToolboxEncoder::Impl::CompressionOutputCallback(void* outputCallbackRe
   }
 
   FrameCallbackContext context;
-  if (!encoder->TakeFrameCallback(sourceFrameRefCon, &context)) {
+  const bool has_output = status == noErr && sampleBuffer && CMSampleBufferDataIsReady(sampleBuffer);
+  const bool dropped = status == noErr && (infoFlags & kVTEncodeInfo_FrameDropped) != 0;
+  if (!encoder->TakeFrameCallback(sourceFrameRefCon, has_output, dropped, &context)) {
     return;
   }
 
@@ -1388,13 +1331,7 @@ void VideoToolboxEncoder::Impl::CompressionOutputCallback(void* outputCallbackRe
     encoder->RecordSessionFailure(status, context.generation);
     return;
   }
-  if (!sampleBuffer ||
-      !CMSampleBufferDataIsReady(sampleBuffer)) {
-    encoder->NoteDroppedOutputFrame(context.generation,
-                                    (infoFlags & kVTEncodeInfo_FrameDropped) != 0);
-    return;
-  }
-  encoder->NoteProducedOutputFrame();
+  if (!has_output) return;
   encoder->HandleEncodedSampleBuffer(sampleBuffer, std::move(context));
 }
 
@@ -1647,6 +1584,8 @@ int VideoToolboxEncoder::SetTargetFrameRate(int frame_rate) {
 bool VideoToolboxEncoder::SupportsDynamicEncodingSpeedPriority() const {
   return impl_->SupportsDynamicEncodingSpeedPriority();
 }
+
+void VideoToolboxEncoder::NotifyEncoderOverload() { impl_->NotifyEncoderOverload(); }
 
 int VideoToolboxEncoder::SetPrioritizeEncodingSpeedOverQuality(
     bool prioritize_speed) {

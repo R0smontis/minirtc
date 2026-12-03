@@ -279,6 +279,8 @@ class IceTransport {
   std::map<std::string, bool> remote_data_stream_reliable_;
 
   std::vector<int> support_video_payload_types_;
+  std::atomic<bool> remote_accepts_video_{true};
+  bool remote_sends_video_ = true;
   std::vector<int> support_audio_payload_types_;
   std::vector<int> support_data_payload_types_;
 

@@ -81,6 +81,12 @@ DelayBasedBwe::Result DelayBasedBwe::IncomingPacketFeedbackVector(
   bool recovered_from_overuse = false;
   BandwidthUsage prev_detector_state = active_delay_detector_->State();
   for (const auto& packet_feedback : packet_feedback_vector) {
+    // Probe bursts measure capacity separately. Mixing their spacing with
+    // sparse desktop frames can turn the end of a burst into a delay trend
+    // and reduce the target to the application's delivery rate.
+    if (packet_feedback.sent_packet.pacing_info.probe_cluster_id !=
+        PacedPacketInfo::kNotAProbe)
+      continue;
     delayed_feedback = false;
     IncomingPacketFeedback(packet_feedback, msg.feedback_time);
     if (prev_detector_state == BandwidthUsage::kBwUnderusing &&
@@ -91,13 +97,37 @@ DelayBasedBwe::Result DelayBasedBwe::IncomingPacketFeedbackVector(
   }
 
   if (delayed_feedback) {
-    // TODO(bugs.webrtc.org/10125): Design a better mechanism to safe-guard
-    // against building very large network queues.
-    return Result();
+    // A feedback report may contain only probe packets. Apply a settled probe
+    // result directly; without this a sparse desktop would discard every
+    // probe-only report and never use the measured capacity.
+    return probe_bitrate ? ApplyProbeResult(*probe_bitrate, msg.feedback_time,
+                                            acked_bitrate, in_alr)
+                         : Result();
   }
   rate_control_.SetInApplicationLimitedRegion(in_alr);
   return MaybeUpdateEstimate(acked_bitrate, probe_bitrate,
                              recovered_from_overuse, in_alr, msg.feedback_time);
+}
+
+DelayBasedBwe::Result DelayBasedBwe::ApplyProbeResult(
+    DataRate bitrate, Timestamp at_time, std::optional<DataRate> acked_bitrate,
+    bool in_alr) {
+  // A probe at a lower rate than the current estimate is not a capacity
+  // increase. While the application is limited, its delivery rate measures
+  // demand, not available path capacity; media delay/loss remain responsible
+  // for real decreases. Do not let a partial or queue-absorbed probe burst
+  // turn the encoded output rate into a hard ceiling.
+  if (in_alr && bitrate < rate_control_.LatestEstimate()) {
+    return Result();
+  }
+  // Media packets have already passed through the delay detector. If they
+  // report real overuse, do not overwrite that evidence with a probe that
+  // completed while the path was congested.
+  if (active_delay_detector_->State() == BandwidthUsage::kBwOverusing) {
+    return Result();
+  }
+  rate_control_.SetInApplicationLimitedRegion(in_alr);
+  return MaybeUpdateEstimate(acked_bitrate, bitrate, false, in_alr, at_time);
 }
 
 void DelayBasedBwe::IncomingPacketFeedback(const PacketResult& packet_feedback,
@@ -166,7 +196,7 @@ DataRate DelayBasedBwe::TriggerOveruse(Timestamp at_time,
 DelayBasedBwe::Result DelayBasedBwe::MaybeUpdateEstimate(
     std::optional<DataRate> acked_bitrate,
     std::optional<DataRate> probe_bitrate, bool recovered_from_overuse,
-    bool /* in_alr */, Timestamp at_time) {
+    bool in_alr, Timestamp at_time) {
   Result result;
 
   // Currently overusing the bandwidth.
@@ -187,7 +217,13 @@ DelayBasedBwe::Result DelayBasedBwe::MaybeUpdateEstimate(
       result.target_bitrate = rate_control_.LatestEstimate();
     }
   } else {
-    if (probe_bitrate) {
+    // A probe lower than the current estimate is not a new-capacity signal
+    // while the sender is application-limited. Ignore it and keep the normal
+    // media estimate; a real path reduction shows up as media delay or loss.
+    const bool probe_is_capacity_signal =
+        probe_bitrate &&
+        (!in_alr || *probe_bitrate >= rate_control_.LatestEstimate());
+    if (probe_is_capacity_signal) {
       result.probe = true;
       result.updated = true;
       rate_control_.SetEstimate(*probe_bitrate, at_time);

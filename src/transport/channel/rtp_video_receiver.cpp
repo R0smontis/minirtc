@@ -343,6 +343,10 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
                                          bool fec_recovered) {
   const bool is_rtx = rtp_packet.PayloadType() == rtp::VideoRtxPayloadType(media_payload_type_);
   const bool is_recovered = fec_recovered || is_rtx;
+  using PacketSource = NackRequester::PacketSource;
+  const auto packet_source = is_rtx          ? PacketSource::kRtx
+                             : fec_recovered ? PacketSource::kFec
+                                             : PacketSource::kOriginal;
   const uint32_t negotiated_rtx_ssrc = rtx_ssrc_.load();
   if (is_rtx &&
       (negotiated_rtx_ssrc == 0 || rtp_packet.Ssrc() != negotiated_rtx_ssrc)) {
@@ -378,7 +382,10 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
     }
     if (RtxEnabled()) {
       std::lock_guard<std::mutex> lock(nack_mtx_);
-      nack_->OnReceivedPacket(media_packet->SequenceNumber(), true);
+      nack_->OnReceivedPacket(
+          media_packet->SequenceNumber(), packet_source == PacketSource::kOriginal
+                                              ? PacketSource::kObsoleteOriginal
+                                              : packet_source);
     }
     if (is_rtx) recovery_late_rtx_packets_.fetch_add(1, std::memory_order_relaxed);
     return;
@@ -499,7 +506,7 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
     {
       std::lock_guard<std::mutex> lock(nack_mtx_);
       nack_batch = nack_->OnReceivedPacket(media_packet->SequenceNumber(),
-                                           is_recovered);
+                                           packet_source);
       request_keyframe_for_nack_overflow = nack_->ConsumeKeyFrameRequest();
     }
     SendPreparedNackBatch(std::move(nack_batch));

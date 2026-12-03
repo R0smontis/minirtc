@@ -169,8 +169,6 @@ target("common")
     "src/common/api/ntp/*.cc")
     if not is_os("windows") then
         remove_files("src/common/rtc_base/win32.cc")
-    else
-        add_syslinks("winmm", {public = true})
     end
     add_includedirs("src/common", {public = true})
 
@@ -292,15 +290,20 @@ target("media")
         "src/media/video/decode/dav1d", {public = true})
         add_syslinks("d3d11", "dxgi", "dxguid", "mfplat", "mf", "mfuuid",
             "wmcodecdspuuid", "ole32", "oleaut32", "strmiids", {public = true})
-        if is_config("USE_CUDA", true) then
+        if is_arch("x64", "x86_64") or is_config("USE_CUDA", true) then
             add_files("src/media/video/encode/nvcodec/*.cpp",
-            "src/media/video/decode/nvcodec/*.cpp",
-            "src/media/nvcodec/*.cpp")
-            add_includedirs("src/media/video/encode/nvcodec",
-            "src/media/video/decode/nvcodec",
-            "src/media/nvcodec",
-            "thirdparty/nvcodec/interface", {public = true})
-            add_includedirs(path.join(get_cuda_dir(), "include"), {public = true})
+                "src/media/nvcodec/NvEncoder.cpp",
+                "src/media/nvcodec/nv_encoder_d3d11.cpp",
+                "src/media/nvcodec/nvcodec_api.cpp")
+            add_includedirs("src/media/video/encode/nvcodec", "src/media/nvcodec",
+                "thirdparty/nvcodec/interface", {public = true})
+        end
+        if is_config("USE_CUDA", true) then
+            add_files("src/media/video/decode/nvcodec/*.cpp",
+                "src/media/nvcodec/NvDecoder.cpp", "src/media/nvcodec/NvEncoderCuda.cpp",
+                "src/media/nvcodec/nvcodec_common.cpp")
+            add_includedirs("src/media/video/decode/nvcodec",
+                path.join(get_cuda_dir(), "include"), {public = true})
         end
     elseif is_os("linux") or is_android or is_harmony then
         add_files("src/media/video/encode/*.cpp",
@@ -525,8 +528,93 @@ target("wide_fec_and_nack_test")
     -- includedir precedes target-local ones, so only -iquote (searched
     -- before -I for quote-includes) lets the shim win over the real
     -- spdlog-backed header.
-    add_cxflags("-iquote", "tests/shim")
+    add_cxflags("-iquote", path.join(os.scriptdir(), "tests/shim"))
     add_packages("openfec")
+-- Isolated send-controller replay: production CongestionControl (delay BWE,
+-- loss-based BWE v2, probe controller, loss tracker) against a deterministic
+-- paced 8 Mbps sender. Separates low-latency random loss from real
+-- congestion, a strict policer, and a feedback blackout. Compiles only the
+-- QoS object graph; `xmake b congestion_random_loss_test` builds it.
+target("congestion_random_loss_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/congestion_random_loss_test.cpp",
+        "src/qos/congestion_control.cpp",
+        "src/qos/send_side_bandwidth_estimation.cc",
+        "src/qos/loss_based_bwe_v2.cc",
+        "src/qos/delay_based_bwe.cc",
+        "src/qos/aimd_rate_control.cc",
+        "src/qos/probe_controller.cc",
+        "src/qos/probe_bitrate_estimator.cc",
+        "src/qos/acknowledged_bitrate_estimator.cc",
+        "src/qos/acknowledged_bitrate_estimator_interface.cc",
+        "src/qos/bitrate_estimator.cc",
+        "src/qos/alr_detector.cc",
+        "src/qos/packet_loss_tracker.cc",
+        "src/qos/bwe_defines.cc",
+        "src/qos/inter_arrival.cc",
+        "src/qos/inter_arrival_delta.cc",
+        "src/qos/trendline_estimator.cc",
+        "src/qos/overuse_detector.cc",
+        "src/qos/overuse_estimator.cc",
+        "src/qos/link_capacity_estimator.cc",
+        "src/qos/robust_throughput_estimator.cc",
+        "src/qos/interval_budget.cc",
+        "src/common/api/units/timestamp.cc",
+        "src/common/api/units/time_delta.cc",
+        "src/common/api/units/data_rate.cc",
+        "src/common/api/transport/network_types.cc")
+    local shim_dir = path.join(os.scriptdir(), "tests/shim")
+    add_includedirs(shim_dir, "src", "src/qos", "src/common", "src/api",
+        "src/log", "src/transport", "src/frame")
+    add_cxflags("-iquote", shim_dir)
+
+-- Narrow regression for the SendSideBandwidthEstimation rate-test state
+-- machine: RTT/severe-loss backoff must win, in_alr must not be tested, and a
+-- feedback gap plus one late sample must not become a capacity conclusion.
+-- `xmake b send_side_rate_test_guard_test`.
+target("send_side_rate_test_guard_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/send_side_rate_test_guard_test.cpp",
+        "src/qos/send_side_bandwidth_estimation.cc",
+        "src/qos/loss_based_bwe_v2.cc",
+        "src/qos/bwe_defines.cc",
+        "src/common/api/units/timestamp.cc",
+        "src/common/api/units/time_delta.cc",
+        "src/common/api/units/data_rate.cc",
+        "src/common/api/transport/network_types.cc")
+    local guard_shim = path.join(os.scriptdir(), "tests/shim")
+    add_includedirs(guard_shim, "src", "src/qos", "src/common", "src/api",
+        "src/log", "src/transport", "src/frame")
+    add_cxflags("-iquote", guard_shim)
+
+-- Regression for low-output desktop probing: a probe burst absorbed by a
+-- shallow queue, or a probe-only feedback report, must not be replayed into
+-- the media delay trend and collapse the target to the encoded output.
+-- `xmake b delay_based_bwe_probe_test`.
+target("delay_based_bwe_probe_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/delay_based_bwe_probe_test.cpp",
+        "src/qos/delay_based_bwe.cc",
+        "src/qos/aimd_rate_control.cc",
+        "src/qos/inter_arrival.cc",
+        "src/qos/inter_arrival_delta.cc",
+        "src/qos/trendline_estimator.cc",
+        "src/qos/overuse_detector.cc",
+        "src/qos/overuse_estimator.cc",
+        "src/qos/link_capacity_estimator.cc",
+        "src/qos/bwe_defines.cc",
+        "src/common/api/units/timestamp.cc",
+        "src/common/api/units/time_delta.cc",
+        "src/common/api/units/data_rate.cc",
+        "src/common/api/transport/network_types.cc")
+    local probe_shim = path.join(os.scriptdir(), "tests/shim")
+    add_includedirs(probe_shim, "src", "src/qos", "src/common", "src/api",
+        "src/log", "src/transport", "src/frame")
+    add_cxflags("-iquote", probe_shim)
+
 -- ZeroHzFrameDetector unit test + microbenchmark: state machine coverage
 -- (armed/idle/heartbeat/keyframe/geometry) plus the Wave-5B crisp-refresh
 -- verdict contract (exactly one kQualityRefresh per settle, never looping
@@ -565,12 +653,6 @@ target("native_frame_materialization_test")
         add_frameworks("VideoToolbox", "CoreMedia", "CoreVideo",
             "Foundation")
     end
-    if is_os("windows") then
-        -- system_clock.cpp is compiled directly into this target (not via the
-        -- `common` object target, which carries winmm publicly) and calls
-        -- timeGetTime()  -  declare the dependency explicitly.
-        add_syslinks("winmm")
-    end
 
 -- Windows-only offline exerciser for the real Media Foundation hardware
 -- encode path. Feeds packed and retained CPU NV12 into the real
@@ -596,9 +678,8 @@ if is_os("windows") then
             "src/media/video/encode/wmf",
             "src/media/video/encode/openh264")
         add_packages("spdlog", "openh264", "libyuv")
-        -- winmm: same timeGetTime reason as native_frame_materialization_test above.
         add_syslinks("mfplat", "mf", "mfuuid", "ole32", "oleaut32",
-            "strmiids", "winmm")
+            "strmiids")
     target_end()
 end
 
@@ -657,3 +738,31 @@ if is_os("macosx") then
     -- and H.265. `xmake b inline_decode_and_reassembly_test`.
     vt_hardware_test("inline_decode_and_reassembly_test")
 end
+
+-- Deterministic spatial-fit and resolution-ladder test for the real
+-- ResolutionAdapter: desktop, ultrawide, portrait, 16:10, 4:3/5:4, odd and
+-- sub-tier sources across 30/60/90/120/144 fps, every quality tier and
+-- degradation preference, a dense bitrate sweep, floor/ceiling probe
+-- boundaries, a zero-allocation hot-path check, and an ns/call microbench.
+-- `xmake b resolution_adapter_fit_test && xmake r resolution_adapter_fit_test`.
+target("resolution_adapter_fit_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/resolution_adapter_fit_test.cpp",
+        "src/media/resolution_adapter/resolution_adapter.cpp",
+        "src/media/resolution_adapter/nv12_scaler.cpp",
+        "src/frame/video_frame.cpp")
+    add_includedirs("src", "src/api", "src/frame", "src/common",
+        "src/media/resolution_adapter")
+    add_packages("libyuv")
+
+-- Frame-rate-priority regression: a resolution probe must not have its
+-- frame-rate bar rewritten by a cadence change mid-trial; MaintainFrameRate
+-- recovers the cap on encoder health instead of waiting forever for native
+-- pixels; only Balanced/MaintainResolution proactively spend fps for pixels.
+-- `xmake b mfr_fps_priority_test && xmake r mfr_fps_priority_test`.
+target("mfr_fps_priority_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/mfr_fps_priority_test.cpp")
+    add_includedirs("src", "src/api", "src/media/resolution_adapter")

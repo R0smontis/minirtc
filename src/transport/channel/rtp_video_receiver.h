@@ -82,6 +82,7 @@ class RtpVideoReceiver : public ThreadBase {
     std::lock_guard<std::mutex> lock(pending_frames_mtx_);
     frame_admission_ = std::move(frame_admission);
   }
+  void NotifyDecodeSlotAvailable() { RequestProcess(); }
   // Enable or disable the adaptive playout (jitter) buffer. Enabled (the
   // default) re-times completed-frame delivery to absorb network jitter;
   // disabled restores the legacy deliver-on-completion behaviour. Atomic

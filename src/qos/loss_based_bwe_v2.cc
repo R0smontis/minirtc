@@ -130,8 +130,9 @@ void LossBasedBweV2::SetMinMaxBitrate(DataRate min_bitrate,
 
 void LossBasedBweV2::UpdateBandwidthEstimate(
     const std::vector<PacketResult>& packet_results,
-    DataRate delay_based_estimate, bool in_alr) {
+    DataRate delay_based_estimate, bool in_alr, bool delay_overusing) {
   delay_based_estimate_ = delay_based_estimate;
+  delay_overusing_ = delay_overusing;
 
   if (packet_results.empty()) {
     LOG_DEBUG("The estimate cannot be updated without any loss statistics.");
@@ -151,6 +152,29 @@ void LossBasedBweV2::UpdateBandwidthEstimate(
     current_best_estimate_.loss_limited_bandwidth = delay_based_estimate;
     loss_based_result_ = {delay_based_estimate,
                           LossBasedState::kDelayBasedEstimate};
+  }
+
+  // An application-limited sender is not filling the path, so its loss
+  // samples describe the low output and inherent link loss, not a queue it
+  // created. Letting a short window of random loss ratchet the estimate down
+  // makes the encoded output rate a self-imposed capacity ceiling: the next
+  // update measures that lower output as loss-free demand and the estimator
+  // never recovers. While delay is healthy and the sender is in ALR, hold the
+  // delay/probe-supported estimate. Once the application becomes active (or
+  // delay reports overuse), the normal loss-based backoff takes over.
+  if (in_alr && !delay_overusing_ && IsValid(delay_based_estimate_)) {
+    DataRate held_estimate = delay_based_estimate_;
+    if (IsValid(current_best_estimate_.loss_limited_bandwidth)) {
+      held_estimate = std::max(
+          held_estimate, current_best_estimate_.loss_limited_bandwidth);
+    }
+    held_estimate = std::min(held_estimate, max_bitrate_);
+    held_estimate = std::max(held_estimate, min_bitrate_);
+    current_best_estimate_.loss_limited_bandwidth = held_estimate;
+    current_best_estimate_.inherent_loss =
+        config_.initial_inherent_loss_estimate;
+    loss_based_result_ = {held_estimate, LossBasedState::kDelayBasedEstimate};
+    return;
   }
 
   ChannelParameters best_candidate = current_best_estimate_;
@@ -651,6 +675,20 @@ void LossBasedBweV2::CalculateInstantUpperBound() {
     instant_limit = config_.instant_upper_bound_bandwidth_balance /
                     (average_reported_loss_ratio_ -
                      config_.instant_upper_bound_loss_offset);
+    // The loss-only budget assumes high loss means a congested bottleneck.
+    // When the delay estimator independently reports a higher deliverable
+    // rate and the loss is still below the estimator's high-bandwidth
+    // preference boundary, the contradiction is evidence of random/inherent
+    // loss: do not pin the estimate below the delay-validated rate. Without
+    // this, the acknowledged-rate lower bound ratchets the target down every
+    // update while the sender follows it, even though delay and RTT stay
+    // healthy. Severe loss still uses the loss budget.
+    if (!delay_overusing_ && delay_based_estimate_.IsFinite() &&
+        delay_based_estimate_ > instant_limit &&
+        average_reported_loss_ratio_ <
+            config_.loss_threshold_of_high_bandwidth_preference) {
+      instant_limit = delay_based_estimate_;
+    }
   }
 
   cached_instant_upper_bound_ = instant_limit;

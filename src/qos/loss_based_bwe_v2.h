@@ -72,8 +72,10 @@ class LossBasedBweV2 {
 
   void SetAcknowledgedBitrate(DataRate acknowledged_bitrate);
   void SetMinMaxBitrate(DataRate min_bitrate, DataRate max_bitrate);
-  void UpdateBandwidthEstimate(const std::vector<PacketResult>& packet_results,
-                               DataRate delay_based_estimate, bool in_alr);
+  void UpdateBandwidthEstimate(
+      const std::vector<PacketResult>& packet_results,
+      DataRate delay_based_estimate, bool in_alr,
+      bool delay_overusing = false);
 
  private:
   struct ChannelParameters {
@@ -206,6 +208,7 @@ class LossBasedBweV2 {
   std::vector<double> temporal_weights_;
   Timestamp recovering_after_loss_timestamp_ = Timestamp::MinusInfinity();
   DataRate bandwidth_limit_in_current_window_ = DataRate::PlusInfinity();
+  bool delay_overusing_ = false;
   DataRate min_bitrate_ = DataRate::KilobitsPerSec(1);
   DataRate max_bitrate_ = DataRate::PlusInfinity();
   DataRate delay_based_estimate_ = DataRate::PlusInfinity();
