@@ -3648,12 +3648,12 @@ int IceTransportController::DecryptIncomingPacket(uint8_t* buffer, int* size,
 int IceTransportController::OnReceiveVideoRtpPacket(const char* data,
                                                     size_t size,
                                                     uint32_t ssrc) {
-  if (ssrc_to_name_.find(ssrc) != ssrc_to_name_.end()) {
-    std::string channel_name = ssrc_to_name_[ssrc];
+  const auto name_it = ssrc_to_name_.find(ssrc);
+  if (name_it != ssrc_to_name_.end()) {
     std::shared_lock lock(stream_receivers_mutex_);
-    if (stream_receivers_.find(channel_name) != stream_receivers_.end()) {
-      return stream_receivers_[channel_name]->transceiver->OnReceiveRtpPacket(
-          data, size);
+    const auto recv_it = stream_receivers_.find(name_it->second);
+    if (recv_it != stream_receivers_.end()) {
+      return recv_it->second->transceiver->OnReceiveRtpPacket(data, size);
     }
   }
   return -1;
@@ -3662,12 +3662,12 @@ int IceTransportController::OnReceiveVideoRtpPacket(const char* data,
 int IceTransportController::OnReceiveAudioRtpPacket(const char* data,
                                                     size_t size,
                                                     uint32_t ssrc) {
-  if (ssrc_to_name_.find(ssrc) != ssrc_to_name_.end()) {
-    std::string channel_name = ssrc_to_name_[ssrc];
+  const auto name_it = ssrc_to_name_.find(ssrc);
+  if (name_it != ssrc_to_name_.end()) {
     std::shared_lock lock(stream_receivers_mutex_);
-    if (stream_receivers_.find(channel_name) != stream_receivers_.end()) {
-      return stream_receivers_[channel_name]->transceiver->OnReceiveRtpPacket(
-          data, size);
+    const auto recv_it = stream_receivers_.find(name_it->second);
+    if (recv_it != stream_receivers_.end()) {
+      return recv_it->second->transceiver->OnReceiveRtpPacket(data, size);
     }
   }
 
@@ -3676,12 +3676,12 @@ int IceTransportController::OnReceiveAudioRtpPacket(const char* data,
 
 int IceTransportController::OnReceiveDataRtpPacket(const char* data,
                                                    size_t size, uint32_t ssrc) {
-  if (ssrc_to_name_.find(ssrc) != ssrc_to_name_.end()) {
-    std::string channel_name = ssrc_to_name_[ssrc];
+  const auto name_it = ssrc_to_name_.find(ssrc);
+  if (name_it != ssrc_to_name_.end()) {
     std::shared_lock lock(stream_receivers_mutex_);
-    if (stream_receivers_.find(channel_name) != stream_receivers_.end()) {
-      return stream_receivers_[channel_name]->transceiver->OnReceiveRtpPacket(
-          data, size);
+    const auto recv_it = stream_receivers_.find(name_it->second);
+    if (recv_it != stream_receivers_.end()) {
+      return recv_it->second->transceiver->OnReceiveRtpPacket(data, size);
     }
   } else {
     LOG_ERROR("Can not find ssrc {}", ssrc);

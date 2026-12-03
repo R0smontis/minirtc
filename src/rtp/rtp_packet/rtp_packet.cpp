@@ -21,6 +21,28 @@ RtpPacket& RtpPacket::operator=(RtpPacket&& rtp_packet) = default;
 
 RtpPacket::~RtpPacket() = default;
 
+bool RtpPacket::Build(const CopyOnWriteBuffer& buffer) {
+  const uint32_t size = static_cast<uint32_t>(buffer.size());
+  if (!Parse(buffer.data(), size)) {
+    LOG_WARN("RtpPacket::Build(CopyOnWriteBuffer): parse failed");
+    return false;
+  }
+  buffer_ = buffer;
+  size_ = size;
+  return true;
+}
+
+bool RtpPacket::Build(CopyOnWriteBuffer&& buffer) {
+  const uint32_t size = static_cast<uint32_t>(buffer.size());
+  if (!Parse(buffer.data(), size)) {
+    LOG_WARN("RtpPacket::Build(CopyOnWriteBuffer&&): parse failed");
+    return false;
+  }
+  buffer_ = std::move(buffer);
+  size_ = size;
+  return true;
+}
+
 bool RtpPacket::Build(const uint8_t* buffer, uint32_t size) {
   if (!Parse(buffer, size)) {
     LOG_WARN("RtpPacket::Build: parse failed");

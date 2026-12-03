@@ -1,6 +1,7 @@
 #include "rtp_packetizer_h265.h"
 
 #include <algorithm>
+#include <cstring>
 
 #include "byte_io.h"
 
@@ -10,16 +11,21 @@ namespace {
 // Locate either Annex B start-code length. NVENC supplies one access unit.
 const uint8_t* FindNal(const uint8_t* p, const uint8_t* end,
                        const uint8_t** start_code) {
-  for (; end - p >= 3; ++p) {
-    if (p[0] || p[1]) continue;
-    if (p[2] == 1) {
-      *start_code = p;
-      return p + 3;
+  while (end - p >= 3) {
+    const void* found = std::memchr(p, 0, static_cast<size_t>(end - p - 2));
+    if (!found) break;
+    p = static_cast<const uint8_t*>(found);
+    if (p[1] == 0) {
+      if (p[2] == 1) {
+        *start_code = p;
+        return p + 3;
+      }
+      if (end - p >= 4 && p[2] == 0 && p[3] == 1) {
+        *start_code = p;
+        return p + 4;
+      }
     }
-    if (end - p >= 4 && p[2] == 0 && p[3] == 1) {
-      *start_code = p;
-      return p + 4;
-    }
+    ++p;
   }
   *start_code = end;
   return end;
@@ -31,8 +37,10 @@ bool RtpPacketizerH265::AppendPacket(Packets& packets, uint32_t timestamp,
                                      bool to_send, bool marker, bool padding,
                                      const uint8_t* prefix, size_t prefix_size,
                                      const uint8_t* data, size_t size) {
-  std::vector<uint8_t> wire(kFixedHeaderSize);
+  auto& wire = wire_scratch_;
+  wire.clear();
   wire.reserve(kFixedHeaderSize + 8 + prefix_size + size);
+  wire.resize(kFixedHeaderSize);
   wire[0] =
       0x80 | (padding ? 0x20 : 0) | (HasAbsoluteSendTimeExtension() ? 0x10 : 0);
   wire[1] = (marker ? 0x80 : 0) | (padding ? rtp::H265 - 1 : rtp::H265);
@@ -52,7 +60,8 @@ bool RtpPacketizerH265::AppendPacket(Packets& packets, uint32_t timestamp,
     packet = std::make_unique<webrtc::RtpPacketToSend>();
   else
     packet = std::make_unique<RtpPacket>();
-  if (!packet->Build(wire.data(), wire.size())) return false;
+  if (!packet->Build(wire.data(), static_cast<uint32_t>(wire.size())))
+    return false;
   packets.push_back(std::move(packet));
   return true;
 }
@@ -62,6 +71,7 @@ std::vector<std::unique_ptr<RtpPacket>> RtpPacketizerH265::Build(
   std::lock_guard<std::mutex> lock(mutex_);
   Packets packets;
   if (!frame || !size || max_payload_size_ <= 3) return packets;
+  packets.reserve(size / max_payload_size_ + 4);
   const uint8_t* end = frame + size;
   const uint8_t* start_code;
   const uint8_t* nal = FindNal(frame, end, &start_code);

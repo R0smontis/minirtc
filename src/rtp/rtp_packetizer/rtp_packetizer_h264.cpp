@@ -121,6 +121,7 @@ std::vector<std::unique_ptr<RtpPacket>> RtpPacketizerH264::BuildFua(
   uint32_t last_packet_size = payload_size % max_payload_size_;
   uint32_t packet_num =
       payload_size / max_payload_size_ + (last_packet_size ? 1 : 0);
+  rtp_packets.reserve(packet_num);
 
   for (uint32_t index = 0; index < packet_num; index++) {
     version_ = kRtpVersion;

@@ -32,6 +32,7 @@ class RtpPacketizerH265 final : public RtpPacketizer {
   std::mutex mutex_;
   uint32_t ssrc_;
   uint16_t sequence_ = 0;
+  std::vector<uint8_t> wire_scratch_;
 };
 
 }  // namespace minirtc

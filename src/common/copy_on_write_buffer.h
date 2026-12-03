@@ -8,9 +8,12 @@
 #define _COPY_ON_WRITE_BUFFER_H_
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <cstring>
-#include <memory>
+#include <new>
 #include <stdexcept>
+#include <utility>
 
 namespace minirtc {
 
@@ -20,85 +23,129 @@ class CopyOnWriteBuffer {
 
   explicit CopyOnWriteBuffer(size_t size) {
     Allocate(size);
-    if (block_) block_->size = size;
+    if (header_) header_->size = size;
   }
 
   CopyOnWriteBuffer(const uint8_t* data, size_t size) {
     if (size == 0) return;
     Allocate(size);
-    std::memcpy(block_->data, data, size);
-    block_->size = size;
+    std::memcpy(header_->data(), data, size);
+    header_->size = size;
   }
 
-  CopyOnWriteBuffer(const CopyOnWriteBuffer&) = default;
-  CopyOnWriteBuffer(CopyOnWriteBuffer&&) noexcept = default;
-  CopyOnWriteBuffer& operator=(const CopyOnWriteBuffer&) = default;
-  CopyOnWriteBuffer& operator=(CopyOnWriteBuffer&&) noexcept = default;
+  CopyOnWriteBuffer(const CopyOnWriteBuffer& other) noexcept
+      : header_(other.header_) {
+    if (header_) header_->refs.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  CopyOnWriteBuffer(CopyOnWriteBuffer&& other) noexcept
+      : header_(std::exchange(other.header_, nullptr)) {}
+
+  CopyOnWriteBuffer& operator=(const CopyOnWriteBuffer& other) noexcept {
+    if (this == &other || header_ == other.header_) return *this;
+    Release();
+    header_ = other.header_;
+    if (header_) header_->refs.fetch_add(1, std::memory_order_relaxed);
+    return *this;
+  }
+
+  CopyOnWriteBuffer& operator=(CopyOnWriteBuffer&& other) noexcept {
+    if (this == &other) return *this;
+    Release();
+    header_ = std::exchange(other.header_, nullptr);
+    return *this;
+  }
+
+  ~CopyOnWriteBuffer() { Release(); }
 
   void SetData(const uint8_t* data, size_t size) {
+    if (size == 0) {
+      Release();
+      return;
+    }
+    if (header_ && header_->refs.load(std::memory_order_acquire) == 1 &&
+        header_->capacity >= size) {
+      std::memcpy(header_->data(), data, size);
+      header_->size = size;
+      return;
+    }
     Allocate(size);
-    std::memcpy(block_->data, data, size);
-    block_->size = size;
+    std::memcpy(header_->data(), data, size);
+    header_->size = size;
   }
 
-  const uint8_t* data() const { return block_ ? block_->data : nullptr; }
+  const uint8_t* data() const { return header_ ? header_->data() : nullptr; }
 
   uint8_t* MutableData() {
     EnsureUnique();
-    return block_ ? block_->data : nullptr;
+    return header_ ? header_->data() : nullptr;
   }
 
-  size_t size() const { return block_ ? block_->size : 0; }
+  size_t size() const { return header_ ? header_->size : 0; }
 
-  size_t capacity() const { return block_ ? block_->capacity : 0; }
+  size_t capacity() const { return header_ ? header_->capacity : 0; }
 
   uint8_t& operator[](size_t index) {
-    if (!block_ || index >= block_->size) {
+    if (!header_ || index >= header_->size) {
       throw std::out_of_range("index out of range");
     }
     EnsureUnique();
-    return block_->data[index];
+    return header_->data()[index];
   }
 
   const uint8_t& operator[](size_t index) const {
-    if (!block_ || index >= block_->size) {
+    if (!header_ || index >= header_->size) {
       throw std::out_of_range("index out of range");
     }
-    return block_->data[index];
+    return header_->data()[index];
   }
 
  private:
-  struct BufferBlock {
+  struct alignas(16) Header {
+    std::atomic<uint32_t> refs{1};
     size_t size = 0;
     size_t capacity = 0;
-    uint8_t* data = nullptr;
 
-    ~BufferBlock() { std::free(data); }
+    uint8_t* data() noexcept { return reinterpret_cast<uint8_t*>(this + 1); }
+    const uint8_t* data() const noexcept {
+      return reinterpret_cast<const uint8_t*>(this + 1);
+    }
   };
 
-  void Allocate(size_t capacity) {
-    if (capacity == 0) return;
+  static Header* CreateHeader(size_t capacity) {
+    void* raw = ::operator new(sizeof(Header) + capacity,
+                               std::align_val_t{alignof(Header)});
+    auto* hdr = new (raw) Header{};
+    hdr->capacity = capacity;
+    return hdr;
+  }
 
-    auto block = std::make_shared<BufferBlock>();
-    block->capacity = capacity;
-    block->data = static_cast<uint8_t*>(std::malloc(capacity));
-    if (!block->data) throw std::bad_alloc();
-    block->size = 0;
-    block_ = std::move(block);
+  void Release() noexcept {
+    if (!header_) return;
+    if (header_->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      Header* hdr = header_;
+      hdr->~Header();
+      ::operator delete(hdr, std::align_val_t{alignof(Header)});
+    }
+    header_ = nullptr;
+  }
+
+  void Allocate(size_t capacity) {
+    Release();
+    if (capacity == 0) return;
+    header_ = CreateHeader(capacity);
   }
 
   void EnsureUnique() {
-    if (!block_ || block_.use_count() == 1) return;
-    auto new_block = std::make_shared<BufferBlock>();
-    new_block->capacity = block_->capacity;
-    new_block->data = static_cast<uint8_t*>(std::malloc(new_block->capacity));
-    if (!new_block->data) throw std::bad_alloc();
-    std::memcpy(new_block->data, block_->data, block_->size);
-    new_block->size = block_->size;
-    block_ = std::move(new_block);
+    if (!header_ || header_->refs.load(std::memory_order_acquire) == 1) return;
+    Header* new_hdr = CreateHeader(header_->capacity);
+    std::memcpy(new_hdr->data(), header_->data(), header_->size);
+    new_hdr->size = header_->size;
+    Release();
+    header_ = new_hdr;
   }
 
-  std::shared_ptr<BufferBlock> block_;
+  Header* header_ = nullptr;
 };
 }  // namespace minirtc
 

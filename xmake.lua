@@ -840,3 +840,20 @@ target("task_queue_precision_test")
     add_includedirs("src", "src/api", "src/log", "src/common", "src/thread")
     add_packages("spdlog", "concurrentqueue")
 target_end()
+
+target("rtp_cow_and_fec_bench_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/rtp_cow_and_fec_bench_test.cpp",
+        "src/rtp/rtp_packet/rtp_packet.cpp",
+        "src/rtp/rtp_packet/rtp_packet_h264.cpp",
+        "src/fec/rtp_fec.cpp",
+        "src/fec/fec_adaptation_controller.cpp",
+        "src/fec/fec_encoder.cpp",
+        "src/fec/rs_small.cpp",
+        "src/fec/fec_decoder.cpp",
+        "src/log/log.cpp")
+    add_includedirs("src", "src/api", "src/log", "src/common", "src/fec",
+        "src/rtp", "src/rtp/rtp_packet")
+    add_packages("spdlog", "openfec")
+target_end()

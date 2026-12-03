@@ -192,6 +192,8 @@ class RtpPacket {
 
  public:
   bool Build(const uint8_t *buffer, uint32_t size);
+  bool Build(const CopyOnWriteBuffer &buffer);
+  bool Build(CopyOnWriteBuffer &&buffer);
 
  private:
   bool Parse(const uint8_t *buffer, uint32_t size);
