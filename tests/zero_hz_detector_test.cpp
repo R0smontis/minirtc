@@ -10,6 +10,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 #include "transport/zero_hz_frame_detector.h"
 
@@ -17,7 +20,13 @@
 // technically observable but cheap to constant-fold away.
 template <typename T>
 inline void DoNotOptimize(T& value) {
+#ifdef _MSC_VER
+  volatile auto sink = reinterpret_cast<uintptr_t>(&value);
+  (void)sink;
+  _ReadWriteBarrier();
+#else
   asm volatile("" : "+r,m"(value) : : "memory");
+#endif
 }
 
 using namespace minirtc;

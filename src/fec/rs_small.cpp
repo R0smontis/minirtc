@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -12,6 +13,22 @@
 #if defined(__aarch64__) && !defined(MINIRTC_FEC_FORCE_SCALAR)
 #include <arm_neon.h>
 #define MINIRTC_RS_NEON 1
+#elif (defined(_M_X64) || defined(__x86_64__)) && !defined(MINIRTC_FEC_FORCE_SCALAR)
+#include <immintrin.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#define MINIRTC_RS_X86 1
+#endif
+
+#if defined(MINIRTC_RS_X86) && !defined(_MSC_VER)
+#define MINIRTC_TARGET_AVX2 __attribute__((target("avx2")))
+#define MINIRTC_TARGET_SSSE3 __attribute__((target("ssse3")))
+#else
+#define MINIRTC_TARGET_AVX2
+#define MINIRTC_TARGET_SSSE3
 #endif
 
 extern "C" {
@@ -51,6 +68,230 @@ const Field& Gf() {
   return field;
 }
 
+#if defined(MINIRTC_RS_X86)
+enum class SimdKind { kScalar, kSsse3, kAvx2 };
+
+inline bool EnvEnabled(const char* name) {
+#ifdef _MSC_VER
+  char* buf = nullptr;
+  size_t len = 0;
+  if (_dupenv_s(&buf, &len, name) != 0 || !buf) return false;
+  const bool on = buf[0] == '1' || buf[0] == 't' || buf[0] == 'T';
+  std::free(buf);
+  return on;
+#else
+  const char* v = std::getenv(name);
+  return v && (v[0] == '1' || v[0] == 't' || v[0] == 'T');
+#endif
+}
+
+inline SimdKind DetectSimdKind() {
+  if (EnvEnabled("MINIRTC_FEC_FORCE_SCALAR")) return SimdKind::kScalar;
+#ifdef _MSC_VER
+  int info[4]{};
+  __cpuid(info, 0);
+  const int max_leaf = info[0];
+  if (max_leaf < 1) return SimdKind::kScalar;
+  __cpuid(info, 1);
+  const bool has_ssse3 = (info[2] & (1 << 9)) != 0;
+  const bool has_osxsave = (info[2] & (1 << 27)) != 0;
+  const bool has_avx = (info[2] & (1 << 28)) != 0;
+  if (max_leaf >= 7 && has_osxsave && has_avx && (_xgetbv(0) & 0x6) == 0x6) {
+    __cpuidex(info, 7, 0);
+    if ((info[1] & (1 << 5)) != 0) return SimdKind::kAvx2;
+  }
+  return has_ssse3 ? SimdKind::kSsse3 : SimdKind::kScalar;
+#else
+  if (__builtin_cpu_supports("avx2")) return SimdKind::kAvx2;
+  if (__builtin_cpu_supports("ssse3")) return SimdKind::kSsse3;
+  return SimdKind::kScalar;
+#endif
+}
+
+inline SimdKind CpuSimd() {
+  static const SimdKind kind = DetectSimdKind();
+  return kind;
+}
+
+MINIRTC_TARGET_AVX2 inline size_t XorIntoAvx2(uint8_t* dst, const uint8_t* src,
+                                              size_t size) {
+  size_t i = 0;
+  for (; i + 32 <= size; i += 32) {
+    const __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));
+    const __m256i s = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
+                        _mm256_xor_si256(d, s));
+  }
+  return i;
+}
+
+MINIRTC_TARGET_SSSE3 inline size_t XorIntoSsse3(uint8_t* dst, const uint8_t* src,
+                                                size_t size) {
+  size_t i = 0;
+  for (; i + 16 <= size; i += 16) {
+    const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i));
+    const __m128i s = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_xor_si128(d, s));
+  }
+  return i;
+}
+
+MINIRTC_TARGET_AVX2 inline size_t MultiplyAddAvx2(uint8_t* dst,
+                                                  const uint8_t* src,
+                                                  size_t size,
+                                                  uint8_t coefficient,
+                                                  const Field& gf) {
+  const __m256i low = _mm256_broadcastsi128_si256(
+      _mm_loadu_si128(reinterpret_cast<const __m128i*>(gf.low[coefficient].data())));
+  const __m256i high = _mm256_broadcastsi128_si256(
+      _mm_loadu_si128(reinterpret_cast<const __m128i*>(gf.high[coefficient].data())));
+  const __m256i mask = _mm256_set1_epi8(0x0f);
+  size_t i = 0;
+  for (; i + 32 <= size; i += 32) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+    const __m256i lo = _mm256_and_si256(v, mask);
+    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+    const __m256i prod = _mm256_xor_si256(_mm256_shuffle_epi8(low, lo),
+                                          _mm256_shuffle_epi8(high, hi));
+    const __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
+                        _mm256_xor_si256(d, prod));
+  }
+  return i;
+}
+
+MINIRTC_TARGET_SSSE3 inline size_t MultiplyAddSsse3(uint8_t* dst,
+                                                    const uint8_t* src,
+                                                    size_t size,
+                                                    uint8_t coefficient,
+                                                    const Field& gf) {
+  const __m128i low =
+      _mm_loadu_si128(reinterpret_cast<const __m128i*>(gf.low[coefficient].data()));
+  const __m128i high =
+      _mm_loadu_si128(reinterpret_cast<const __m128i*>(gf.high[coefficient].data()));
+  const __m128i mask = _mm_set1_epi8(0x0f);
+  size_t i = 0;
+  for (; i + 16 <= size; i += 16) {
+    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    const __m128i lo = _mm_and_si128(v, mask);
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask);
+    const __m128i prod =
+        _mm_xor_si128(_mm_shuffle_epi8(low, lo), _mm_shuffle_epi8(high, hi));
+    const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i),
+                     _mm_xor_si128(d, prod));
+  }
+  return i;
+}
+
+MINIRTC_TARGET_AVX2 inline size_t MultiplyAdd4Avx2(
+    uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3,
+    const uint8_t* src, size_t size, const uint8_t c[4], const Field& gf) {
+  auto bcast = [](const uint8_t* p) {
+    return _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
+  };
+  const __m256i l0 = bcast(gf.low[c[0]].data()), h0 = bcast(gf.high[c[0]].data());
+  const __m256i l1 = bcast(gf.low[c[1]].data()), h1 = bcast(gf.high[c[1]].data());
+  const __m256i l2 = bcast(gf.low[c[2]].data()), h2 = bcast(gf.high[c[2]].data());
+  const __m256i l3 = bcast(gf.low[c[3]].data()), h3 = bcast(gf.high[c[3]].data());
+  const __m256i mask = _mm256_set1_epi8(0x0f);
+  size_t i = 0;
+  for (; i + 32 <= size; i += 32) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+    const __m256i lo = _mm256_and_si256(v, mask);
+    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+    auto accum = [&](uint8_t* dst, const __m256i l, const __m256i h) {
+      const __m256i prod =
+          _mm256_xor_si256(_mm256_shuffle_epi8(l, lo), _mm256_shuffle_epi8(h, hi));
+      const __m256i d =
+          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
+                          _mm256_xor_si256(d, prod));
+    };
+    accum(dst0, l0, h0);
+    accum(dst1, l1, h1);
+    accum(dst2, l2, h2);
+    accum(dst3, l3, h3);
+  }
+  return i;
+}
+
+MINIRTC_TARGET_AVX2 inline size_t ScaleAvx2(uint8_t* dst, size_t size,
+                                            uint8_t coefficient,
+                                            const Field& gf) {
+  const __m256i low = _mm256_broadcastsi128_si256(
+      _mm_loadu_si128(reinterpret_cast<const __m128i*>(gf.low[coefficient].data())));
+  const __m256i high = _mm256_broadcastsi128_si256(
+      _mm_loadu_si128(reinterpret_cast<const __m128i*>(gf.high[coefficient].data())));
+  const __m256i mask = _mm256_set1_epi8(0x0f);
+  size_t i = 0;
+  for (; i + 32 <= size; i += 32) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));
+    const __m256i lo = _mm256_and_si256(v, mask);
+    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+    _mm256_storeu_si256(
+        reinterpret_cast<__m256i*>(dst + i),
+        _mm256_xor_si256(_mm256_shuffle_epi8(low, lo),
+                         _mm256_shuffle_epi8(high, hi)));
+  }
+  return i;
+}
+
+MINIRTC_TARGET_SSSE3 inline size_t ScaleSsse3(uint8_t* dst, size_t size,
+                                              uint8_t coefficient,
+                                              const Field& gf) {
+  const __m128i low =
+      _mm_loadu_si128(reinterpret_cast<const __m128i*>(gf.low[coefficient].data()));
+  const __m128i high =
+      _mm_loadu_si128(reinterpret_cast<const __m128i*>(gf.high[coefficient].data()));
+  const __m128i mask = _mm_set1_epi8(0x0f);
+  size_t i = 0;
+  for (; i + 16 <= size; i += 16) {
+    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i));
+    const __m128i lo = _mm_and_si128(v, mask);
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i),
+                     _mm_xor_si128(_mm_shuffle_epi8(low, lo),
+                                   _mm_shuffle_epi8(high, hi)));
+  }
+  return i;
+}
+
+MINIRTC_TARGET_AVX2 inline size_t ScaleCopy4Avx2(
+    uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3,
+    const uint8_t* src, size_t size, const uint8_t c[4], const Field& gf) {
+  auto bcast = [](const uint8_t* p) {
+    return _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
+  };
+  const __m256i l0 = bcast(gf.low[c[0]].data()), h0 = bcast(gf.high[c[0]].data());
+  const __m256i l1 = bcast(gf.low[c[1]].data()), h1 = bcast(gf.high[c[1]].data());
+  const __m256i l2 = bcast(gf.low[c[2]].data()), h2 = bcast(gf.high[c[2]].data());
+  const __m256i l3 = bcast(gf.low[c[3]].data()), h3 = bcast(gf.high[c[3]].data());
+  const __m256i mask = _mm256_set1_epi8(0x0f);
+  size_t i = 0;
+  for (; i + 32 <= size; i += 32) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+    const __m256i lo = _mm256_and_si256(v, mask);
+    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+    _mm256_storeu_si256(
+        reinterpret_cast<__m256i*>(dst0 + i),
+        _mm256_xor_si256(_mm256_shuffle_epi8(l0, lo), _mm256_shuffle_epi8(h0, hi)));
+    _mm256_storeu_si256(
+        reinterpret_cast<__m256i*>(dst1 + i),
+        _mm256_xor_si256(_mm256_shuffle_epi8(l1, lo), _mm256_shuffle_epi8(h1, hi)));
+    _mm256_storeu_si256(
+        reinterpret_cast<__m256i*>(dst2 + i),
+        _mm256_xor_si256(_mm256_shuffle_epi8(l2, lo), _mm256_shuffle_epi8(h2, hi)));
+    _mm256_storeu_si256(
+        reinterpret_cast<__m256i*>(dst3 + i),
+        _mm256_xor_si256(_mm256_shuffle_epi8(l3, lo), _mm256_shuffle_epi8(h3, hi)));
+  }
+  return i;
+}
+#endif
+
 // dst ^= coefficient * src. Unaligned loads are supported; the scalar tail
 // handles short/odd lengths without reading past the authenticated packet.
 void MultiplyAdd(uint8_t* dst, const uint8_t* src, size_t size,
@@ -61,6 +302,13 @@ void MultiplyAdd(uint8_t* dst, const uint8_t* src, size_t size,
 #if defined(MINIRTC_RS_NEON)
     for (; i + 16 <= size; i += 16)
       vst1q_u8(dst + i, veorq_u8(vld1q_u8(dst + i), vld1q_u8(src + i)));
+#elif defined(MINIRTC_RS_X86)
+    const SimdKind simd = CpuSimd();
+    if (simd == SimdKind::kAvx2) {
+      i = XorIntoAvx2(dst, src, size);
+    } else if (simd == SimdKind::kSsse3) {
+      i = XorIntoSsse3(dst, src, size);
+    }
 #endif
     for (; i < size; ++i) dst[i] ^= src[i];
     return;
@@ -74,6 +322,13 @@ void MultiplyAdd(uint8_t* dst, const uint8_t* src, size_t size,
     const auto product = veorq_u8(vqtbl1q_u8(low, vandq_u8(value, mask)),
                                   vqtbl1q_u8(high, vshrq_n_u8(value, 4)));
     vst1q_u8(dst + i, veorq_u8(vld1q_u8(dst + i), product));
+  }
+#elif defined(MINIRTC_RS_X86)
+  const SimdKind simd = CpuSimd();
+  if (simd == SimdKind::kAvx2) {
+    i = MultiplyAddAvx2(dst, src, size, coefficient, gf);
+  } else if (simd == SimdKind::kSsse3) {
+    i = MultiplyAddSsse3(dst, src, size, coefficient, gf);
   }
 #endif
   const auto& table = gf.multiply[coefficient];
@@ -106,6 +361,13 @@ void Scale(uint8_t* dst, size_t size, uint8_t coefficient, const Field& gf) {
     vst1q_u8(dst + i, veorq_u8(vqtbl1q_u8(low, vandq_u8(value, mask)),
                                vqtbl1q_u8(high, vshrq_n_u8(value, 4))));
   }
+#elif defined(MINIRTC_RS_X86)
+  const SimdKind simd = CpuSimd();
+  if (simd == SimdKind::kAvx2) {
+    i = ScaleAvx2(dst, size, coefficient, gf);
+  } else if (simd == SimdKind::kSsse3) {
+    i = ScaleSsse3(dst, size, coefficient, gf);
+  }
 #endif
   const auto& table = gf.multiply[coefficient];
   for (; i + 8 <= size; i += 8) {
@@ -116,6 +378,68 @@ void Scale(uint8_t* dst, size_t size, uint8_t coefficient, const Field& gf) {
     std::memcpy(dst + i, products, sizeof(products));
   }
   for (; i < size; ++i) dst[i] = table[dst[i]];
+}
+
+inline void ScaleCopy(uint8_t* dst, const uint8_t* src, size_t size,
+                      uint8_t coefficient, const Field& gf) {
+  std::memcpy(dst, src, size);
+  Scale(dst, size, coefficient, gf);
+}
+
+#if defined(MINIRTC_RS_X86)
+inline void MultiplyAddTail(uint8_t* dst, const uint8_t* src, size_t offset,
+                            size_t size, uint8_t coefficient, const Field& gf) {
+  if (!coefficient || offset >= size) return;
+  const auto& table = gf.multiply[coefficient];
+  for (size_t i = offset; i < size; ++i) dst[i] ^= table[src[i]];
+}
+
+inline void ScaleCopyTail(uint8_t* dst, const uint8_t* src, size_t offset,
+                          size_t size, uint8_t coefficient, const Field& gf) {
+  if (offset >= size) return;
+  const auto& table = gf.multiply[coefficient];
+  for (size_t i = offset; i < size; ++i) dst[i] = table[src[i]];
+}
+#endif
+
+void MultiplyAdd4(uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3,
+                  const uint8_t* src, size_t size, const uint8_t c[4],
+                  const Field& gf) {
+#if defined(MINIRTC_RS_X86)
+  if (CpuSimd() == SimdKind::kAvx2) {
+    const size_t done =
+        MultiplyAdd4Avx2(dst0, dst1, dst2, dst3, src, size, c, gf);
+    MultiplyAddTail(dst0, src, done, size, c[0], gf);
+    MultiplyAddTail(dst1, src, done, size, c[1], gf);
+    MultiplyAddTail(dst2, src, done, size, c[2], gf);
+    MultiplyAddTail(dst3, src, done, size, c[3], gf);
+    return;
+  }
+#endif
+  MultiplyAdd(dst0, src, size, c[0], gf);
+  MultiplyAdd(dst1, src, size, c[1], gf);
+  MultiplyAdd(dst2, src, size, c[2], gf);
+  MultiplyAdd(dst3, src, size, c[3], gf);
+}
+
+void ScaleCopy4(uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3,
+                const uint8_t* src, size_t size, const uint8_t c[4],
+                const Field& gf) {
+#if defined(MINIRTC_RS_X86)
+  if (CpuSimd() == SimdKind::kAvx2) {
+    const size_t done =
+        ScaleCopy4Avx2(dst0, dst1, dst2, dst3, src, size, c, gf);
+    ScaleCopyTail(dst0, src, done, size, c[0], gf);
+    ScaleCopyTail(dst1, src, done, size, c[1], gf);
+    ScaleCopyTail(dst2, src, done, size, c[2], gf);
+    ScaleCopyTail(dst3, src, done, size, c[3], gf);
+    return;
+  }
+#endif
+  ScaleCopy(dst0, src, size, c[0], gf);
+  ScaleCopy(dst1, src, size, c[1], gf);
+  ScaleCopy(dst2, src, size, c[2], gf);
+  ScaleCopy(dst3, src, size, c[3], gf);
 }
 
 struct Coefficients {
@@ -189,16 +513,32 @@ bool EncodeSmallRs(const FecSymbols& sources, size_t r, FecSymbols* repairs) {
   const auto* matrix = Matrix(sources.size(), r);
   if (!matrix) return false;
   const auto& gf = Gf();
+  const size_t k = sources.size();
   const size_t size = sources.front().size();
   repairs->resize(r);
-  for (size_t row = 0; row < r; ++row) {
-    auto& output = (*repairs)[row];
-    output.resize(size);
-    std::memcpy(output.data(), sources[0].data(), size);
-    Scale(output.data(), size, matrix->rows[row][0], gf);
-    for (size_t col = 1; col < sources.size(); ++col)
-      MultiplyAdd(output.data(), sources[col].data(), size,
-                  matrix->rows[row][col], gf);
+  for (size_t row = 0; row < r; ++row) (*repairs)[row].resize(size);
+
+  size_t row = 0;
+  for (; row + 4 <= r; row += 4) {
+    const uint8_t c0[4] = {matrix->rows[row][0], matrix->rows[row + 1][0],
+                           matrix->rows[row + 2][0], matrix->rows[row + 3][0]};
+    uint8_t* d0 = (*repairs)[row].data();
+    uint8_t* d1 = (*repairs)[row + 1].data();
+    uint8_t* d2 = (*repairs)[row + 2].data();
+    uint8_t* d3 = (*repairs)[row + 3].data();
+    ScaleCopy4(d0, d1, d2, d3, sources[0].data(), size, c0, gf);
+    for (size_t col = 1; col < k; ++col) {
+      const uint8_t c[4] = {matrix->rows[row][col], matrix->rows[row + 1][col],
+                            matrix->rows[row + 2][col],
+                            matrix->rows[row + 3][col]};
+      MultiplyAdd4(d0, d1, d2, d3, sources[col].data(), size, c, gf);
+    }
+  }
+  for (; row < r; ++row) {
+    uint8_t* d = (*repairs)[row].data();
+    ScaleCopy(d, sources[0].data(), size, matrix->rows[row][0], gf);
+    for (size_t col = 1; col < k; ++col)
+      MultiplyAdd(d, sources[col].data(), size, matrix->rows[row][col], gf);
   }
   return true;
 }
@@ -222,17 +562,36 @@ bool DecodeSmallRs(size_t k, size_t r, size_t size,
   std::array<std::array<uint8_t, kRsSmallMaxRepairs>, kRsSmallMaxRepairs>
       reduced{};
   // Subtract known sources. Only the m missing source symbols are unknown,
-  // so solve an m*m system (m <= 4), not a k*k system.
+  // so solve an m*m system (m <= 16), not a k*k system.
   for (size_t row = 0; row < count; ++row) {
     const auto& coefficients = matrix->rows[repair_ids[row]];
-    auto& rhs = (*symbols)[missing[row]];
-    std::memcpy(rhs.data(), (*symbols)[k + repair_ids[row]].data(), size);
-    for (size_t col = 0; col < k; ++col)
-      if (seen[col])
-        MultiplyAdd(rhs.data(), (*symbols)[col].data(), size, coefficients[col],
-                    gf);
+    std::memcpy((*symbols)[missing[row]].data(),
+                (*symbols)[k + repair_ids[row]].data(), size);
     for (size_t col = 0; col < count; ++col)
       reduced[row][col] = coefficients[missing[col]];
+  }
+  size_t row = 0;
+  for (; row + 4 <= count; row += 4) {
+    const auto& r0 = matrix->rows[repair_ids[row]];
+    const auto& r1 = matrix->rows[repair_ids[row + 1]];
+    const auto& r2 = matrix->rows[repair_ids[row + 2]];
+    const auto& r3 = matrix->rows[repair_ids[row + 3]];
+    uint8_t* d0 = (*symbols)[missing[row]].data();
+    uint8_t* d1 = (*symbols)[missing[row + 1]].data();
+    uint8_t* d2 = (*symbols)[missing[row + 2]].data();
+    uint8_t* d3 = (*symbols)[missing[row + 3]].data();
+    for (size_t col = 0; col < k; ++col) {
+      if (!seen[col]) continue;
+      const uint8_t c[4] = {r0[col], r1[col], r2[col], r3[col]};
+      MultiplyAdd4(d0, d1, d2, d3, (*symbols)[col].data(), size, c, gf);
+    }
+  }
+  for (; row < count; ++row) {
+    const auto& coefficients = matrix->rows[repair_ids[row]];
+    uint8_t* rhs = (*symbols)[missing[row]].data();
+    for (size_t col = 0; col < k; ++col)
+      if (seen[col])
+        MultiplyAdd(rhs, (*symbols)[col].data(), size, coefficients[col], gf);
   }
   for (size_t col = 0; col < count; ++col) {
     size_t pivot = col;

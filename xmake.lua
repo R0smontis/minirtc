@@ -524,11 +524,17 @@ target("wide_fec_and_nack_test")
         "src/common/api/units/time_delta.cc")
     add_includedirs("tests/shim", "src", "src/api", "src/common", "src/fec",
         "src/qos")
-    -- nack_requester.cc quote-includes "log.h"; the root-scope src/log
-    -- includedir precedes target-local ones, so only -iquote (searched
-    -- before -I for quote-includes) lets the shim win over the real
-    -- spdlog-backed header.
-    add_cxflags("-iquote", path.join(os.scriptdir(), "tests/shim"))
+    if is_plat("windows") then
+        add_files("src/log/log.cpp")
+        add_includedirs("src/log")
+        add_packages("spdlog")
+    else
+        -- nack_requester.cc quote-includes "log.h"; the root-scope src/log
+        -- includedir precedes target-local ones, so only -iquote (searched
+        -- before -I for quote-includes) lets the shim win over the real
+        -- spdlog-backed header.
+        add_cxflags("-iquote", path.join(os.scriptdir(), "tests/shim"))
+    end
     add_packages("openfec")
 -- The send-side regression replays compile only the QoS object graph.
 local function congestion_replay_test(name)
@@ -564,7 +570,12 @@ local function congestion_replay_test(name)
         local shim_dir = path.join(os.scriptdir(), "tests/shim")
         add_includedirs(shim_dir, "src", "src/qos", "src/common", "src/api",
             "src/log", "src/transport", "src/frame")
-        add_cxflags("-iquote", shim_dir)
+        if is_plat("windows") then
+            add_files("src/log/log.cpp")
+            add_packages("spdlog")
+        else
+            add_cxflags("-iquote", shim_dir)
+        end
     target_end()
 end
 
@@ -589,7 +600,12 @@ target("send_side_rate_test_guard_test")
     local guard_shim = path.join(os.scriptdir(), "tests/shim")
     add_includedirs(guard_shim, "src", "src/qos", "src/common", "src/api",
         "src/log", "src/transport", "src/frame")
-    add_cxflags("-iquote", guard_shim)
+    if is_plat("windows") then
+        add_files("src/log/log.cpp")
+        add_packages("spdlog")
+    else
+        add_cxflags("-iquote", guard_shim)
+    end
 
 -- Regression for low-output desktop probing: a probe burst absorbed by a
 -- shallow queue, or a probe-only feedback report, must not be replayed into
@@ -615,7 +631,12 @@ target("delay_based_bwe_probe_test")
     local probe_shim = path.join(os.scriptdir(), "tests/shim")
     add_includedirs(probe_shim, "src", "src/qos", "src/common", "src/api",
         "src/log", "src/transport", "src/frame")
-    add_cxflags("-iquote", probe_shim)
+    if is_plat("windows") then
+        add_files("src/log/log.cpp")
+        add_packages("spdlog")
+    else
+        add_cxflags("-iquote", probe_shim)
+    end
 
 -- ZeroHzFrameDetector unit test + microbenchmark: state machine coverage
 -- (armed/idle/heartbeat/keyframe/geometry) plus the Wave-5B crisp-refresh
@@ -768,3 +789,13 @@ target("mfr_fps_priority_test")
     set_default(false)
     add_files("tests/mfr_fps_priority_test.cpp")
     add_includedirs("src", "src/api", "src/media/resolution_adapter")
+
+-- SIMD parity and benchmark for SdrColor::Normalize + direct NV12Scale.
+-- `xmake b sdr_color_simd_test && xmake r sdr_color_simd_test`.
+target("sdr_color_simd_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/sdr_color_simd_test.cpp",
+        "src/media/resolution_adapter/nv12_scaler.cpp")
+    add_includedirs("src", "src/api", "src/media/resolution_adapter")
+    add_packages("libyuv")
