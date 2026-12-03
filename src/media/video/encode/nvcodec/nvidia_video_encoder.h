@@ -31,6 +31,7 @@ class NvidiaVideoEncoder : public MediaCodec {
                  on_encoded_image) override;
 
   int ForceIdr() override;
+  void RequestQualityRefresh() override;
 #ifdef _WIN32
   bool SupportsInputFrameRateUpdates() const override;
   int SetInputFrameRate(int fps) override;
@@ -145,6 +146,9 @@ class NvidiaVideoEncoder : public MediaCodec {
   unsigned char* nv12_data_ = nullptr;
   unsigned int seq_ = 0;
   bool next_frame_is_key_ = false;
+  std::atomic<bool> refresh_pending_{false};
+  int refresh_frames_remaining_ = 0;
+  uint32_t vbv_ms_ = 50;
 };
 }  // namespace minirtc
 

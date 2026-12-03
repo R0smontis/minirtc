@@ -133,6 +133,13 @@ class WmfVideoEncoder::Impl {
     buffer_control_requested_ = false;
     force_idr_ = true;
     sample_clock_.Reset();
+    for (auto& slot : input_pool_) slot = {};
+    input_pool_cursor_ = 0;
+    have_output_stream_info_ = false;
+    output_stream_info_ = {};
+    reusable_output_sample_.Reset();
+    refresh_frames_remaining_ = 0;
+    refresh_pending_.store(false, std::memory_order_relaxed);
   }
 
   void ConfigureBufferControl(const char* phase, bool verify_current) {
@@ -388,18 +395,33 @@ class WmfVideoEncoder::Impl {
                     hevc_ ? MFVideoFormat_HEVC : MFVideoFormat_H264);
     output->SetUINT32(MF_MT_AVG_BITRATE, config_.init_bitrate);
     output->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    // AVC Baseline also forbids B pictures if the driver ignores the
-    // B-picture property. HEVC Main is the negotiated 8-bit 4:2:0 profile.
-    const UINT32 profile = hevc_ ? UINT32(eAVEncH265VProfile_Main_420_8)
-                                 : UINT32(eAVEncH264VProfile_Base);
-    output->SetUINT32(MF_MT_MPEG2_PROFILE, profile);
+    // AVC High/Main enables CABAC (~15-25% higher coding efficiency) with
+    // zero B-pictures already requested via AVEncMPVDefaultBPictureCount=0,
+    // falling back to Baseline if an MFT rejects High or Main.
     MFSetAttributeSize(output.Get(), MF_MT_FRAME_SIZE, config_.init_width,
                        config_.init_height);
     MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE, config_.max_frame_rate,
                         1);
     MFSetAttributeRatio(output.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-    hr = encoder_->SetOutputType(output_id_, output.Get(), 0);
+    if (hevc_) {
+      output->SetUINT32(MF_MT_MPEG2_PROFILE,
+                        UINT32(eAVEncH265VProfile_Main_420_8));
+      hr = encoder_->SetOutputType(output_id_, output.Get(), 0);
+    } else {
+      const UINT32 profiles[3] = {UINT32(eAVEncH264VProfile_High),
+                                  UINT32(eAVEncH264VProfile_Main),
+                                  UINT32(eAVEncH264VProfile_Base)};
+      hr = MF_E_INVALIDMEDIATYPE;
+      for (UINT32 p : profiles) {
+        output->SetUINT32(MF_MT_MPEG2_PROFILE, p);
+        hr = encoder_->SetOutputType(output_id_, output.Get(), 0);
+        if (SUCCEEDED(hr)) break;
+      }
+    }
     if (FAILED(hr)) return hr;
+    have_output_stream_info_ =
+        SUCCEEDED(encoder_->GetOutputStreamInfo(output_id_,
+                                                &output_stream_info_));
     hr = MFCreateMediaType(&input);
     if (FAILED(hr)) return hr;
     output->CopyAllItems(input.Get());
@@ -506,22 +528,61 @@ class WmfVideoEncoder::Impl {
     return present;
   }
 
+  HRESULT AcquireInputSample(const RawFrame& raw, size_t input_size,
+                             LONGLONG time_100ns, LONGLONG duration_100ns,
+                             ComPtr<IMFSample>& sample) {
+    const auto* native = raw.NativeFrame();
+    for (size_t offset = 0; offset < input_pool_.size(); ++offset) {
+      auto& slot = input_pool_[(input_pool_cursor_ + offset) % input_pool_.size()];
+      if (!slot.sample || !slot.buffer || slot.size != input_size) continue;
+      slot.sample->AddRef();
+      const ULONG sample_refs = slot.sample->Release();
+      slot.buffer->AddRef();
+      const ULONG buf_refs = slot.buffer->Release();
+      if (sample_refs == 1 && buf_refs == 1) {
+        const HRESULT hr = wmf::FillSampleBuffer(
+            slot.sample.Get(), slot.buffer.Get(), raw.Buffer(), input_size,
+            time_100ns, duration_100ns, native);
+        if (SUCCEEDED(hr)) {
+          sample = slot.sample;
+          input_pool_cursor_ =
+              (input_pool_cursor_ + offset + 1) % input_pool_.size();
+          return S_OK;
+        }
+      }
+    }
+    const HRESULT hr = wmf::CreateSample(raw.Buffer(), input_size, time_100ns,
+                                         duration_100ns, sample, native);
+    if (FAILED(hr)) return hr;
+    ComPtr<IMFMediaBuffer> buf;
+    if (SUCCEEDED(sample->GetBufferByIndex(0, &buf))) {
+      auto& slot = input_pool_[input_pool_cursor_];
+      slot.sample = sample;
+      slot.buffer = std::move(buf);
+      slot.size = input_size;
+      input_pool_cursor_ = (input_pool_cursor_ + 1) % input_pool_.size();
+    }
+    return S_OK;
+  }
+
   HRESULT ReadFrame(IMFSample* sample, const RawFrame& raw,
                     std::vector<EncodedFrame>& frames) {
-    std::vector<uint8_t> bytes;
-    HRESULT hr = wmf::ReadBytes(sample, bytes);
+    HRESULT hr = wmf::ReadBytes(sample, output_bytes_);
     if (FAILED(hr)) return hr;
-    const auto nalus = wmf::AnnexBNalus(bytes.data(), bytes.size(), hevc_);
+    const auto nalus =
+        wmf::AnnexBNalus(output_bytes_.data(), output_bytes_.size(), hevc_);
     if (nalus.empty()) return MF_E_INVALID_STREAM_DATA;
     const bool key =
         std::any_of(nalus.begin(), nalus.end(),
                     [&](const auto& nalu) { return nalu.IsKeySlice(hevc_); });
-    const unsigned present = CacheHeaders(bytes.data(), nalus);
+    const unsigned present = CacheHeaders(output_bytes_.data(), nalus);
     if (hevc_ && std::none_of(nalus.begin(), nalus.end(),
                               [](const auto& nalu) { return nalu.type <= 31; }))
       return S_FALSE;  // Parameter sets can precede the coded picture.
     if (force_idr_ && !key) return MF_E_INVALID_STREAM_DATA;
     const int count = hevc_ ? 3 : 2;
+    const uint8_t* payload_data = output_bytes_.data();
+    size_t payload_size = output_bytes_.size();
     if (key && present != (1u << count) - 1) {
       ComPtr<IMFMediaType> type;
       UINT32 size = 0;
@@ -535,22 +596,28 @@ class WmfVideoEncoder::Impl {
           CacheHeaders(header.data(),
                        wmf::AnnexBNalus(header.data(), size, hevc_), present);
       }
-      std::vector<uint8_t> headers;
+      header_prefix_.clear();
       for (int i = 0; i < count; ++i) {
         const auto& header = parameter_sets_[i];
         if (header.empty()) return MF_E_INVALID_STREAM_DATA;
-        headers.insert(headers.end(), header.begin(), header.end());
+        header_prefix_.insert(header_prefix_.end(), header.begin(), header.end());
       }
-      bytes.insert(bytes.begin(), headers.begin(), headers.end());
+      assembled_bytes_.resize(header_prefix_.size() + output_bytes_.size());
+      std::memcpy(assembled_bytes_.data(), header_prefix_.data(),
+                  header_prefix_.size());
+      std::memcpy(assembled_bytes_.data() + header_prefix_.size(),
+                  output_bytes_.data(), output_bytes_.size());
+      payload_data = assembled_bytes_.data();
+      payload_size = assembled_bytes_.size();
     }
-    EncodedFrame frame(bytes.data(), bytes.size(), raw.Width(), raw.Height());
+    EncodedFrame frame(payload_data, payload_size, raw.Width(), raw.Height());
     frame.SetEncodedWidth(raw.Width());
     frame.SetEncodedHeight(raw.Height());
     frame.SetFrameType(key ? kVideoFrameKey : kVideoFrameDelta);
     frame.SetCapturedTimestamp(raw.CapturedTimestamp());
     frame.SetEncodedTimestamp(clock_->CurrentTime());
     if (!hevc_) {
-      parser_.ParseBitstream(bytes.data(), bytes.size());
+      parser_.ParseBitstream(payload_data, payload_size);
       if (const auto qp = parser_.GetLastSliceQp())
         frame.SetQp(*qp, 0, 51, false);
     }
@@ -573,6 +640,20 @@ class WmfVideoEncoder::Impl {
     }
     if (!encoder_) return MF_E_NOT_INITIALIZED;
     if (sequence_ % config_.key_frame_interval == 0) force_idr_ = true;
+    const bool start_refresh =
+        !force_idr_ && refresh_frames_remaining_ == 0 &&
+        refresh_pending_.exchange(false, std::memory_order_acq_rel);
+    if (start_refresh && api_) {
+      const int boost_bps = std::min(
+          config_.max_bitrate,
+          config_.init_bitrate <= std::numeric_limits<int>::max() / 2
+              ? config_.init_bitrate * 2
+              : config_.max_bitrate);
+      if (SUCCEEDED(SetUint(api_.Get(), CODECAPI_AVEncCommonMeanBitRate,
+                            static_cast<ULONG>(boost_bps)))) {
+        refresh_frames_remaining_ = 2;
+      }
+    }
     UpdateBufferSize(config_.init_bitrate, force_idr_);
     if (force_idr_) {
       HRESULT hr = SetUint(api_.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1);
@@ -581,8 +662,8 @@ class WmfVideoEncoder::Impl {
     ComPtr<IMFSample> input;
     const auto timing = sample_clock_.Next(
         raw.CapturedTimestamp(), clock_->CurrentTimeUs(), input_frame_rate_);
-    HRESULT hr = wmf::CreateSample(raw.Buffer(), input_size, timing.time_100ns,
-                                   timing.duration_100ns, input, raw.NativeFrame());
+    HRESULT hr = AcquireInputSample(raw, input_size, timing.time_100ns,
+                                    timing.duration_100ns, input);
     if (FAILED(hr)) return hr;
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -614,8 +695,14 @@ class WmfVideoEncoder::Impl {
         if (type != METransformHaveOutput) continue;
       }
       ComPtr<IMFSample> output;
-      hr = wmf::ReadOutput(encoder_.Get(), output_id_, output);
+      if (have_output_stream_info_) {
+        hr = wmf::ReadOutput(encoder_.Get(), output_id_, output_stream_info_,
+                             output, reusable_output_sample_);
+      } else {
+        hr = wmf::ReadOutput(encoder_.Get(), output_id_, output);
+      }
       if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+        reusable_output_sample_.Reset();
         const GUID& codec = hevc_ ? MFVideoFormat_HEVC : MFVideoFormat_H264;
         for (DWORD i = 0;; ++i) {
           ComPtr<IMFMediaType> type;
@@ -627,11 +714,17 @@ class WmfVideoEncoder::Impl {
               SUCCEEDED(encoder_->SetOutputType(output_id_, type.Get(), 0)))
             break;
         }
+        have_output_stream_info_ = SUCCEEDED(
+            encoder_->GetOutputStreamInfo(output_id_, &output_stream_info_));
         // An asynchronous MFT consumes the HaveOutput notification even
         // when it reports a format change. Wait for the next notification;
         // another ProcessOutput here fails with E_UNEXPECTED on Intel MFTs.
         if (event_reader_) continue;
-        hr = wmf::ReadOutput(encoder_.Get(), output_id_, output);
+        hr = have_output_stream_info_
+                 ? wmf::ReadOutput(encoder_.Get(), output_id_,
+                                   output_stream_info_, output,
+                                   reusable_output_sample_)
+                 : wmf::ReadOutput(encoder_.Get(), output_id_, output);
       }
       if (FAILED(hr) && hr != MF_E_TRANSFORM_NEED_MORE_INPUT) return hr;
       if (SUCCEEDED(hr) && output) {
@@ -639,6 +732,11 @@ class WmfVideoEncoder::Impl {
         if (FAILED(hr)) return hr;
         if (hr == S_FALSE) continue;
         ++sequence_;
+        if (refresh_frames_remaining_ > 0 && --refresh_frames_remaining_ == 0 &&
+            api_) {
+          SetUint(api_.Get(), CODECAPI_AVEncCommonMeanBitRate,
+                  static_cast<ULONG>(config_.init_bitrate));
+        }
         return S_OK;
       }
       if (!event_reader_)
@@ -677,6 +775,22 @@ class WmfVideoEncoder::Impl {
   // worker thread. The streak resets on any accepted frame.
   std::atomic<uint64_t> admission_reject_streak{0};
   std::atomic<uint64_t> not_initialized_reject_streak{0};
+
+  struct InputSampleSlot {
+    ComPtr<IMFSample> sample;
+    ComPtr<IMFMediaBuffer> buffer;
+    size_t size = 0;
+  };
+  std::array<InputSampleSlot, 4> input_pool_;
+  size_t input_pool_cursor_ = 0;
+  MFT_OUTPUT_STREAM_INFO output_stream_info_{};
+  bool have_output_stream_info_ = false;
+  ComPtr<IMFSample> reusable_output_sample_;
+  std::vector<uint8_t> output_bytes_;
+  std::vector<uint8_t> header_prefix_;
+  std::vector<uint8_t> assembled_bytes_;
+  std::atomic<bool> refresh_pending_{false};
+  int refresh_frames_remaining_ = 0;
 
   std::array<std::vector<uint8_t>, 3> parameter_sets_;
   H264BitstreamParser parser_;
@@ -787,6 +901,9 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
       }
       impl_->fallback_->SetTargetFrameRate(impl_->input_frame_rate_);
     }
+    if (impl_->refresh_pending_.exchange(false, std::memory_order_acq_rel)) {
+      impl_->fallback_->RequestQualityRefresh();
+    }
     const auto collect = [&](const EncodedFrame& frame) {
       frames.push_back(frame);
       return 0;
@@ -806,6 +923,10 @@ int WmfVideoEncoder::ForceIdr() {
     impl_->force_idr_ = true;
     return impl_->fallback_ ? impl_->fallback_->ForceIdr() : 0;
   });
+}
+
+void WmfVideoEncoder::RequestQualityRefresh() {
+  impl_->refresh_pending_.store(true, std::memory_order_release);
 }
 
 int WmfVideoEncoder::SetTargetBitrate(int bitrate) {

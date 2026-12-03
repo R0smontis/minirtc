@@ -15,10 +15,10 @@
 #include <wrl/client.h>
 
 #include <condition_variable>
-#include <functional>
+#include <exception>
 #include <future>
 #include <mutex>
-#include <queue>
+#include <optional>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -42,22 +42,57 @@ class CodecThread {
   template <typename F>
   auto Call(F&& function) -> std::invoke_result_t<F> {
     using Result = std::invoke_result_t<F>;
-    auto task = std::make_shared<std::packaged_task<Result()>>(
-        std::forward<F>(function));
-    auto result = task->get_future();
+    struct State {
+      F& fn;
+      std::conditional_t<std::is_void_v<Result>, bool, std::optional<Result>>
+          out{};
+      std::exception_ptr err;
+    } state{function};
+
+    WorkItem item;
+    item.context = &state;
+    item.invoke = [](void* raw) {
+      auto* s = static_cast<State*>(raw);
+      try {
+        if constexpr (std::is_void_v<Result>) {
+          s->fn();
+          s->out = true;
+        } else {
+          s->out.emplace(s->fn());
+        }
+      } catch (...) {
+        s->err = std::current_exception();
+      }
+    };
+
+    Enqueue(&item);
     {
-      std::lock_guard<std::mutex> lock(mutex_);
-      tasks_.push([task] { (*task)(); });
+      std::unique_lock<std::mutex> lock(item.done_mutex);
+      item.done_cv.wait(lock, [&item] { return item.done; });
     }
-    ready_.notify_one();
-    return result.get();
+    if (state.err) std::rethrow_exception(state.err);
+    if constexpr (!std::is_void_v<Result>) {
+      return std::move(*state.out);
+    }
   }
 
  private:
+  struct WorkItem {
+    void (*invoke)(void*) = nullptr;
+    void* context = nullptr;
+    std::mutex done_mutex;
+    std::condition_variable done_cv;
+    bool done = false;
+    WorkItem* next = nullptr;
+  };
+
+  void Enqueue(WorkItem* item);
+
   HRESULT status_ = E_FAIL;
   std::mutex mutex_;
   std::condition_variable ready_;
-  std::queue<std::function<void()>> tasks_;
+  WorkItem* head_ = nullptr;
+  WorkItem* tail_ = nullptr;
   bool stopping_ = false;
   std::thread thread_;
 };
@@ -65,8 +100,16 @@ class CodecThread {
 HRESULT CreateSample(const uint8_t* data, size_t size, LONGLONG time,
                      LONGLONG duration, ComPtr<IMFSample>& sample,
                      const MiniRtcNativeVideoFrame* native_nv12 = nullptr);
+HRESULT FillSampleBuffer(IMFSample* sample, IMFMediaBuffer* buffer,
+                         const uint8_t* data, size_t size, LONGLONG time,
+                         LONGLONG duration,
+                         const MiniRtcNativeVideoFrame* native_nv12 = nullptr);
 HRESULT ReadOutput(IMFTransform* transform, DWORD stream_id,
                    ComPtr<IMFSample>& sample);
+HRESULT ReadOutput(IMFTransform* transform, DWORD stream_id,
+                   const MFT_OUTPUT_STREAM_INFO& info,
+                   ComPtr<IMFSample>& sample,
+                   ComPtr<IMFSample>& reusable_sample);
 HRESULT ReadBytes(IMFSample* sample, std::vector<uint8_t>& bytes);
 void ShutdownTransform(ComPtr<IMFTransform>& transform);
 

@@ -799,3 +799,34 @@ target("sdr_color_simd_test")
         "src/media/resolution_adapter/nv12_scaler.cpp")
     add_includedirs("src", "src/api", "src/media/resolution_adapter")
     add_packages("libyuv")
+
+if is_os("windows") then
+    target("nvenc_quality_and_latency_test")
+        set_kind("binary")
+        set_default(false)
+        add_deps("media", "frame", "common", "log")
+        add_files("tests/nvenc_quality_and_latency_test.cpp")
+        add_includedirs("src", "src/api", "src/log", "src/frame", "src/common",
+            "src/media", "src/media/nvcodec", "src/media/video/encode",
+            "src/media/video/encode/nvcodec", "thirdparty/nvcodec/interface")
+        add_packages("spdlog", "openh264", "libyuv", "svt-av1", "dav1d",
+            "libopus")
+        add_syslinks("d3d11", "dxgi", "mfplat", "mf", "mfuuid", "ole32",
+            "oleaut32", "strmiids")
+    target_end()
+end
+
+target("svt_av1_roundtrip_test")
+    set_kind("binary")
+    set_default(false)
+    add_deps("media", "frame", "common", "log")
+    add_files("tests/svt_av1_roundtrip_test.cpp")
+    add_includedirs("src", "src/api", "src/log", "src/frame", "src/common",
+        "src/media", "src/media/video/encode", "src/media/video/encode/avt",
+        "src/media/video/decode", "src/media/video/decode/dav1d")
+    add_packages("spdlog", "openh264", "libyuv", "svt-av1", "dav1d", "libopus")
+    if is_os("windows") then
+        add_syslinks("d3d11", "dxgi", "mfplat", "mf", "mfuuid", "ole32",
+            "oleaut32", "strmiids")
+    end
+target_end()

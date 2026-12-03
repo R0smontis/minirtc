@@ -99,6 +99,11 @@ int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
               MiniRtcVideoDegradationPreference::MaintainFrameRate
           ? 10
           : 8;
+  enc_config_.look_ahead_distance = 0;
+  enc_config_.enable_tpl_la = 0;
+  enc_config_.fast_decode = 1;
+  enc_config_.tile_columns = frame_width_ >= 1920 ? 2 : (frame_width_ >= 1280 ? 1 : 0);
+  enc_config_.tile_rows = frame_height_ >= 1440 ? 1 : 0;
   // SVT-AV1 3.x rejects AQ=0 with CBR. Keep the library's supported AQ
   // configuration for this single-pass, low-delay encoder under either policy.
   enc_config_.rate_control_mode = SVT_AV1_RC_MODE_CBR;
@@ -198,9 +203,12 @@ int SvtAv1Encoder::Encode(
 
   force_idr_ = false;
 
+  // In SVT_AV1_PRED_LOW_DELAY_B (pred-struct=1), svt_av1_enc_get_packet
+  // blocks until the corresponding frame packet is produced (1 packet per
+  // sent picture); calling it a second time would block waiting for the next
+  // frame.
   EbBufferHeaderType* output_packet = nullptr;
-
-  EbErrorType packet_ret =
+  const EbErrorType packet_ret =
       svt_av1_enc_get_packet(svt_av1_encoder_, &output_packet, 0);
   if (packet_ret == EB_NoErrorEmptyQueue) {
     LOG_DEBUG("No packet available");
@@ -211,37 +219,57 @@ int SvtAv1Encoder::Encode(
     return -1;
   }
 
-  if (output_packet && output_packet->n_filled_len > 0) {
-    if (on_encoded_image) {
-      EncodedFrame encoded_frame(output_packet->p_buffer,
-                                 output_packet->n_filled_len, frame_width_,
-                                 frame_height_);
-      encoded_frame.SetFrameType((output_packet->pic_type == EB_AV1_KEY_PICTURE)
-                                     ? kVideoFrameKey
-                                     : kVideoFrameDelta);
-      encoded_frame.SetEncodedWidth(frame_width_);
-      encoded_frame.SetEncodedHeight(frame_height_);
-      encoded_frame.SetCapturedTimestamp(raw_frame.CapturedTimestamp());
-      encoded_frame.SetEncodedTimestamp(clock_->CurrentTime());
-      encoded_frame.SetQp(static_cast<int>(output_packet->avg_qp), 0, 63,
-                          true);
-      on_encoded_image(encoded_frame);
+  if (output_packet && output_packet->n_filled_len > 0 && on_encoded_image) {
+    EncodedFrame encoded_frame(output_packet->p_buffer,
+                               output_packet->n_filled_len, frame_width_,
+                               frame_height_);
+    encoded_frame.SetFrameType((output_packet->pic_type == EB_AV1_KEY_PICTURE)
+                                   ? kVideoFrameKey
+                                   : kVideoFrameDelta);
+    encoded_frame.SetEncodedWidth(frame_width_);
+    encoded_frame.SetEncodedHeight(frame_height_);
+    encoded_frame.SetCapturedTimestamp(
+        output_packet->pts >= 0 ? static_cast<uint64_t>(output_packet->pts)
+                                : raw_frame.CapturedTimestamp());
+    encoded_frame.SetEncodedTimestamp(clock_->CurrentTime());
+    encoded_frame.SetQp(static_cast<int>(output_packet->avg_qp), 0, 63, true);
+    on_encoded_image(encoded_frame);
 #ifdef SAVE_ENCODED_AV1_STREAM
-      fwrite(encoded_frame.Buffer(), 1, encoded_frame.Size(), file_av1_);
+    fwrite(encoded_frame.Buffer(), 1, encoded_frame.Size(), file_av1_);
 #endif
-    }
   }
 
   if (output_packet) {
     svt_av1_enc_release_out_buffer(&output_packet);
   }
-  output_packet = nullptr;
 
   return 0;
 }
 
 int SvtAv1Encoder::ForceIdr() {
   force_idr_ = true;
+  return 0;
+}
+
+int SvtAv1Encoder::SetTargetFrameRate(int frame_rate) {
+  if (!svt_av1_encoder_ || frame_rate <= 0 || frame_rate > 144) {
+    return -1;
+  }
+  if (frame_rate == max_fps_) {
+    return 0;
+  }
+  EbSvtAv1EncConfiguration updated_config = enc_config_;
+  updated_config.frame_rate_numerator = static_cast<uint32_t>(frame_rate);
+  updated_config.frame_rate_denominator = 1;
+  const EbErrorType ret =
+      svt_av1_enc_set_parameter(svt_av1_encoder_, &updated_config);
+  if (ret != EB_ErrorNone) {
+    LOG_WARN("Failed to set SVT-AV1 target frame rate: fps={} return={}",
+             frame_rate, static_cast<int>(ret));
+    return -1;
+  }
+  max_fps_ = frame_rate;
+  enc_config_ = updated_config;
   return 0;
 }
 

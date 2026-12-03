@@ -15,20 +15,41 @@ CodecThread::CodecThread() {
     const HRESULT mf = SUCCEEDED(com) ? MFStartup(MF_VERSION) : com;
     started.set_value(mf);
     for (;;) {
-      std::function<void()> task;
+      WorkItem* item = nullptr;
       {
         std::unique_lock<std::mutex> lock(mutex_);
-        ready_.wait(lock, [this] { return stopping_ || !tasks_.empty(); });
-        if (tasks_.empty() && stopping_) break;
-        task = std::move(tasks_.front());
-        tasks_.pop();
+        ready_.wait(lock, [this] { return stopping_ || head_ != nullptr; });
+        if (!head_ && stopping_) break;
+        item = head_;
+        head_ = item->next;
+        if (!head_) tail_ = nullptr;
+        item->next = nullptr;
       }
-      task();
+      item->invoke(item->context);
+      {
+        std::lock_guard<std::mutex> done_lock(item->done_mutex);
+        item->done = true;
+      }
+      item->done_cv.notify_one();
     }
     if (SUCCEEDED(mf)) MFShutdown();
     if (SUCCEEDED(com)) CoUninitialize();
   });
   status_ = result.get();
+}
+
+void CodecThread::Enqueue(WorkItem* item) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    item->next = nullptr;
+    if (tail_) {
+      tail_->next = item;
+    } else {
+      head_ = item;
+    }
+    tail_ = item;
+  }
+  ready_.notify_one();
 }
 
 CodecThread::~CodecThread() {
@@ -40,6 +61,33 @@ CodecThread::~CodecThread() {
   thread_.join();
 }
 
+HRESULT FillSampleBuffer(IMFSample* sample, IMFMediaBuffer* buffer,
+                         const uint8_t* data, size_t size, LONGLONG time,
+                         LONGLONG duration,
+                         const MiniRtcNativeVideoFrame* native_nv12) {
+  if (!sample || !buffer || (!data && !native_nv12) || !size ||
+      size > std::numeric_limits<DWORD>::max())
+    return E_INVALIDARG;
+  BYTE* destination = nullptr;
+  HRESULT hr = buffer->Lock(&destination, nullptr, nullptr);
+  if (FAILED(hr)) return hr;
+  if (native_nv12) {
+    hr = native_nv12->copy_to_nv12(native_nv12->owner, destination, size) == 0
+             ? S_OK
+             : E_FAIL;
+  } else {
+    std::memcpy(destination, data, size);
+  }
+  const HRESULT unlock_hr = buffer->Unlock();
+  if (FAILED(hr)) return hr;
+  if (FAILED(unlock_hr)) return unlock_hr;
+  hr = buffer->SetCurrentLength(static_cast<DWORD>(size));
+  if (FAILED(hr)) return hr;
+  hr = sample->SetSampleTime(time);
+  if (FAILED(hr)) return hr;
+  return sample->SetSampleDuration(duration);
+}
+
 HRESULT CreateSample(const uint8_t* data, size_t size, LONGLONG time,
                      LONGLONG duration, ComPtr<IMFSample>& sample,
                      const MiniRtcNativeVideoFrame* native_nv12) {
@@ -49,29 +97,64 @@ HRESULT CreateSample(const uint8_t* data, size_t size, LONGLONG time,
   ComPtr<IMFMediaBuffer> buffer;
   HRESULT hr = MFCreateMemoryBuffer(static_cast<DWORD>(size), &buffer);
   if (FAILED(hr)) return hr;
-  BYTE* destination = nullptr;
-  hr = buffer->Lock(&destination, nullptr, nullptr);
+  ComPtr<IMFSample> created;
+  hr = MFCreateSample(&created);
   if (FAILED(hr)) return hr;
-  // Write straight into MF-owned storage. The transform may keep that storage
-  // after ProcessInput returns, independently of the capture pool's lifetime.
-  if (native_nv12) {
-    hr = native_nv12->copy_to_nv12(native_nv12->owner, destination, size) == 0
-             ? S_OK : E_FAIL;
-  } else {
-    std::memcpy(destination, data, size);
+  hr = created->AddBuffer(buffer.Get());
+  if (FAILED(hr)) return hr;
+  hr = FillSampleBuffer(created.Get(), buffer.Get(), data, size, time, duration,
+                        native_nv12);
+  if (FAILED(hr)) return hr;
+  sample = std::move(created);
+  return S_OK;
+}
+
+HRESULT ReadOutput(IMFTransform* transform, DWORD stream_id,
+                   const MFT_OUTPUT_STREAM_INFO& info,
+                   ComPtr<IMFSample>& sample,
+                   ComPtr<IMFSample>& reusable_sample) {
+  sample.Reset();
+  ComPtr<IMFSample> supplied;
+  const bool caller_supplies = !(info.dwFlags &
+      (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES |
+       MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES));
+  if (caller_supplies) {
+    if (reusable_sample) {
+      reusable_sample->AddRef();
+      const ULONG refs = reusable_sample->Release();
+      ComPtr<IMFMediaBuffer> existing_buf;
+      DWORD max_len = 0;
+      if (refs == 1 &&
+          SUCCEEDED(reusable_sample->GetBufferByIndex(0, &existing_buf)) &&
+          SUCCEEDED(existing_buf->GetMaxLength(&max_len)) &&
+          max_len >= info.cbSize) {
+        existing_buf->SetCurrentLength(0);
+        supplied = reusable_sample;
+      }
+    }
+    if (!supplied) {
+      ComPtr<IMFMediaBuffer> buffer;
+      HRESULT hr = MFCreateSample(&supplied);
+      if (FAILED(hr)) return hr;
+      hr = MFCreateAlignedMemoryBuffer(
+          info.cbSize, info.cbAlignment ? info.cbAlignment - 1 : 0, &buffer);
+      if (FAILED(hr)) return hr;
+      hr = supplied->AddBuffer(buffer.Get());
+      if (FAILED(hr)) return hr;
+      reusable_sample = supplied;
+    }
   }
-  const HRESULT unlock_hr = buffer->Unlock();
-  if (FAILED(hr)) return hr;
-  if (FAILED(unlock_hr)) return unlock_hr;
-  hr = buffer->SetCurrentLength(static_cast<DWORD>(size));
-  if (FAILED(hr)) return hr;
-  hr = MFCreateSample(&sample);
-  if (FAILED(hr)) return hr;
-  hr = sample->AddBuffer(buffer.Get());
-  if (FAILED(hr)) return hr;
-  hr = sample->SetSampleTime(time);
-  if (FAILED(hr)) return hr;
-  return sample->SetSampleDuration(duration);
+  MFT_OUTPUT_DATA_BUFFER output{};
+  output.dwStreamID = stream_id;
+  output.pSample = supplied.Get();
+  DWORD status = 0;
+  const HRESULT hr = transform->ProcessOutput(0, 1, &output, &status);
+  if (output.pEvents) output.pEvents->Release();
+  if (output.pSample == supplied.Get())
+    sample = supplied;
+  else
+    sample.Attach(output.pSample);
+  return hr;
 }
 
 HRESULT ReadOutput(IMFTransform* transform, DWORD stream_id,
@@ -80,30 +163,8 @@ HRESULT ReadOutput(IMFTransform* transform, DWORD stream_id,
   MFT_OUTPUT_STREAM_INFO info{};
   HRESULT hr = transform->GetOutputStreamInfo(stream_id, &info);
   if (FAILED(hr)) return hr;
-  ComPtr<IMFSample> supplied;
-  if (!(info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES |
-                        MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))) {
-    ComPtr<IMFMediaBuffer> buffer;
-    hr = MFCreateSample(&supplied);
-    if (FAILED(hr)) return hr;
-    hr = MFCreateAlignedMemoryBuffer(
-        info.cbSize, info.cbAlignment ? info.cbAlignment - 1 : 0, &buffer);
-    if (FAILED(hr)) return hr;
-    hr = supplied->AddBuffer(buffer.Get());
-    if (FAILED(hr)) return hr;
-  }
-  MFT_OUTPUT_DATA_BUFFER output{};
-  output.dwStreamID = stream_id;
-  output.pSample = supplied.Get();
-  DWORD status = 0;
-  hr = transform->ProcessOutput(0, 1, &output, &status);
-  if (output.pEvents) output.pEvents->Release();
-  // A sample supplied by the caller is not AddRef'd by ProcessOutput.
-  if (output.pSample == supplied.Get())
-    sample = supplied;
-  else
-    sample.Attach(output.pSample);
-  return hr;
+  ComPtr<IMFSample> unused_reusable;
+  return ReadOutput(transform, stream_id, info, sample, unused_reusable);
 }
 
 HRESULT ReadBytes(IMFSample* sample, std::vector<uint8_t>& bytes) {

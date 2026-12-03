@@ -383,7 +383,6 @@ void NvEncoder::MapResources(uint32_t bfrIdx) {
 void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket,
                             NV_ENC_PIC_PARAMS *pPicParams,
                             std::vector<uint32_t> *vPacketQp) {
-  vPacket.clear();
   if (vPacketQp) {
     vPacketQp->clear();
   }
@@ -402,6 +401,7 @@ void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket,
     m_iToSend++;
     GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, true, vPacketQp);
   } else {
+    vPacket.resize(0);
     NVENC_THROW_ERROR("nvEncEncodePicture API failed", nvStatus);
   }
 }
@@ -523,12 +523,14 @@ void NvEncoder::GetEncodedPacket(std::vector<NV_ENC_OUTPUT_PTR> &vOutputBuffer,
     }
 
     uint8_t *pData = (uint8_t *)lockBitstreamData.bitstreamBufferPtr;
+    const uint32_t bytes = lockBitstreamData.bitstreamSizeInBytes;
     if (vPacket.size() < i + 1) {
-      vPacket.push_back(std::vector<uint8_t>());
+      vPacket.emplace_back();
     }
-    vPacket[i].clear();
-    vPacket[i].insert(vPacket[i].end(), &pData[0],
-                      &pData[lockBitstreamData.bitstreamSizeInBytes]);
+    vPacket[i].resize(bytes);
+    if (bytes > 0) {
+      std::memcpy(vPacket[i].data(), pData, bytes);
+    }
     if (vPacketQp) {
       vPacketQp->push_back(lockBitstreamData.frameAvgQP);
     }
@@ -550,6 +552,7 @@ void NvEncoder::GetEncodedPacket(std::vector<NV_ENC_OUTPUT_PTR> &vOutputBuffer,
       m_vMappedRefBuffers[m_iGot % m_nEncoderBuffer] = nullptr;
     }
   }
+  vPacket.resize(i);
 }
 
 bool NvEncoder::Reconfigure(

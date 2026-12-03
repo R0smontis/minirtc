@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <limits>
 
 #include "log.h"
 #include "video_encoder_factory.h"
@@ -16,6 +18,52 @@
 // #define SAVE_ENCODED_H264_STREAM
 
 namespace minirtc {
+namespace {
+uint32_t EnvUintOrDefault(const char* name, uint32_t fallback) {
+#ifdef _MSC_VER
+  char* buf = nullptr;
+  size_t len = 0;
+  if (_dupenv_s(&buf, &len, name) != 0 || !buf) return fallback;
+  char* end = nullptr;
+  const unsigned long val = std::strtoul(buf, &end, 10);
+  const bool valid = end != buf;
+  std::free(buf);
+  return valid ? static_cast<uint32_t>(val) : fallback;
+#else
+  const char* v = std::getenv(name);
+  if (!v) return fallback;
+  char* end = nullptr;
+  const unsigned long val = std::strtoul(v, &end, 10);
+  return end != v ? static_cast<uint32_t>(val) : fallback;
+#endif
+}
+
+uint32_t ComputeVbvBits(uint32_t bitrate_bps, uint32_t fps, uint32_t vbv_ms) {
+  if (vbv_ms == 0 || bitrate_bps == 0) return 0;
+  const uint64_t per_frame = fps > 0 ? (bitrate_bps / fps) : bitrate_bps;
+  const uint64_t window = (static_cast<uint64_t>(bitrate_bps) * vbv_ms) / 1000u;
+  const uint64_t vbv = std::max(per_frame, window);
+  return static_cast<uint32_t>(
+      std::min<uint64_t>(vbv, std::numeric_limits<uint32_t>::max()));
+}
+
+void ApplyDefaultQpBounds(NV_ENC_RC_PARAMS& rc, bool crisp_refresh) {
+  rc.enableMinQP = 1;
+  rc.enableMaxQP = 1;
+  rc.minQP.qpIntra = 12;
+  rc.minQP.qpInterP = 14;
+  rc.minQP.qpInterB = 16;
+  if (crisp_refresh) {
+    rc.maxQP.qpIntra = 24;
+    rc.maxQP.qpInterP = 26;
+    rc.maxQP.qpInterB = 28;
+  } else {
+    rc.maxQP.qpIntra = 40;
+    rc.maxQP.qpInterP = 42;
+    rc.maxQP.qpInterB = 45;
+  }
+}
+}  // namespace
 
 bool NvidiaVideoEncoder::IsSupported(VideoCodecType codec) {
   const auto probe = [](VideoCodecType type) {
@@ -204,41 +252,35 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     // init_params.darWidth = init_params.encodeWidth;
     // init_params.darHeight = init_params.encodeHeight;
 
-    encodeConfig.gopLength = key_frame_interval_;
-    encodeConfig.frameIntervalP = 1;
-    encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-    // encodeConfig.rcParams.constQP.qpIntra = 20;
-    // encodeConfig.rcParams.constQP.qpInterP = 23;
-    // encodeConfig.rcParams.constQP.qpInterB = 25;
     const bool desktop = initial_config_.video_content_type ==
                          MiniRtcVideoContentType::ScreenContent;
+    vbv_ms_ = desktop ? EnvUintOrDefault("MINIRTC_NVENC_VBV_MS", 50) : 0;
+    refresh_frames_remaining_ = 0;
+    refresh_pending_.store(false, std::memory_order_relaxed);
+    encodeConfig.gopLength =
+        desktop ? NVENC_INFINITE_GOPLENGTH : key_frame_interval_;
+    encodeConfig.frameIntervalP = 1;
+    encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
     const bool single_pass = initial_config_.UseDesktopRealtimeRateControl();
     if (desktop) {
       encodeConfig.rcParams.multiPass = single_pass ? NV_ENC_MULTI_PASS_DISABLED
                                                    : NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
-      LOG_INFO("{}: {} for desktop {}x{} at {} fps", GetEncoderName(),
+      LOG_INFO("{}: {} for desktop {}x{} at {} fps (vbv={}ms)", GetEncoderName(),
                single_pass ? "single-pass CBR" : "two-pass CBR (quarter resolution)",
-               frame_width_, frame_height_, max_fps_);
+               frame_width_, frame_height_, max_fps_, vbv_ms_);
     }
     encodeConfig.rcParams.enableAQ = single_pass ? 0 : 1;
     encodeConfig.rcParams.aqStrength = single_pass ? 0 : 8;
     encodeConfig.rcParams.enableTemporalAQ = !single_pass &&
         encoder_->GetCapabilityValue(codec_guid_, NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ) != 0;
-    encodeConfig.rcParams.enableMinQP = 1;
-    encodeConfig.rcParams.enableMaxQP = 1;
-    encodeConfig.rcParams.minQP.qpIntra = 18;
-    encodeConfig.rcParams.minQP.qpInterP = 20;
-    encodeConfig.rcParams.minQP.qpInterB = 22;
-    encodeConfig.rcParams.maxQP.qpIntra = 35;
-    encodeConfig.rcParams.maxQP.qpInterP = 37;
-    encodeConfig.rcParams.maxQP.qpInterB = 40;
+    ApplyDefaultQpBounds(encodeConfig.rcParams, false);
 
     encodeConfig.rcParams.averageBitRate = average_bitrate_;
-    // use the default VBV buffer size
-    encodeConfig.rcParams.vbvBufferSize = 0;
     encodeConfig.rcParams.maxBitRate = average_bitrate_;
-    // use the default VBV initial delay
-    encodeConfig.rcParams.vbvInitialDelay = 0;
+    const uint32_t vbv_bits =
+        ComputeVbvBits(average_bitrate_, max_fps_, vbv_ms_);
+    encodeConfig.rcParams.vbvBufferSize = vbv_bits;
+    encodeConfig.rcParams.vbvInitialDelay = vbv_bits;
     encodeConfig.rcParams.enableLookahead = 0;
     if (codec_guid_ == NV_ENC_CODEC_HEVC_GUID) {
       auto& hevc = encodeConfig.encodeCodecConfig.hevcConfig;
@@ -427,10 +469,51 @@ int NvidiaVideoEncoder::EncodeHardware(
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
   const auto submit_start = sample_timings ? StageClock::now() : StageClock::time_point{};
 #endif
+  const auto apply_rate_control = [&](bool crisp_refresh) {
+    NV_ENC_RECONFIGURE_PARAMS reconfig_params{};
+    reconfig_params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+    NV_ENC_INITIALIZE_PARAMS init_params{};
+    NV_ENC_CONFIG encode_config = {NV_ENC_CONFIG_VER};
+    init_params.encodeConfig = &encode_config;
+    encoder_->GetInitializeParams(&init_params);
+    init_params.frameRateDen = 1;
+    init_params.frameRateNum = max_fps_ > 0 ? max_fps_ : 1;
+    const uint32_t target_bps =
+        crisp_refresh
+            ? std::min<uint32_t>(
+                  max_bitrate_,
+                  average_bitrate_ <= (std::numeric_limits<uint32_t>::max() / 2)
+                      ? average_bitrate_ * 2
+                      : max_bitrate_)
+            : average_bitrate_;
+    const uint32_t vbv_bits =
+        ComputeVbvBits(target_bps, max_fps_, crisp_refresh ? vbv_ms_ * 2 : vbv_ms_);
+    init_params.encodeConfig->rcParams.averageBitRate = target_bps;
+    init_params.encodeConfig->rcParams.maxBitRate = target_bps;
+    init_params.encodeConfig->rcParams.vbvBufferSize = vbv_bits;
+    init_params.encodeConfig->rcParams.vbvInitialDelay = vbv_bits;
+    ApplyDefaultQpBounds(init_params.encodeConfig->rcParams, crisp_refresh);
+    reconfig_params.reInitEncodeParams = init_params;
+    reconfig_params.forceIDR = 0;
+    try {
+      return encoder_->Reconfigure(&reconfig_params);
+    } catch (const NVENCException& error) {
+      LOG_WARN("NVENC crisp-refresh reconfiguration failed: {}", error.what());
+      return false;
+    }
+  };
+  if (refresh_pending_.exchange(false, std::memory_order_acq_rel) &&
+      !key_frame && refresh_frames_remaining_ == 0 && apply_rate_control(true)) {
+    refresh_frames_remaining_ = 2;
+  }
+
   NV_ENC_PIC_PARAMS picture{};
   if (key_frame)
     picture.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
   encoder_->EncodeFrame(encoded_packets_, &picture, &encoded_packet_qps_);
+  if (refresh_frames_remaining_ > 0 && --refresh_frames_remaining_ == 0) {
+    apply_rate_control(false);
+  }
 #ifdef _WIN32
   if (directx_) directx_->Finish();
 #endif
@@ -495,6 +578,16 @@ int NvidiaVideoEncoder::ForceIdr() {
   return 0;
 }
 
+void NvidiaVideoEncoder::RequestQualityRefresh() {
+#ifdef _WIN32
+  if (auto fallback = std::atomic_load(&fallback_)) {
+    fallback->RequestQualityRefresh();
+    return;
+  }
+#endif
+  refresh_pending_.store(true, std::memory_order_release);
+}
+
 int NvidiaVideoEncoder::SetTargetBitrate(int bitrate) {
 #ifdef _WIN32
   if (fallback_) return fallback_->SetTargetBitrate(bitrate);
@@ -524,6 +617,12 @@ int NvidiaVideoEncoder::SetTargetBitrate(int bitrate) {
   init_params.frameRateNum = max_fps_ > 0 ? max_fps_ : 1;
   init_params.encodeConfig->rcParams.averageBitRate = target_bitrate;
   init_params.encodeConfig->rcParams.maxBitRate = target_bitrate;
+  const uint32_t vbv_bits = ComputeVbvBits(
+      static_cast<uint32_t>(target_bitrate), max_fps_, vbv_ms_);
+  init_params.encodeConfig->rcParams.vbvBufferSize = vbv_bits;
+  init_params.encodeConfig->rcParams.vbvInitialDelay = vbv_bits;
+  ApplyDefaultQpBounds(init_params.encodeConfig->rcParams, false);
+  refresh_frames_remaining_ = 0;
   reconfig_params.reInitEncodeParams = init_params;
   reconfig_params.forceIDR = 0;
   try {
@@ -563,6 +662,9 @@ int NvidiaVideoEncoder::SetTargetFrameRate(int fps) {
   encoder_->GetInitializeParams(&init_params);
   init_params.frameRateDen = 1;
   init_params.frameRateNum = effective;
+  const uint32_t vbv_bits = ComputeVbvBits(average_bitrate_, effective, vbv_ms_);
+  init_params.encodeConfig->rcParams.vbvBufferSize = vbv_bits;
+  init_params.encodeConfig->rcParams.vbvInitialDelay = vbv_bits;
   reconfig_params.reInitEncodeParams = init_params;
   // No forced IDR here: the caller's key-frame schedule still owns IDR cadence.
   reconfig_params.forceIDR = 0;

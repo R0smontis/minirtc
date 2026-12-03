@@ -25,6 +25,7 @@ class WmfVideoEncoder final : public MediaCodec {
     return type == MiniRtcNativeVideoFrameCpuNv12;
   }
   int ForceIdr() override;
+  void RequestQualityRefresh() override;
   int SetTargetBitrate(int bitrate) override;
   int SetTargetFrameRate(int frame_rate) override;
   bool SupportsInputFrameRateUpdates() const override { return true; }
