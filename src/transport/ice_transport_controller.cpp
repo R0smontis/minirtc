@@ -443,10 +443,13 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
             switch (packet->packet_type().value()) {
               case webrtc::RtpPacketMediaType::kVideo:
               case webrtc::RtpPacketMediaType::kRetransmission: {
-                self->last_active_stream_ = packet->get_stream_name();
+                const std::string& stream_name = packet->get_stream_name();
+                if (self->last_active_stream_ != stream_name) {
+                  self->last_active_stream_ = stream_name;
+                }
                 std::shared_lock lock(self->stream_senders_mutex_);
                 auto sender_it =
-                    self->stream_senders_.find(self->last_active_stream_);
+                    self->stream_senders_.find(stream_name);
                 if (sender_it != self->stream_senders_.end() &&
                     sender_it->second && sender_it->second->transceiver) {
                   if (packet->packet_type() ==
@@ -454,7 +457,8 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
                       packet->capture_time().IsFinite()) {
                     // Successful local socket submission, not remote receipt.
                     sender_it->second->video_send_diagnostics.OnPacketSent(
-                        packet->capture_time().us(), self->clock_->CurrentTimeMs(),
+                        packet->capture_time().us(),
+                        feedback_registration.send_time_ms,
                         packet->is_first_packet_of_frame(), packet->Marker());
                   }
                   sender_it->second->transceiver->OnSentRtpPacket(

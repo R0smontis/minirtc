@@ -873,3 +873,14 @@ target("rtp_cow_and_fec_bench_test")
         "src/rtp", "src/rtp/rtp_packet")
     add_packages("spdlog", "openfec")
 target_end()
+
+target("rtp_rx_and_qos_bench_test")
+    set_kind("binary")
+    set_default(false)
+    add_deps("rtp", "rtcp", "qos", "fec", "common", "log")
+    add_files("tests/rtp_rx_and_qos_bench_test.cpp")
+    add_includedirs("src", "src/api", "src/log", "src/common", "src/fec",
+        "src/qos", "src/rtp", "src/rtp/rtp_packet", "src/rtcp",
+        "src/rtcp/rtp_feedback")
+    add_packages("spdlog", "openfec")
+target_end()

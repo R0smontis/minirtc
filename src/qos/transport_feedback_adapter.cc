@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -128,19 +129,21 @@ int64_t TransportFeedbackAdapter::AddPacket(const RtpPacketToSend& packet_to_sen
 
     const PacketFeedback& packet = history_.begin()->second;
     rtp_to_transport_sequence_number_.erase(
-        {packet.ssrc, packet.rtp_sequence_number});
+        PackRtpKey(packet.ssrc, packet.rtp_sequence_number));
     history_.erase(history_.begin());
   }
   // Note that it can happen that the same SSRC and sequence number is sent
   // again. e.g, audio retransmission.
   // A new send reusing the same RTP key must not be classified as duplicate
   // feedback for the previous send.
-  recently_acknowledged_packets_.erase(
-      {feedback.ssrc, feedback.rtp_sequence_number});
-  rtp_to_transport_sequence_number_.emplace(
-      SsrcAndRtpSequencenumber({feedback.ssrc, feedback.rtp_sequence_number}),
-      feedback.sent.sequence_number);
-  history_.emplace(feedback.sent.sequence_number, feedback);
+  const uint64_t rtp_key =
+      PackRtpKey(feedback.ssrc, feedback.rtp_sequence_number);
+  if (!recently_acknowledged_packets_.empty()) {
+    recently_acknowledged_packets_.erase(rtp_key);
+  }
+  rtp_to_transport_sequence_number_.insert_or_assign(
+      rtp_key, feedback.sent.sequence_number);
+  history_.emplace_hint(history_.end(), feedback.sent.sequence_number, feedback);
   FecPacketKind kind = FecPacketKind::kOther;
   if (packet_to_send.packet_type() == RtpPacketMediaType::kVideo)
     kind = FecPacketKind::kMedia;
@@ -156,8 +159,8 @@ int64_t TransportFeedbackAdapter::AddPacket(const RtpPacketToSend& packet_to_sen
 
 bool TransportFeedbackAdapter::RemovePacket(
     const RtpPacketToSend& packet_to_send) {
-  const SsrcAndRtpSequencenumber key = {packet_to_send.Ssrc(),
-                                        packet_to_send.SequenceNumber()};
+  const uint64_t key =
+      PackRtpKey(packet_to_send.Ssrc(), packet_to_send.SequenceNumber());
   auto mapping_it = rtp_to_transport_sequence_number_.find(key);
   if (mapping_it == rtp_to_transport_sequence_number_.end()) {
     return false;
@@ -246,10 +249,13 @@ TransportFeedbackAdapter::ProcessCongestionControlFeedback(
   int duplicate_feedbacks = 0;
   bool supports_ecn = true;
   std::vector<PacketResult> packet_result_vector;
+  packet_result_vector.reserve(feedback.packets().size());
+  bool is_sorted = true;
+  int64_t prev_seq = std::numeric_limits<int64_t>::min();
   for (const rtcp::CongestionControlFeedback::PacketInfo& packet_info :
        feedback.packets()) {
-    const SsrcAndRtpSequencenumber key = {packet_info.ssrc,
-                                         packet_info.sequence_number};
+    const uint64_t key =
+        PackRtpKey(packet_info.ssrc, packet_info.sequence_number);
     const bool received = packet_info.arrival_time_offset.IsFinite();
     std::optional<PacketFeedback> packet_feedback =
         RetrievePacketFeedback(key, received);
@@ -278,6 +284,10 @@ TransportFeedbackAdapter::ProcessCongestionControlFeedback(
       supports_ecn &= packet_info.ecn != EcnMarking::kNotEct;
     }
     result.ecn = packet_info.ecn;
+    if (result.sent_packet.sequence_number < prev_seq) {
+      is_sorted = false;
+    }
+    prev_seq = result.sent_packet.sequence_number;
     packet_result_vector.push_back(result);
   }
 
@@ -297,11 +307,13 @@ TransportFeedbackAdapter::ProcessCongestionControlFeedback(
   }
 
   // Feedback is expected to be sorted in send order.
-  std::sort(packet_result_vector.begin(), packet_result_vector.end(),
-            [](const PacketResult& lhs, const PacketResult& rhs) {
-              return lhs.sent_packet.sequence_number <
-                     rhs.sent_packet.sequence_number;
-            });
+  if (!is_sorted) {
+    std::sort(packet_result_vector.begin(), packet_result_vector.end(),
+              [](const PacketResult& lhs, const PacketResult& rhs) {
+                return lhs.sent_packet.sequence_number <
+                       rhs.sent_packet.sequence_number;
+              });
+  }
   return ToTransportFeedback(std::move(packet_result_vector),
                              feedback_receive_time, supports_ecn);
 }
@@ -355,35 +367,43 @@ void TransportFeedbackAdapter::PruneRecentlyAcknowledgedPackets(
 }
 
 void TransportFeedbackAdapter::RememberAcknowledgedPacket(
-    const SsrcAndRtpSequencenumber& key, Timestamp acknowledgment_time) {
+    uint64_t key, Timestamp acknowledgment_time) {
   const uint64_t generation = ++acknowledgment_generation_;
   recently_acknowledged_packets_[key] = generation;
   recently_acknowledged_packets_in_order_.push_back(
       {key, acknowledgment_time, generation});
 }
 
-bool TransportFeedbackAdapter::WasRecentlyAcknowledged(
-    const SsrcAndRtpSequencenumber& key) const {
+bool TransportFeedbackAdapter::WasRecentlyAcknowledged(uint64_t key) const {
   return recently_acknowledged_packets_.find(key) !=
          recently_acknowledged_packets_.end();
 }
 
 std::optional<PacketFeedback> TransportFeedbackAdapter::RetrievePacketFeedback(
-    const SsrcAndRtpSequencenumber& key, bool received) {
+    uint64_t key, bool received) {
   auto it = rtp_to_transport_sequence_number_.find(key);
   if (it == rtp_to_transport_sequence_number_.end()) {
     return std::nullopt;
   }
-  return RetrievePacketFeedback(it->second, received);
+  auto result = RetrieveFromHistory(it->second, received, /*erase_mapping=*/false);
+  if (received && result.has_value()) {
+    rtp_to_transport_sequence_number_.erase(it);
+  }
+  return result;
 }
 
 std::optional<PacketFeedback> TransportFeedbackAdapter::RetrievePacketFeedback(
     int64_t transport_seq_num, bool received) {
+  return RetrieveFromHistory(transport_seq_num, received, /*erase_mapping=*/true);
+}
+
+std::optional<PacketFeedback> TransportFeedbackAdapter::RetrieveFromHistory(
+    int64_t transport_seq_num, bool received, bool erase_mapping) {
   if (transport_seq_num > last_ack_seq_num_) {
     // Starts at history_.begin() if last_ack_seq_num_ < 0, since any
     // valid sequence number is >= 0.
-    for (auto it = history_.upper_bound(last_ack_seq_num_);
-         it != history_.upper_bound(transport_seq_num); ++it) {
+    const auto end_it = history_.upper_bound(transport_seq_num);
+    for (auto it = history_.upper_bound(last_ack_seq_num_); it != end_it; ++it) {
       if (it->second.sent.route_id == route_id_)
         in_flight_.RemoveInFlightPacketBytes(it->second);
     }
@@ -412,8 +432,10 @@ std::optional<PacketFeedback> TransportFeedbackAdapter::RetrievePacketFeedback(
   if (received) {
     // Note: Lost packets are not removed from history because they might
     // be reported as received by a later feedback.
-    rtp_to_transport_sequence_number_.erase(
-        {packet_feedback.ssrc, packet_feedback.rtp_sequence_number});
+    if (erase_mapping) {
+      rtp_to_transport_sequence_number_.erase(
+          PackRtpKey(packet_feedback.ssrc, packet_feedback.rtp_sequence_number));
+    }
     history_.erase(it);
   }
   return packet_feedback;

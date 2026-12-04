@@ -17,6 +17,7 @@
 #include <map>
 #include <optional>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 #include "api/transport/network_types.h"
@@ -101,34 +102,30 @@ class TransportFeedbackAdapter {
   void ResetFecFeedback() { fec_feedback_.Reset(); }
 
  private:
-  struct SsrcAndRtpSequencenumber {
-    uint32_t ssrc;
-    uint16_t rtp_sequence_number;
-
-    bool operator<(const SsrcAndRtpSequencenumber& other) const {
-      return std::tie(ssrc, rtp_sequence_number) <
-             std::tie(other.ssrc, other.rtp_sequence_number);
-    }
-  };
+  static constexpr uint64_t PackRtpKey(uint32_t ssrc,
+                                       uint16_t rtp_seq_num) noexcept {
+    return (static_cast<uint64_t>(ssrc) << 16) | rtp_seq_num;
+  }
 
   struct RecentlyAcknowledgedPacket {
-    SsrcAndRtpSequencenumber key;
+    uint64_t key = 0;
     Timestamp acknowledgment_time = Timestamp::MinusInfinity();
     uint64_t generation = 0;
   };
 
   std::optional<PacketFeedback> RetrievePacketFeedback(
       int64_t transport_seq_num, bool received);
-  std::optional<PacketFeedback> RetrievePacketFeedback(
-      const SsrcAndRtpSequencenumber& key, bool received);
+  std::optional<PacketFeedback> RetrievePacketFeedback(uint64_t key,
+                                                       bool received);
+  std::optional<PacketFeedback> RetrieveFromHistory(int64_t transport_seq_num,
+                                                    bool received,
+                                                    bool erase_mapping);
   std::optional<TransportPacketsFeedback> ToTransportFeedback(
       std::vector<PacketResult> packet_results, Timestamp feedback_receive_time,
       bool supports_ecn);
   void PruneRecentlyAcknowledgedPackets(Timestamp now);
-  void RememberAcknowledgedPacket(const SsrcAndRtpSequencenumber& key,
-                                  Timestamp acknowledgment_time);
-  bool WasRecentlyAcknowledged(
-      const SsrcAndRtpSequencenumber& key) const;
+  void RememberAcknowledgedPacket(uint64_t key, Timestamp acknowledgment_time);
+  bool WasRecentlyAcknowledged(uint64_t key) const;
 
   DataSize pending_untracked_size_ = DataSize::Zero();
   Timestamp last_send_time_ = Timestamp::MinusInfinity();
@@ -150,15 +147,16 @@ class TransportFeedbackAdapter {
   // Used by RFC 8888 congestion control feedback to track base time.
   std::optional<uint32_t> last_feedback_compact_ntp_time_;
 
-  // Map SSRC and RTP sequence number to transport sequence number.
-  std::map<SsrcAndRtpSequencenumber, int64_t /*transport_sequence_number*/>
+  // Map SSRC and RTP sequence number (packed into uint64_t) to transport
+  // sequence number.
+  std::unordered_map<uint64_t, int64_t /*transport_sequence_number*/>
       rtp_to_transport_sequence_number_;
   std::map<int64_t, PacketFeedback> history_;
 
   // RFC 8888 feedback can overlap when packets are reordered. Keep a bounded
   // record of packets already acknowledged so repeated feedback is not
   // mistaken for an expired or missing send-time history entry.
-  std::map<SsrcAndRtpSequencenumber, uint64_t /*generation*/>
+  std::unordered_map<uint64_t, uint64_t /*generation*/>
       recently_acknowledged_packets_;
   std::deque<RecentlyAcknowledgedPacket>
       recently_acknowledged_packets_in_order_;

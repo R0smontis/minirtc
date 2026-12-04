@@ -172,9 +172,15 @@ void NackRequester::UpdateRtt(int64_t rtt_ms) {
 
 void NackRequester::AddPacketsToNack(uint16_t seq_num_start,
                                      uint16_t seq_num_end) {
-  // Remove old packets.
-  auto it = nack_list_.lower_bound(seq_num_end - kMaxPacketAge);
-  nack_list_.erase(nack_list_.begin(), it);
+  if (!nack_list_.empty()) {
+    // Remove old packets.
+    auto it = nack_list_.lower_bound(seq_num_end - kMaxPacketAge);
+    nack_list_.erase(nack_list_.begin(), it);
+  }
+
+  if (seq_num_start == seq_num_end) {
+    return;
+  }
 
   uint16_t num_new_nacks = ForwardDiff(seq_num_start, seq_num_end);
   if (nack_list_.size() + num_new_nacks > kMaxNackPackets) {
@@ -190,12 +196,13 @@ void NackRequester::AddPacketsToNack(uint16_t seq_num_start,
   // 1-2 packet runs are prime candidates for in-flight FEC recovery; wider
   // bursts exceed what a single FEC block can be expected to repair.
   const uint16_t missing_run = num_new_nacks;
+  const uint16_t wait_packets = static_cast<uint16_t>(WaitNumberOfPackets(0.5));
+  const Timestamp now = clock_->CurrentTime();
 
   for (uint16_t seq_num = seq_num_start; seq_num != seq_num_end; ++seq_num) {
     // Do not send nack for packets that are already recovered by FEC or RTX
     if (recovered_list_.find(seq_num) != recovered_list_.end()) continue;
-    NackInfo info(seq_num, seq_num + WaitNumberOfPackets(0.5),
-                  clock_->CurrentTime());
+    NackInfo info(seq_num, static_cast<uint16_t>(seq_num + wait_packets), now);
     info.missing_run = missing_run;
     nack_list_.insert_or_assign(seq_num, info);
   }
@@ -229,10 +236,21 @@ TimeDelta NackRequester::FirstNackDelay(const NackInfo& info) const {
 
 std::vector<uint16_t> NackRequester::GetNackBatch(NackFilterOptions options) {
   // Called on worker_thread_.
+  if (nack_list_.empty()) {
+    return {};
+  }
 
   bool consider_seq_num = options != kTimeOnly;
   bool consider_timestamp = options != kSeqNumOnly;
   Timestamp now = clock_->CurrentTime();
+  const TimeDelta base_delay = SendNackDelay();
+  TimeDelta small_gap_delay = base_delay;
+  if (fec_active_) {
+    const int64_t rtt_ms = has_rtt_sample_ ? rtt_.ms() : kDefaultRtt.ms();
+    const int64_t fec_holdoff_ms = std::clamp<int64_t>(rtt_ms / 3, 6, 12);
+    small_gap_delay =
+        TimeDelta::Millis(std::max(base_delay.ms(), fec_holdoff_ms));
+  }
   std::vector<uint16_t> nack_batch;
   auto it = nack_list_.begin();
   while (it != nack_list_.end()) {
@@ -242,7 +260,9 @@ std::vector<uint16_t> NackRequester::GetNackBatch(NackFilterOptions options) {
     }
     // Per-entry first-NACK delay: isolated small gaps under FEC hold off
     // longer (so trailing repairs can land), bursts fire immediately.
-    const TimeDelta first_delay = FirstNackDelay(it->second);
+    const TimeDelta first_delay =
+        (fec_active_ && it->second.missing_run < 3) ? small_gap_delay
+                                                    : base_delay;
     bool delay_timed_out =
         now - it->second.created_at_time >= first_delay;
     TimeDelta retry_delay = rtt_;

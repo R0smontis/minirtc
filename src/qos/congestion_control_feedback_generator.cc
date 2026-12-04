@@ -96,6 +96,7 @@ void CongestionControlFeedbackGenerator::SendFeedback(Timestamp now) {
   CalculateNextPossibleSendTime(DataSize::Bytes(feedback->BlockLength()), now);
 
   std::vector<std::unique_ptr<RtcpPacket>> rtcp_packets;
+  rtcp_packets.reserve(1);
   rtcp_packets.push_back(std::move(feedback));
   rtcp_sender_(std::move(rtcp_packets));
 }

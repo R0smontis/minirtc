@@ -11,6 +11,7 @@
 
 #include "congestion_control_feedback_tracker.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <tuple>
 #include <vector>
@@ -29,31 +30,32 @@ void CongestionControlFeedbackTracker::ReceivedPacket(
       unwrapper_.Unwrap(packet.SequenceNumber());
   if (last_sequence_number_in_feedback_ &&
       unwrapped_sequence_number < *last_sequence_number_in_feedback_ + 1) {
-    // LOG_INFO(
-    //     "Received packet unordered between feedback. SSRC: {} Seq: {} last "
-    //     "feedback: {}",
-    //     packet.Ssrc(), packet.SequenceNumber(),
-    //     static_cast<uint16_t>(*last_sequence_number_in_feedback_));
-
     last_sequence_number_in_feedback_ = unwrapped_sequence_number - 1;
   }
-  auto it = history_.find(unwrapped_sequence_number);
-  if (it == history_.end()) {
-    history_.emplace(unwrapped_sequence_number,
-                     PacketInfo{packet.Ssrc(), unwrapped_sequence_number,
-                                packet.arrival_time(), packet.ecn()});
-    history_order_.push_back(unwrapped_sequence_number);
-    if (history_order_.size() > kMaxHistorySize) {
-      int64_t seq_to_remove = history_order_.front();
-      history_order_.pop_front();
-      history_.erase(seq_to_remove);
-    }
+  if (history_ring_.empty()) {
+    history_ring_.resize(kMaxHistorySize);
+  }
+  HistorySlot& slot =
+      history_ring_[static_cast<size_t>(unwrapped_sequence_number) &
+                    kHistoryMask];
+  if (slot.unwrapped_seq != unwrapped_sequence_number) {
+    slot.unwrapped_seq = unwrapped_sequence_number;
+    slot.arrival_time = packet.arrival_time();
+    slot.ecn = packet.ecn();
   } else {
-    if (packet.arrival_time() < it->second.arrival_time) {
-      it->second.arrival_time = packet.arrival_time();
+    if (packet.arrival_time() < slot.arrival_time) {
+      slot.arrival_time = packet.arrival_time();
     }
     if (packet.ecn() == EcnMarking::kCe) {
-      it->second.ecn = EcnMarking::kCe;
+      slot.ecn = EcnMarking::kCe;
+    }
+  }
+  if (!packets_.empty()) {
+    const PacketInfo& prev = packets_.back();
+    if (unwrapped_sequence_number < prev.unwrapped_sequence_number ||
+        (unwrapped_sequence_number == prev.unwrapped_sequence_number &&
+         packet.arrival_time() < prev.arrival_time)) {
+      packets_sorted_ = false;
     }
   }
   packets_.push_back({packet.Ssrc(), unwrapped_sequence_number,
@@ -66,14 +68,22 @@ void CongestionControlFeedbackTracker::AddPacketsToFeedback(
   if (packets_.empty()) {
     return;
   }
-  std::sort(packets_.begin(), packets_.end(),
-            [](const PacketInfo& a, const PacketInfo& b) {
-              return std::tie(a.unwrapped_sequence_number, a.arrival_time) <
-                     std::tie(b.unwrapped_sequence_number, b.arrival_time);
-            });
+  if (!packets_sorted_) {
+    std::sort(packets_.begin(), packets_.end(),
+              [](const PacketInfo& a, const PacketInfo& b) {
+                return std::tie(a.unwrapped_sequence_number, a.arrival_time) <
+                       std::tie(b.unwrapped_sequence_number, b.arrival_time);
+              });
+  }
   if (!last_sequence_number_in_feedback_) {
     last_sequence_number_in_feedback_ =
         packets_.front().unwrapped_sequence_number - 1;
+  }
+  const int64_t span = packets_.back().unwrapped_sequence_number -
+                       *last_sequence_number_in_feedback_;
+  if (span > 0 && span <= 4096) {
+    packet_feedback.reserve(packet_feedback.size() +
+                            static_cast<size_t>(span));
   }
 
   auto packet_it = packets_.begin();
@@ -83,10 +93,13 @@ void CongestionControlFeedbackTracker::AddPacketsToFeedback(
        ++sequence_number) {
     EcnMarking ecn = EcnMarking::kNotEct;
     TimeDelta arrival_time_offset = TimeDelta::MinusInfinity();
-    auto hist = history_.find(sequence_number);
-    if (hist != history_.end()) {
-      arrival_time_offset = feedback_time - hist->second.arrival_time;
-      ecn = hist->second.ecn;
+    if (!history_ring_.empty()) {
+      const HistorySlot& slot =
+          history_ring_[static_cast<size_t>(sequence_number) & kHistoryMask];
+      if (slot.unwrapped_seq == sequence_number) {
+        arrival_time_offset = feedback_time - slot.arrival_time;
+        ecn = slot.ecn;
+      }
     }
 
     if (sequence_number == packet_it->unwrapped_sequence_number) {
@@ -129,6 +142,7 @@ void CongestionControlFeedbackTracker::AddPacketsToFeedback(
   }
   last_sequence_number_in_feedback_ = packets_.back().unwrapped_sequence_number;
   packets_.clear();
+  packets_sorted_ = true;
 }
 
 }  // namespace webrtc
