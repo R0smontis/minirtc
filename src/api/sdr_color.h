@@ -27,6 +27,141 @@ namespace minirtc {
 
 namespace detail {
 
+#if defined(__aarch64__)
+inline void NormalizeSdrNeon(uint8_t* nv12, int width, int height,
+                             bool full_range, bool bt709) {
+  auto* uv = nv12 + size_t(width) * height;
+  const double y_scale = full_range ? 219.0 / 255.0 : 1.0;
+  const double c_scale = full_range ? 1.0 / 255.0 : 1.0 / 224.0;
+  const double y_offset = full_range ? 16.0 : 0.0;
+
+  auto round_q14 = [](double v) -> int16_t {
+    const double scaled = v * 16384.0;
+    return static_cast<int16_t>(scaled >= 0.0 ? scaled + 0.5 : scaled - 0.5);
+  };
+
+  const int16x4_t v_dy_cb =
+      vdup_n_s16(round_q14(bt709 ? 219.0 * 0.101579 * c_scale : 0.0));
+  const int16x4_t v_dy_cr =
+      vdup_n_s16(round_q14(bt709 ? 219.0 * 0.196076 * c_scale : 0.0));
+  const int16x4_t v_cb_cb = vdup_n_s16(round_q14(
+      224.0 * c_scale * (bt709 ? (1.8556 - 0.101579) / 1.772 : 1.0)));
+  const int16x4_t v_cb_cr =
+      vdup_n_s16(round_q14(224.0 * c_scale * (bt709 ? (-0.196076) / 1.772 : 0.0)));
+  const int16x4_t v_cr_cb =
+      vdup_n_s16(round_q14(224.0 * c_scale * (bt709 ? (-0.101579) / 1.402 : 0.0)));
+  const int16x4_t v_cr_cr = vdup_n_s16(round_q14(
+      224.0 * c_scale * (bt709 ? (1.5748 - 0.196076) / 1.402 : 1.0)));
+
+  const int16x8_t v_128_16 = vdupq_n_s16(128);
+  const int32x4_t v_uv_bias = vdupq_n_s32((128 << 14) + 8192);
+  const int16x4_t v_yq16 =
+      vdup_n_s16(static_cast<int16_t>(y_scale * 16384.0 + 0.5));
+  const int32x4_t v_yoff =
+      vdupq_n_s32(static_cast<int32_t>(y_offset * 16384.0 + 8192));
+  const int16x8_t v_16 = vdupq_n_s16(16);
+  const int16x8_t v_235 = vdupq_n_s16(235);
+  const int16x8_t v_240 = vdupq_n_s16(240);
+
+  auto code = [](float x, float hi) {
+    return static_cast<uint8_t>(std::clamp(x, 16.f, hi) + .5f);
+  };
+  const float fy_scale = static_cast<float>(y_scale);
+  const float fc_scale = static_cast<float>(c_scale);
+  const float fy_offset = static_cast<float>(y_offset);
+
+  for (int row = 0; row < height; row += 2) {
+    auto* uv_row = uv + size_t(row / 2) * width;
+    auto* y_row0 = nv12 + size_t(row) * width;
+    auto* y_row1 = y_row0 + width;
+    int x = 0;
+    for (; x + 16 <= width; x += 16) {
+      const uint8x8x2_t uv8 = vld2_u8(uv_row + x);
+      const int16x8_t cb =
+          vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(uv8.val[0])), v_128_16);
+      const int16x8_t cr =
+          vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(uv8.val[1])), v_128_16);
+      const int16x4_t cb_lo = vget_low_s16(cb), cb_hi = vget_high_s16(cb);
+      const int16x4_t cr_lo = vget_low_s16(cr), cr_hi = vget_high_s16(cr);
+
+      const int32x4_t dy_lo4 =
+          vmlal_s16(vmull_s16(cb_lo, v_dy_cb), cr_lo, v_dy_cr);
+      const int32x4_t dy_hi4 =
+          vmlal_s16(vmull_s16(cb_hi, v_dy_cb), cr_hi, v_dy_cr);
+
+      const int32x4_t ncb_lo4 = vshrq_n_s32(
+          vaddq_s32(vmlal_s16(vmull_s16(cb_lo, v_cb_cb), cr_lo, v_cb_cr),
+                    v_uv_bias),
+          14);
+      const int32x4_t ncb_hi4 = vshrq_n_s32(
+          vaddq_s32(vmlal_s16(vmull_s16(cb_hi, v_cb_cb), cr_hi, v_cb_cr),
+                    v_uv_bias),
+          14);
+      const int32x4_t ncr_lo4 = vshrq_n_s32(
+          vaddq_s32(vmlal_s16(vmull_s16(cb_lo, v_cr_cb), cr_lo, v_cr_cr),
+                    v_uv_bias),
+          14);
+      const int32x4_t ncr_hi4 = vshrq_n_s32(
+          vaddq_s32(vmlal_s16(vmull_s16(cb_hi, v_cr_cb), cr_hi, v_cr_cr),
+                    v_uv_bias),
+          14);
+
+      int16x8_t ncb16 = vcombine_s16(vqmovn_s32(ncb_lo4), vqmovn_s32(ncb_hi4));
+      int16x8_t ncr16 = vcombine_s16(vqmovn_s32(ncr_lo4), vqmovn_s32(ncr_hi4));
+      ncb16 = vminq_s16(vmaxq_s16(ncb16, v_16), v_240);
+      ncr16 = vminq_s16(vmaxq_s16(ncr16, v_16), v_240);
+      uint8x8x2_t uv_out;
+      uv_out.val[0] = vqmovun_s16(ncb16);
+      uv_out.val[1] = vqmovun_s16(ncr16);
+      vst2_u8(uv_row + x, uv_out);
+
+      const int32x4_t dy0 = vaddq_s32(dy_lo4, v_yoff);
+      const int32x4_t dy1 = vaddq_s32(dy_hi4, v_yoff);
+      const int32x4_t dy_a = vzip1q_s32(dy0, dy0);
+      const int32x4_t dy_b = vzip2q_s32(dy0, dy0);
+      const int32x4_t dy_c = vzip1q_s32(dy1, dy1);
+      const int32x4_t dy_d = vzip2q_s32(dy1, dy1);
+
+      auto process_y16 = [&](uint8_t* ptr) {
+        const uint8x16_t y8 = vld1q_u8(ptr);
+        const int16x8_t y_lo16 =
+            vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(y8)));
+        const int16x8_t y_hi16 =
+            vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(y8)));
+        const int32x4_t out_a =
+            vshrq_n_s32(vmlal_s16(dy_a, vget_low_s16(y_lo16), v_yq16), 14);
+        const int32x4_t out_b =
+            vshrq_n_s32(vmlal_s16(dy_b, vget_high_s16(y_lo16), v_yq16), 14);
+        const int32x4_t out_c =
+            vshrq_n_s32(vmlal_s16(dy_c, vget_low_s16(y_hi16), v_yq16), 14);
+        const int32x4_t out_d =
+            vshrq_n_s32(vmlal_s16(dy_d, vget_high_s16(y_hi16), v_yq16), 14);
+        int16x8_t out_lo16 =
+            vcombine_s16(vqmovn_s32(out_a), vqmovn_s32(out_b));
+        int16x8_t out_hi16 =
+            vcombine_s16(vqmovn_s32(out_c), vqmovn_s32(out_d));
+        out_lo16 = vminq_s16(vmaxq_s16(out_lo16, v_16), v_235);
+        out_hi16 = vminq_s16(vmaxq_s16(out_hi16, v_16), v_235);
+        vst1q_u8(ptr, vcombine_u8(vqmovun_s16(out_lo16), vqmovun_s16(out_hi16)));
+      };
+      process_y16(y_row0 + x);
+      process_y16(y_row1 + x);
+    }
+    for (; x < width; x += 2) {
+      auto* c = uv_row + x;
+      float cb = (c[0] - 128) * fc_scale, cr = (c[1] - 128) * fc_scale;
+      float dy = bt709 ? .101579f * cb + .196076f * cr : 0.f;
+      c[0] = code(128 + 224 * (bt709 ? (1.8556f * cb - dy) / 1.772f : cb), 240);
+      c[1] = code(128 + 224 * (bt709 ? (1.5748f * cr - dy) / 1.402f : cr), 240);
+      y_row0[x] = code(y_row0[x] * fy_scale + fy_offset + 219 * dy, 235);
+      y_row0[x + 1] = code(y_row0[x + 1] * fy_scale + fy_offset + 219 * dy, 235);
+      y_row1[x] = code(y_row1[x] * fy_scale + fy_offset + 219 * dy, 235);
+      y_row1[x + 1] = code(y_row1[x + 1] * fy_scale + fy_offset + 219 * dy, 235);
+    }
+  }
+}
+#endif
+
 #if defined(_M_X64) || defined(__x86_64__)
 #ifndef _MSC_VER
 __attribute__((target("avx2")))
@@ -204,7 +339,10 @@ struct SdrColor {
     if (!NeedsConversion() || !nv12 || width <= 0 || height <= 0 || ((width | height) & 1)) {
       return;
     }
-#if defined(_M_X64) || defined(__x86_64__)
+#if defined(__aarch64__)
+    detail::NormalizeSdrNeon(nv12, width, height, full_range, bt709);
+    return;
+#elif defined(_M_X64) || defined(__x86_64__)
     if (detail::HasAvx2()) {
       detail::NormalizeSdrAvx2(nv12, width, height, full_range, bt709);
       return;

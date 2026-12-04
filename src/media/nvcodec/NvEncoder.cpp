@@ -406,6 +406,27 @@ void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket,
   }
 }
 
+void NvEncoder::EncodeFrameCallback(const EncodedPacketCallback &on_packet,
+                                    NV_ENC_PIC_PARAMS *pPicParams) {
+  if (!IsHWEncoderInitialized()) {
+    NVENC_THROW_ERROR("Encoder device not found", NV_ENC_ERR_NO_ENCODE_DEVICE);
+  }
+
+  int bfrIdx = m_iToSend % m_nEncoderBuffer;
+
+  MapResources(bfrIdx);
+
+  NVENCSTATUS nvStatus = DoEncode(m_vMappedInputBuffers[bfrIdx],
+                                  m_vBitstreamOutputBuffer[bfrIdx], pPicParams);
+
+  if (nvStatus == NV_ENC_SUCCESS || nvStatus == NV_ENC_ERR_NEED_MORE_INPUT) {
+    m_iToSend++;
+    GetEncodedPacketCallback(m_vBitstreamOutputBuffer, on_packet, true);
+  } else {
+    NVENC_THROW_ERROR("nvEncEncodePicture API failed", nvStatus);
+  }
+}
+
 void NvEncoder::RunMotionEstimation(std::vector<uint8_t> &mvData) {
   if (!m_hEncoder) {
     NVENC_THROW_ERROR("Encoder Initialization failed",
@@ -553,6 +574,60 @@ void NvEncoder::GetEncodedPacket(std::vector<NV_ENC_OUTPUT_PTR> &vOutputBuffer,
     }
   }
   vPacket.resize(i);
+}
+
+void NvEncoder::GetEncodedPacketCallback(
+    std::vector<NV_ENC_OUTPUT_PTR> &vOutputBuffer,
+    const EncodedPacketCallback &on_packet, bool bOutputDelay) {
+  int iEnd = bOutputDelay ? m_iToSend - m_nOutputDelay : m_iToSend;
+  for (; m_iGot < iEnd; m_iGot++) {
+    WaitForCompletionEvent(m_iGot % m_nEncoderBuffer);
+    const auto outputBitstream = vOutputBuffer[m_iGot % m_nEncoderBuffer];
+    NV_ENC_LOCK_BITSTREAM lockBitstreamData;
+    const auto lockBitstream = [&](bool doNotWait) {
+      lockBitstreamData = {NV_ENC_LOCK_BITSTREAM_VER};
+      lockBitstreamData.outputBitstream = outputBitstream;
+      lockBitstreamData.doNotWait = doNotWait;
+      lockBitstreamData.getRCStats = 1;
+      return m_nvenc.nvEncLockBitstream(m_hEncoder, &lockBitstreamData);
+    };
+    bool doNotWait = false;
+#if defined(_WIN32)
+    doNotWait = m_eDeviceType == NV_ENC_DEVICE_TYPE_DIRECTX &&
+                !m_bIsDX12Encode && m_initializeParams.enableEncodeAsync;
+#endif
+    auto lockStatus = lockBitstream(doNotWait);
+    if (doNotWait && lockStatus == NV_ENC_ERR_LOCK_BUSY) {
+      lockStatus = lockBitstream(false);
+    }
+    if (lockStatus != NV_ENC_SUCCESS) {
+      NVENC_THROW_ERROR("nvEncLockBitstream returned error " +
+                            std::to_string(lockStatus),
+                        lockStatus);
+    }
+
+    if (on_packet) {
+      on_packet(static_cast<const uint8_t *>(lockBitstreamData.bitstreamBufferPtr),
+                lockBitstreamData.bitstreamSizeInBytes,
+                lockBitstreamData.frameAvgQP);
+    }
+
+    NVENC_API_CALL(m_nvenc.nvEncUnlockBitstream(
+        m_hEncoder, lockBitstreamData.outputBitstream));
+
+    if (m_vMappedInputBuffers[m_iGot % m_nEncoderBuffer]) {
+      NVENC_API_CALL(m_nvenc.nvEncUnmapInputResource(
+          m_hEncoder, m_vMappedInputBuffers[m_iGot % m_nEncoderBuffer]));
+      m_vMappedInputBuffers[m_iGot % m_nEncoderBuffer] = nullptr;
+    }
+
+    if (m_bMotionEstimationOnly &&
+        m_vMappedRefBuffers[m_iGot % m_nEncoderBuffer]) {
+      NVENC_API_CALL(m_nvenc.nvEncUnmapInputResource(
+          m_hEncoder, m_vMappedRefBuffers[m_iGot % m_nEncoderBuffer]));
+      m_vMappedRefBuffers[m_iGot % m_nEncoderBuffer] = nullptr;
+    }
+  }
 }
 
 bool NvEncoder::Reconfigure(

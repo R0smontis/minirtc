@@ -38,10 +38,10 @@ class ScopedDav1dData {
   Dav1dData data_ = {};
 };
 
-// Calling `dav1d_data_wrap` requires a `free_callback` to be registered.
-void NullFreeCallback([[maybe_unused]] const uint8_t *buffer,
-                      [[maybe_unused]] void *opaque) {}
-
+void FreeReceivedFrameCallback([[maybe_unused]] const uint8_t* buffer,
+                               void* cookie) {
+  delete static_cast<ReceivedFrame*>(cookie);
+}
 Dav1dAv1Decoder::Dav1dAv1Decoder(std::shared_ptr<SystemClock> clock,
                                  bool native_video_output)
     : clock_(std::move(clock)),
@@ -123,56 +123,9 @@ int Dav1dAv1Decoder::Init() {
   return 0;
 }
 
-int Dav1dAv1Decoder::Decode(
-    std::unique_ptr<ReceivedFrame> received_frame,
-    std::function<void(const DecodedFrame *)> on_receive_decoded_frame) {
-  if (!received_frame || !context_) {
-    return -1;
-  }
-  const uint8_t *data = received_frame->Buffer();
-  size_t size = received_frame->Size();
-
-#ifdef SAVE_RECEIVED_AV1_STREAM
-  fwrite((unsigned char *)data, 1, size, file_av1_);
-#endif
-
-  ScopedDav1dData scoped_dav1d_data;
-  Dav1dData &dav1d_data = scoped_dav1d_data.Data();
-  const int wrap_result = dav1d_data_wrap(
-      &dav1d_data, data, size,
-      /*free_callback=*/&NullFreeCallback,
-      /*user_data=*/nullptr);
-  if (wrap_result != 0) {
-    LOG_ERROR("Dav1d AV1 input wrap failed, error={}", wrap_result);
-    return -1;
-  }
-
-  if (int decode_res = dav1d_send_data(context_, &dav1d_data)) {
-    // On EAGAIN, dav1d can not consume more data and
-    // dav1d_get_picture needs to be called first, which
-    // will happen below, so just keep going in that case
-    // and do not error out.
-    if (decode_res != DAV1D_ERR(EAGAIN)) {
-      LOG_ERROR("Dav1dAv1Decoder::Decode decoding failed with error code {}",
-                decode_res);
-      return -1;
-    }
-  }
-
-  ScopedDav1dPicture scoped_dav1d_picture;
-  Dav1dPicture &dav1d_picture = scoped_dav1d_picture.Picture();
-  if (int get_picture_res = dav1d_get_picture(context_, &dav1d_picture)) {
-    // On EAGAIN, it means dav1d has not enough data to decode
-    // therefore this is not a decoding error but just means
-    // we need to feed it more data, which happens in the next
-    // run of the decoder loop.
-    if (get_picture_res == DAV1D_ERR(EAGAIN)) {
-      return -2;
-    } else {
-      return -1;
-    }
-  }
-
+int Dav1dAv1Decoder::EmitPicture(
+    const Dav1dPicture& dav1d_picture, const FrameMeta& fallback_meta,
+    const std::function<void(const DecodedFrame*)>& on_receive_decoded_frame) {
   const auto& format = dav1d_picture.p;
   if (format.bpc != 8 || format.layout != DAV1D_PIXEL_LAYOUT_I420 ||
       format.w <= 0 || format.h <= 0 ||
@@ -184,8 +137,18 @@ int Dav1dAv1Decoder::Decode(
   const auto* sequence = dav1d_picture.seq_hdr;
   const SdrColor color{sequence && sequence->color_range,
                        sequence && sequence->mtrx == DAV1D_MC_BT709};
-  frame_width_ = format.w;
-  frame_height_ = format.h;
+  frame_width_ = static_cast<uint32_t>(format.w);
+  frame_height_ = static_cast<uint32_t>(format.h);
+
+  const FrameMeta* meta = &fallback_meta;
+  const int64_t out_id = dav1d_picture.m.timestamp;
+  if (out_id > 0) {
+    const FrameMeta& slot =
+        meta_ring_[static_cast<size_t>(out_id) & (kMetaRingSize - 1)];
+    if (slot.id == out_id) {
+      meta = &slot;
+    }
+  }
 
 #if defined(_WIN32) || defined(__linux__)
   if (native_video_output_) {
@@ -216,14 +179,12 @@ int Dav1dAv1Decoder::Decode(
     color.Normalize(native_frame->YPlane(), frame_width_, frame_height_);
     DecodedFrame native_decoded_frame;
     native_decoded_frame.SetSize(native_frame->Size());
-    native_decoded_frame.SetWidth(received_frame->Width());
-    native_decoded_frame.SetHeight(received_frame->Height());
+    native_decoded_frame.SetWidth(meta->width ? meta->width : frame_width_);
+    native_decoded_frame.SetHeight(meta->height ? meta->height : frame_height_);
     native_decoded_frame.SetDecodedWidth(frame_width_);
     native_decoded_frame.SetDecodedHeight(frame_height_);
-    native_decoded_frame.SetReceivedTimestamp(
-        received_frame->ReceivedTimestamp());
-    native_decoded_frame.SetCapturedTimestamp(
-        received_frame->CapturedTimestamp());
+    native_decoded_frame.SetReceivedTimestamp(meta->received_ts);
+    native_decoded_frame.SetCapturedTimestamp(meta->captured_ts);
     native_decoded_frame.SetDecodedTimestamp(clock_->CurrentTime());
     native_decoded_frame.SetNativeFrame(native_frame->Descriptor());
 #ifdef SAVE_DECODED_NV12_STREAM
@@ -247,12 +208,16 @@ int Dav1dAv1Decoder::Decode(
   }
 
   const int conversion_result = libyuv::I420ToNV12(
-      (const uint8_t *)dav1d_picture.data[0], (int)dav1d_picture.stride[0],
-      (const uint8_t *)dav1d_picture.data[1], (int)dav1d_picture.stride[1],
-      (const uint8_t *)dav1d_picture.data[2], (int)dav1d_picture.stride[1],
-      dst_nv12, frame_width_,
+      static_cast<const uint8_t*>(dav1d_picture.data[0]),
+      static_cast<int>(dav1d_picture.stride[0]),
+      static_cast<const uint8_t*>(dav1d_picture.data[1]),
+      static_cast<int>(dav1d_picture.stride[1]),
+      static_cast<const uint8_t*>(dav1d_picture.data[2]),
+      static_cast<int>(dav1d_picture.stride[1]),
+      dst_nv12, static_cast<int>(frame_width_),
       dst_nv12 + static_cast<size_t>(frame_width_) * frame_height_,
-      frame_width_, frame_width_, frame_height_);
+      static_cast<int>(frame_width_), static_cast<int>(frame_width_),
+      static_cast<int>(frame_height_));
   if (conversion_result != 0) {
     decoded_frame_->SetSize(0);
     LOG_ERROR("dav1d I420 to NV12 conversion failed, ret {}", conversion_result);
@@ -267,15 +232,89 @@ int Dav1dAv1Decoder::Decode(
   decoded_frame_->SetHeight(frame_height_);
   decoded_frame_->SetDecodedWidth(frame_width_);
   decoded_frame_->SetDecodedHeight(frame_height_);
-  decoded_frame_->SetReceivedTimestamp(received_frame->ReceivedTimestamp());
-  decoded_frame_->SetCapturedTimestamp(received_frame->CapturedTimestamp());
+  decoded_frame_->SetReceivedTimestamp(meta->received_ts);
+  decoded_frame_->SetCapturedTimestamp(meta->captured_ts);
   decoded_frame_->SetDecodedTimestamp(clock_->CurrentTime());
 #ifdef SAVE_DECODED_NV12_STREAM
-  fwrite((unsigned char *)decoded_frame_->Buffer(), 1, decoded_frame_->Size(),
+  fwrite((unsigned char*)decoded_frame_->Buffer(), 1, decoded_frame_->Size(),
          file_nv12_);
 #endif
   on_receive_decoded_frame(decoded_frame_);
-
   return 0;
+}
+
+int Dav1dAv1Decoder::Decode(
+    std::unique_ptr<ReceivedFrame> received_frame,
+    std::function<void(const DecodedFrame*)> on_receive_decoded_frame) {
+  if (!received_frame || !context_ || !received_frame->Buffer() ||
+      received_frame->Size() == 0) {
+    return -1;
+  }
+  const uint8_t* data = received_frame->Buffer();
+  const size_t size = received_frame->Size();
+  const int64_t meta_id = ++next_frame_id_;
+  const FrameMeta current_meta{meta_id, received_frame->Width(),
+                               received_frame->Height(),
+                               received_frame->ReceivedTimestamp(),
+                               received_frame->CapturedTimestamp()};
+  meta_ring_[static_cast<size_t>(meta_id) & (kMetaRingSize - 1)] = current_meta;
+
+#ifdef SAVE_RECEIVED_AV1_STREAM
+  fwrite((unsigned char*)data, 1, size, file_av1_);
+#endif
+
+  ScopedDav1dData scoped_dav1d_data;
+  Dav1dData& dav1d_data = scoped_dav1d_data.Data();
+  ReceivedFrame* raw_frame = received_frame.get();
+  const int wrap_result = dav1d_data_wrap(
+      &dav1d_data, data, size,
+      /*free_callback=*/&FreeReceivedFrameCallback,
+      /*cookie=*/raw_frame);
+  if (wrap_result != 0) {
+    LOG_ERROR("Dav1d AV1 input wrap failed, error={}", wrap_result);
+    return -1;
+  }
+  // dav1d_data now owns raw_frame and frees it via FreeReceivedFrameCallback.
+  received_frame.release();
+  dav1d_data.m.timestamp = meta_id;
+
+  bool emitted_any = false;
+  while (dav1d_data.sz > 0) {
+    const int send_res = dav1d_send_data(context_, &dav1d_data);
+    if (send_res < 0 && send_res != DAV1D_ERR(EAGAIN)) {
+      LOG_ERROR("Dav1dAv1Decoder::Decode decoding failed with error code {}",
+                send_res);
+      return -1;
+    }
+
+    bool drained_this_iter = false;
+    while (true) {
+      ScopedDav1dPicture scoped_dav1d_picture;
+      Dav1dPicture& dav1d_picture = scoped_dav1d_picture.Picture();
+      const int get_res = dav1d_get_picture(context_, &dav1d_picture);
+      if (get_res == DAV1D_ERR(EAGAIN)) {
+        break;
+      }
+      if (get_res < 0) {
+        LOG_ERROR(
+            "Dav1dAv1Decoder::Decode dav1d_get_picture failed with error {}",
+            get_res);
+        return -1;
+      }
+      if (EmitPicture(dav1d_picture, current_meta, on_receive_decoded_frame) !=
+          0) {
+        return -1;
+      }
+      drained_this_iter = true;
+      emitted_any = true;
+    }
+
+    if (send_res == DAV1D_ERR(EAGAIN) && !drained_this_iter) {
+      LOG_ERROR("Dav1dAv1Decoder::Decode stalled on EAGAIN");
+      return -1;
+    }
+  }
+
+  return emitted_any ? 0 : -2;
 }
 }  // namespace minirtc

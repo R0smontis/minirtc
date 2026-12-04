@@ -136,8 +136,6 @@ class NvidiaVideoEncoder : public MediaCodec {
   int64_t retry_backend_at_ms_ = 0;
   NvEncoderD3D11* directx_ = nullptr;  // Owned by encoder_.
 #endif
-  std::vector<std::vector<uint8_t>> encoded_packets_;
-  std::vector<uint32_t> encoded_packet_qps_;
   unsigned char* encoded_image_ = nullptr;
   FILE* file_nv12_ = nullptr;
   FILE* file_h264_ = nullptr;

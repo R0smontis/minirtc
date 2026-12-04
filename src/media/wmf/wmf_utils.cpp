@@ -29,8 +29,8 @@ CodecThread::CodecThread() {
       {
         std::lock_guard<std::mutex> done_lock(item->done_mutex);
         item->done = true;
+        item->done_cv.notify_one();
       }
-      item->done_cv.notify_one();
     }
     if (SUCCEEDED(mf)) MFShutdown();
     if (SUCCEEDED(com)) CoUninitialize();

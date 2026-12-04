@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <functional>
 #include <iostream>
 #include <mutex>
 #include <sstream>
@@ -130,6 +131,12 @@ class NvEncoder {
   virtual void EncodeFrame(std::vector<std::vector<uint8_t>>& vPacket,
                            NV_ENC_PIC_PARAMS* pPicParams = nullptr,
                            std::vector<uint32_t>* vPacketQp = nullptr);
+
+  using EncodedPacketCallback =
+      std::function<void(const uint8_t* data, uint32_t size, uint32_t avg_qp)>;
+
+  virtual void EncodeFrameCallback(const EncodedPacketCallback& on_packet,
+                                   NV_ENC_PIC_PARAMS* pPicParams = nullptr);
 
   /**
    *  @brief  This function to flush the encoder queue.
@@ -363,6 +370,10 @@ class NvEncoder {
   NVENCSTATUS DoMotionEstimation(NV_ENC_INPUT_PTR inputBuffer,
                                  NV_ENC_INPUT_PTR inputBufferForReference,
                                  NV_ENC_OUTPUT_PTR outputBuffer);
+
+  void GetEncodedPacketCallback(
+      std::vector<NV_ENC_OUTPUT_PTR>& vOutputBuffer,
+      const EncodedPacketCallback& on_packet, bool bOutputDelay);
 
   /**
    *  @brief This function is used to map the input buffers to NvEncodeAPI.

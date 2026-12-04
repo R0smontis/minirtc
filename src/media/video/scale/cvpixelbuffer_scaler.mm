@@ -22,6 +22,8 @@
 
 #include <cstring>
 #include <mutex>
+#include <algorithm>
+#include <vector>
 
 #include "cvpixelbuffer_scaler.h"
 #include "log.h"
@@ -132,23 +134,24 @@ class CVPixelBufferScalerImpl : public CVPixelBufferScaler {
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-    if (target_width != width_ || target_height != height_ ||
-        output_format != pixel_format_) {
-      TeardownLocked();
-      if (!CreateSessionLocked(target_width, target_height, output_format)) {
-        return false;
-      }
+    if (!EnsureTransferSessionLocked()) {
+      return false;
+    }
+    CVPixelBufferPoolRef pool =
+        GetOrCreatePoolLocked(target_width, target_height, output_format);
+    if (!pool) {
+      return false;
     }
 
     CVPixelBufferRef destination = nullptr;
     CVReturn status = CVPixelBufferPoolCreatePixelBuffer(
-        kCFAllocatorDefault, pool_, &destination);
+        kCFAllocatorDefault, pool, &destination);
     if (status != kCVReturnSuccess || !destination) {
       // The encoder holds pool members while they compress, so transient
       // exhaustion is normal backpressure. Allocate one IOSurface-backed
       // buffer outside the pool; the frame stays on the GPU path either way.
       status = CVPixelBufferCreate(
-          kCFAllocatorDefault, target_width, target_height, pixel_format_,
+          kCFAllocatorDefault, target_width, target_height, output_format,
           (__bridge CFDictionaryRef) @{
             (id)kCVPixelBufferIOSurfacePropertiesKey : @{}
           },
@@ -195,13 +198,22 @@ class CVPixelBufferScalerImpl : public CVPixelBufferScaler {
   }
 
  private:
-  bool CreateSessionLocked(uint32_t width, uint32_t height, OSType pixel_format) {
-    transfer_session_ = nullptr;
+  static constexpr size_t kMaxCachedPools = 4;
+  struct PoolEntry {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    OSType pixel_format = 0;
+    CVPixelBufferPoolRef pool = nullptr;
+  };
+
+  bool EnsureTransferSessionLocked() {
+    if (transfer_session_) return true;
     OSStatus status =
         VTPixelTransferSessionCreate(kCFAllocatorDefault, &transfer_session_);
     if (status != noErr || !transfer_session_) {
       LOG_ERROR("CVPixelBuffer scaler: failed to create transfer session ({})",
                 static_cast<int>(status));
+      transfer_session_ = nullptr;
       return false;
     }
     // Normal mode stretches the full source onto the full destination. The
@@ -213,7 +225,26 @@ class CVPixelBufferScalerImpl : public CVPixelBufferScaler {
     VTSessionSetProperty(transfer_session_,
                          kVTPixelTransferPropertyKey_RealTime,
                          kCFBooleanTrue);
+    if (!logged_resolution_change_) {
+      logged_resolution_change_ = true;
+      LOG_INFO("macOS GPU pixel-transfer scaling enabled");
+    }
+    return true;
+  }
 
+  CVPixelBufferPoolRef GetOrCreatePoolLocked(uint32_t width, uint32_t height,
+                                             OSType pixel_format) {
+    for (size_t i = 0; i < pools_.size(); ++i) {
+      if (pools_[i].width == width && pools_[i].height == height &&
+          pools_[i].pixel_format == pixel_format) {
+        if (i != 0) {
+          PoolEntry hit = pools_[i];
+          pools_.erase(pools_.begin() + static_cast<ptrdiff_t>(i));
+          pools_.insert(pools_.begin(), hit);
+        }
+        return pools_.front().pool;
+      }
+    }
     NSDictionary* pool_attributes = @{
       (id)kCVPixelBufferPoolMinimumBufferCountKey : @(6),
     };
@@ -224,23 +255,21 @@ class CVPixelBufferScalerImpl : public CVPixelBufferScaler {
       (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
       (id)kCVPixelBufferBytesPerRowAlignmentKey : @(64),
     };
-    status = CVPixelBufferPoolCreate(
+    CVPixelBufferPoolRef pool = nullptr;
+    const CVReturn status = CVPixelBufferPoolCreate(
         kCFAllocatorDefault, (__bridge CFDictionaryRef)pool_attributes,
-        (__bridge CFDictionaryRef)pixel_attributes, &pool_);
-    if (status != kCVReturnSuccess || !pool_) {
-      TeardownLocked();
+        (__bridge CFDictionaryRef)pixel_attributes, &pool);
+    if (status != kCVReturnSuccess || !pool) {
       LOG_ERROR("CVPixelBuffer scaler: failed to create {}x{} pool ({})",
                 width, height, static_cast<int>(status));
-      return false;
+      return nullptr;
     }
-    width_ = width;
-    height_ = height;
-    pixel_format_ = pixel_format;
-    if (!logged_resolution_change_) {
-      logged_resolution_change_ = true;
-      LOG_INFO("macOS GPU pixel-transfer scaling enabled");
+    if (pools_.size() >= kMaxCachedPools) {
+      if (pools_.back().pool) CVPixelBufferPoolRelease(pools_.back().pool);
+      pools_.pop_back();
     }
-    return true;
+    pools_.insert(pools_.begin(), PoolEntry{width, height, pixel_format, pool});
+    return pool;
   }
 
   void TeardownLocked() {
@@ -249,21 +278,15 @@ class CVPixelBufferScalerImpl : public CVPixelBufferScaler {
       CFRelease(transfer_session_);
       transfer_session_ = nullptr;
     }
-    if (pool_) {
-      CVPixelBufferPoolRelease(pool_);
-      pool_ = nullptr;
+    for (auto& entry : pools_) {
+      if (entry.pool) CVPixelBufferPoolRelease(entry.pool);
     }
-    width_ = 0;
-    height_ = 0;
-    pixel_format_ = 0;
+    pools_.clear();
   }
 
   std::mutex mutex_;
   VTPixelTransferSessionRef transfer_session_ = nullptr;
-  CVPixelBufferPoolRef pool_ = nullptr;
-  uint32_t width_ = 0;
-  uint32_t height_ = 0;
-  OSType pixel_format_ = 0;
+  std::vector<PoolEntry> pools_;
   bool logged_resolution_change_ = false;
 };
 

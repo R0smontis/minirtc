@@ -375,8 +375,10 @@ class WmfVideoEncoder::Impl {
     VARIANT low_latency{};
     low_latency.vt = VT_BOOL;
     low_latency.boolVal = VARIANT_TRUE;
-    api_->SetValue(&CODECAPI_AVLowLatencyMode, &low_latency);
-    SetUint(api_.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+    const bool low_latency_ok =
+        SUCCEEDED(api_->SetValue(&CODECAPI_AVLowLatencyMode, &low_latency));
+    const bool zero_b_ok =
+        SUCCEEDED(SetUint(api_.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0));
     SetUint(api_.Get(), CODECAPI_AVEncMPVGOPSize, config_.key_frame_interval);
     HRESULT speed_hr =
         SetUint(api_.Get(), CODECAPI_AVEncCommonQualityVsSpeed, 0);
@@ -408,20 +410,21 @@ class WmfVideoEncoder::Impl {
                         UINT32(eAVEncH265VProfile_Main_420_8));
       hr = encoder_->SetOutputType(output_id_, output.Get(), 0);
     } else {
+      // High/Main allow B-frames unless the MFT explicitly accepted low-latency
+      // and zero B-picture configuration; otherwise start at Baseline so the
+      // MFT cannot reorder frames or add lookahead latency.
       const UINT32 profiles[3] = {UINT32(eAVEncH264VProfile_High),
                                   UINT32(eAVEncH264VProfile_Main),
                                   UINT32(eAVEncH264VProfile_Base)};
+      const size_t first_profile = (low_latency_ok && zero_b_ok) ? 0 : 2;
       hr = MF_E_INVALIDMEDIATYPE;
-      for (UINT32 p : profiles) {
-        output->SetUINT32(MF_MT_MPEG2_PROFILE, p);
+      for (size_t i = first_profile; i < 3; ++i) {
+        output->SetUINT32(MF_MT_MPEG2_PROFILE, profiles[i]);
         hr = encoder_->SetOutputType(output_id_, output.Get(), 0);
         if (SUCCEEDED(hr)) break;
       }
     }
     if (FAILED(hr)) return hr;
-    have_output_stream_info_ =
-        SUCCEEDED(encoder_->GetOutputStreamInfo(output_id_,
-                                                &output_stream_info_));
     hr = MFCreateMediaType(&input);
     if (FAILED(hr)) return hr;
     output->CopyAllItems(input.Get());
@@ -431,6 +434,9 @@ class WmfVideoEncoder::Impl {
     input->SetUINT32(MF_MT_DEFAULT_STRIDE, config_.init_width);
     hr = encoder_->SetInputType(input_id_, input.Get(), 0);
     if (FAILED(hr)) return hr;
+    have_output_stream_info_ =
+        SUCCEEDED(encoder_->GetOutputStreamInfo(output_id_,
+                                                &output_stream_info_));
     if (speed_hr != S_OK)
       speed_hr = SetUint(api_.Get(), CODECAPI_AVEncCommonQualityVsSpeed, 0);
     hr = SetUint(api_.Get(), CODECAPI_AVEncCommonMeanBitRate,
@@ -539,7 +545,9 @@ class WmfVideoEncoder::Impl {
       const ULONG sample_refs = slot.sample->Release();
       slot.buffer->AddRef();
       const ULONG buf_refs = slot.buffer->Release();
-      if (sample_refs == 1 && buf_refs == 1) {
+      // slot.sample and slot.buffer each hold one reference on the buffer when
+      // idle, so exclusive pool ownership requires sample_refs == 1 && buf_refs == 2.
+      if (sample_refs == 1 && buf_refs == 2) {
         const HRESULT hr = wmf::FillSampleBuffer(
             slot.sample.Get(), slot.buffer.Get(), raw.Buffer(), input_size,
             time_100ns, duration_100ns, native);
@@ -567,57 +575,78 @@ class WmfVideoEncoder::Impl {
 
   HRESULT ReadFrame(IMFSample* sample, const RawFrame& raw,
                     std::vector<EncodedFrame>& frames) {
-    HRESULT hr = wmf::ReadBytes(sample, output_bytes_);
+    ComPtr<IMFMediaBuffer> buffer;
+    HRESULT hr = sample->ConvertToContiguousBuffer(&buffer);
     if (FAILED(hr)) return hr;
-    const auto nalus =
-        wmf::AnnexBNalus(output_bytes_.data(), output_bytes_.size(), hevc_);
+    BYTE* locked_data = nullptr;
+    DWORD locked_size = 0;
+    hr = buffer->Lock(&locked_data, nullptr, &locked_size);
+    if (FAILED(hr)) return hr;
+    struct UnlockGuard {
+      IMFMediaBuffer* buf;
+      ~UnlockGuard() { buf->Unlock(); }
+    } unlock_guard{buffer.Get()};
+
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(locked_data);
+    const size_t data_size = static_cast<size_t>(locked_size);
+    const auto nalus = wmf::AnnexBNalus(data, data_size, hevc_);
     if (nalus.empty()) return MF_E_INVALID_STREAM_DATA;
     const bool key =
         std::any_of(nalus.begin(), nalus.end(),
                     [&](const auto& nalu) { return nalu.IsKeySlice(hevc_); });
-    const unsigned present = CacheHeaders(output_bytes_.data(), nalus);
+    const unsigned present = CacheHeaders(data, nalus);
     if (hevc_ && std::none_of(nalus.begin(), nalus.end(),
                               [](const auto& nalu) { return nalu.type <= 31; }))
       return S_FALSE;  // Parameter sets can precede the coded picture.
     if (force_idr_ && !key) return MF_E_INVALID_STREAM_DATA;
+
     const int count = hevc_ ? 3 : 2;
-    const uint8_t* payload_data = output_bytes_.data();
-    size_t payload_size = output_bytes_.size();
-    if (key && present != (1u << count) - 1) {
+    size_t prefix_size = 0;
+    const bool prepend_headers = key && present != (1u << count) - 1;
+    if (prepend_headers) {
       ComPtr<IMFMediaType> type;
-      UINT32 size = 0;
+      UINT32 blob_size = 0;
       if (std::any_of(parameter_sets_.begin(), parameter_sets_.begin() + count,
                       [](const auto& header) { return header.empty(); }) &&
           SUCCEEDED(encoder_->GetOutputCurrentType(output_id_, &type)) &&
-          SUCCEEDED(type->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &size))) {
-        std::vector<uint8_t> header(size);
+          SUCCEEDED(type->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &blob_size))) {
+        std::vector<uint8_t> header(blob_size);
         if (SUCCEEDED(type->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, header.data(),
-                                    size, nullptr)))
+                                    blob_size, nullptr)))
           CacheHeaders(header.data(),
-                       wmf::AnnexBNalus(header.data(), size, hevc_), present);
+                       wmf::AnnexBNalus(header.data(), blob_size, hevc_), present);
       }
-      header_prefix_.clear();
+      for (int i = 0; i < count; ++i) {
+        if (parameter_sets_[i].empty()) return MF_E_INVALID_STREAM_DATA;
+        prefix_size += parameter_sets_[i].size();
+      }
+    }
+
+    // Write headers (when needed) and locked MFT output bytes once directly
+    // into the final COW EncodedFrame, avoiding intermediate vector copies.
+    EncodedFrame frame(prefix_size + data_size, raw.Width(), raw.Height());
+    uint8_t* dst = frame.MutableBuffer();
+    if (!dst && (prefix_size + data_size) > 0) return E_OUTOFMEMORY;
+    size_t offset = 0;
+    if (prepend_headers) {
       for (int i = 0; i < count; ++i) {
         const auto& header = parameter_sets_[i];
-        if (header.empty()) return MF_E_INVALID_STREAM_DATA;
-        header_prefix_.insert(header_prefix_.end(), header.begin(), header.end());
+        std::memcpy(dst + offset, header.data(), header.size());
+        offset += header.size();
       }
-      assembled_bytes_.resize(header_prefix_.size() + output_bytes_.size());
-      std::memcpy(assembled_bytes_.data(), header_prefix_.data(),
-                  header_prefix_.size());
-      std::memcpy(assembled_bytes_.data() + header_prefix_.size(),
-                  output_bytes_.data(), output_bytes_.size());
-      payload_data = assembled_bytes_.data();
-      payload_size = assembled_bytes_.size();
     }
-    EncodedFrame frame(payload_data, payload_size, raw.Width(), raw.Height());
+    if (data_size > 0) {
+      std::memcpy(dst + offset, data, data_size);
+      offset += data_size;
+    }
+    frame.SetSize(offset);
     frame.SetEncodedWidth(raw.Width());
     frame.SetEncodedHeight(raw.Height());
     frame.SetFrameType(key ? kVideoFrameKey : kVideoFrameDelta);
     frame.SetCapturedTimestamp(raw.CapturedTimestamp());
     frame.SetEncodedTimestamp(clock_->CurrentTime());
     if (!hevc_) {
-      parser_.ParseBitstream(payload_data, payload_size);
+      parser_.ParseBitstream(frame.Buffer(), frame.Size());
       if (const auto qp = parser_.GetLastSliceQp())
         frame.SetQp(*qp, 0, 51, false);
     }
@@ -786,9 +815,6 @@ class WmfVideoEncoder::Impl {
   MFT_OUTPUT_STREAM_INFO output_stream_info_{};
   bool have_output_stream_info_ = false;
   ComPtr<IMFSample> reusable_output_sample_;
-  std::vector<uint8_t> output_bytes_;
-  std::vector<uint8_t> header_prefix_;
-  std::vector<uint8_t> assembled_bytes_;
   std::atomic<bool> refresh_pending_{false};
   int refresh_frames_remaining_ = 0;
 

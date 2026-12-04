@@ -4,6 +4,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 #include <TargetConditionals.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -208,14 +209,24 @@ class VideoToolboxEncoder::Impl {
 
   mutex callback_lock_;
   condition_variable callback_cv_;
-  unordered_map<uintptr_t, FrameCallbackContext> pending_frame_callbacks_;
-  // Tracks pending_frame_callbacks_.size() but readable without callback_lock_.
+  static constexpr size_t kCallbackSlotCount = 64;
+  static constexpr uintptr_t kCallbackSlotMask = kCallbackSlotCount - 1;
+  static constexpr unsigned kCallbackSlotBits = 6;
+  struct CallbackSlot {
+    uintptr_t token = 0;
+    bool in_use = false;
+    FrameCallbackContext context;
+  };
+  std::array<CallbackSlot, kCallbackSlotCount> callback_slots_{};
+  unordered_map<uintptr_t, FrameCallbackContext> pending_callbacks_overflow_;
+  size_t next_callback_slot_ = 0;
+  uintptr_t next_frame_callback_gen_ = 1;
+  // Tracks pending frame callbacks readable without callback_lock_.
   // Incremented when a frame callback is registered, decremented when that
   // registration is consumed (output callback, cancel, or teardown). Because
   // every registration is consumed exactly once, this never leaks regardless of
   // how the frame resolves.
   atomic<int> frames_in_flight_{0};
-  uintptr_t next_frame_callback_token_ = 1;
   size_t active_callbacks_ = 0;
   bool shutting_down_ = false;
 
@@ -651,7 +662,8 @@ int VideoToolboxEncoder::Impl::ApplyBitrateProperties(VTCompressionSessionRef se
   const bool omit_data_rate_limits =
       low_latency || DataRateLimitsDisabledFromEnv();
   if (!omit_data_rate_limits) {
-    int data_rate_bytes = static_cast<int>(std::max<int64_t>(1, int64_t{bitrate} * 3 / 16));
+    // 1.5x average bitrate over a 0.5 s window = (bitrate / 8) * 1.5 * 0.5 = bitrate * 3 / 32.
+    int data_rate_bytes = static_cast<int>(std::max<int64_t>(1, int64_t{bitrate} * 3 / 32));
     double data_rate_seconds = 0.5;
     CFNumberRef data_rate_bytes_number =
         CFNumberCreate(nullptr, kCFNumberIntType, &data_rate_bytes);
@@ -1020,13 +1032,33 @@ void* VideoToolboxEncoder::Impl::RegisterFrameCallback(
     return nullptr;
   }
 
+  uintptr_t gen = next_frame_callback_gen_++;
+  if (gen == 0) gen = next_frame_callback_gen_++;
   uintptr_t token = 0;
-  do {
-    token = next_frame_callback_token_++;
-  } while (token == 0 ||
-           pending_frame_callbacks_.find(token) !=
-               pending_frame_callbacks_.end());
-  pending_frame_callbacks_.emplace(token, std::move(context));
+  bool inserted = false;
+  for (size_t probe = 0; probe < kCallbackSlotCount; ++probe) {
+    const size_t idx = (next_callback_slot_ + probe) & kCallbackSlotMask;
+    if (!callback_slots_[idx].in_use) {
+      token = (gen << kCallbackSlotBits) | static_cast<uintptr_t>(idx);
+      if (token == 0) token = (static_cast<uintptr_t>(1) << kCallbackSlotBits) | static_cast<uintptr_t>(idx);
+      callback_slots_[idx].token = token;
+      callback_slots_[idx].in_use = true;
+      callback_slots_[idx].context = std::move(context);
+      next_callback_slot_ = (idx + 1) & kCallbackSlotMask;
+      inserted = true;
+      break;
+    }
+  }
+  if (!inserted) {
+    do {
+      token = (gen << kCallbackSlotBits) | kCallbackSlotMask;
+      ++gen;
+      next_frame_callback_gen_ = gen;
+    } while (token == 0 ||
+             pending_callbacks_overflow_.find(token) !=
+                 pending_callbacks_overflow_.end());
+    pending_callbacks_overflow_.emplace(token, std::move(context));
+  }
   frames_in_flight_.fetch_add(1, std::memory_order_acq_rel);
   return reinterpret_cast<void*>(token);
 }
@@ -1039,13 +1071,22 @@ bool VideoToolboxEncoder::Impl::TakeFrameCallback(
 
   lock_guard<mutex> guard(callback_lock_);
   const uintptr_t token = reinterpret_cast<uintptr_t>(source_frame_ref_con);
-  auto it = pending_frame_callbacks_.find(token);
-  if (it == pending_frame_callbacks_.end()) {
+  CallbackSlot& slot = callback_slots_[token & kCallbackSlotMask];
+  if (slot.in_use && slot.token == token) {
+    *context = std::move(slot.context);
+    slot.context = {};
+    slot.token = 0;
+    slot.in_use = false;
+  } else if (!pending_callbacks_overflow_.empty()) {
+    auto it = pending_callbacks_overflow_.find(token);
+    if (it == pending_callbacks_overflow_.end()) {
+      return false;
+    }
+    *context = std::move(it->second);
+    pending_callbacks_overflow_.erase(it);
+  } else {
     return false;
   }
-
-  *context = std::move(it->second);
-  pending_frame_callbacks_.erase(it);
   frames_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
   if (shutting_down_ || context->generation != session_generation_.load()) {
     return false;
@@ -1073,7 +1114,17 @@ void VideoToolboxEncoder::Impl::CancelFrameCallback(void* context) {
   }
   lock_guard<mutex> guard(callback_lock_);
   const uintptr_t token = reinterpret_cast<uintptr_t>(context);
-  if (pending_frame_callbacks_.erase(token) != 0) {
+  CallbackSlot& slot = callback_slots_[token & kCallbackSlotMask];
+  bool erased = false;
+  if (slot.in_use && slot.token == token) {
+    slot.context = {};
+    slot.token = 0;
+    slot.in_use = false;
+    erased = true;
+  } else if (!pending_callbacks_overflow_.empty()) {
+    erased = pending_callbacks_overflow_.erase(token) != 0;
+  }
+  if (erased) {
     frames_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
   }
 }
@@ -1083,8 +1134,16 @@ void VideoToolboxEncoder::Impl::CancelPendingFrameCallbacks() {
   // Frames still pending here were submitted but will never produce output:
   // the session is being torn down. Each one is a consumed in-flight
   // registration, so the count drops by however many were outstanding.
-  const size_t pending_count = pending_frame_callbacks_.size();
-  pending_frame_callbacks_.clear();
+  size_t pending_count = pending_callbacks_overflow_.size();
+  pending_callbacks_overflow_.clear();
+  for (auto& slot : callback_slots_) {
+    if (slot.in_use) {
+      ++pending_count;
+      slot.context = {};
+      slot.token = 0;
+      slot.in_use = false;
+    }
+  }
   frames_in_flight_.fetch_sub(static_cast<int>(pending_count),
                               std::memory_order_acq_rel);
 }
@@ -1368,8 +1427,7 @@ void VideoToolboxEncoder::Impl::HandleEncodedSampleBuffer(
     LOG_ERROR("VideoToolbox sample has no encoded data");
     return;
   }
-  std::vector<uint8_t> annexBData;
-  constexpr uint8_t startCode[] = {0, 0, 0, 1};
+  constexpr uint8_t startCode[4] = {0, 0, 0, 1};
 
   if (isKeyframe && hevc_ && verified_chroma_idc_.load() < 0) {
     // Hardware ground truth: parse the SPS the encoder ACTUALLY emitted. A
@@ -1421,6 +1479,7 @@ void VideoToolboxEncoder::Impl::HandleEncodedSampleBuffer(
     }
   }
 
+  size_t annexb_total_size = 0;
   if (isKeyframe) {
     for (size_t i = 0; i < set_count; ++i) {
       const uint8_t* data = nullptr;
@@ -1430,47 +1489,112 @@ void VideoToolboxEncoder::Impl::HandleEncodedSampleBuffer(
         LOG_ERROR("Failed to get VideoToolbox parameter set {}: {}", i, status);
         return;
       }
-      annexBData.insert(annexBData.end(), std::begin(startCode), std::end(startCode));
-      annexBData.insert(annexBData.end(), data, data + size);
+      annexb_total_size += sizeof(startCode) + size;
     }
   }
 
-  annexBData.reserve(annexBData.size() + totalLength);
   const size_t header_size = static_cast<size_t>(length_bytes);
+  char* contiguous_ptr = nullptr;
+  size_t contiguous_len = 0;
+  const bool is_contiguous =
+      CMBlockBufferIsRangeContiguous(dataBuffer, 0, totalLength) &&
+      CMBlockBufferGetDataPointer(dataBuffer, 0, &contiguous_len, nullptr,
+                                  &contiguous_ptr) == noErr &&
+      contiguous_ptr != nullptr && contiguous_len >= totalLength;
+  const auto* contiguous_bytes =
+      reinterpret_cast<const uint8_t*>(contiguous_ptr);
+
+  // First pass: validate NAL length fields and compute the exact Annex-B size
+  // so we allocate the final COW EncodedFrame once with zero intermediate copy.
   for (size_t offset = 0; offset < totalLength;) {
-    // A CMBlockBuffer may span several memory blocks, even within one NAL.
     uint8_t header[4];
-    if (header_size > totalLength - offset ||
-        CMBlockBufferCopyDataBytes(dataBuffer, offset, header_size, header) != noErr) {
+    if (header_size > totalLength - offset) {
       LOG_ERROR("Failed to read VideoToolbox NAL length");
       return;
     }
+    const uint8_t* hdr = nullptr;
+    if (is_contiguous) {
+      hdr = contiguous_bytes + offset;
+    } else {
+      if (CMBlockBufferCopyDataBytes(dataBuffer, offset, header_size, header) !=
+          noErr) {
+        LOG_ERROR("Failed to read VideoToolbox NAL length");
+        return;
+      }
+      hdr = header;
+    }
     size_t nal_size = 0;
-    for (size_t i = 0; i < header_size; ++i) nal_size = (nal_size << 8) | header[i];
+    for (size_t i = 0; i < header_size; ++i) nal_size = (nal_size << 8) | hdr[i];
     offset += header_size;
     if (!nal_size || nal_size > totalLength - offset) {
       LOG_ERROR("Invalid VideoToolbox NAL length: {}", nal_size);
       return;
     }
-    annexBData.insert(annexBData.end(), std::begin(startCode), std::end(startCode));
-    const size_t payload_offset = annexBData.size();
-    annexBData.resize(payload_offset + nal_size);
-    if (CMBlockBufferCopyDataBytes(dataBuffer, offset, nal_size,
-                                   annexBData.data() + payload_offset) != noErr) {
-      LOG_ERROR("Failed to read VideoToolbox NAL payload");
-      return;
-    }
+    annexb_total_size += sizeof(startCode) + nal_size;
     offset += nal_size;
   }
 
+  const CMVideoDimensions dimensions = CMVideoFormatDescriptionGetDimensions(formatDesc);
+  EncodedFrame frame(annexb_total_size,
+                     static_cast<uint32_t>(dimensions.width),
+                     static_cast<uint32_t>(dimensions.height));
+  uint8_t* write_ptr = frame.MutableBuffer();
+  if (!write_ptr && annexb_total_size > 0) {
+    LOG_ERROR("Failed to allocate VideoToolbox EncodedFrame buffer");
+    return;
+  }
+  size_t written = 0;
+  if (isKeyframe) {
+    for (size_t i = 0; i < set_count; ++i) {
+      const uint8_t* data = nullptr;
+      size_t size = 0;
+      status = get_parameter_set(formatDesc, i, &data, &size, nullptr, nullptr);
+      if (status != noErr || !data || !size) {
+        LOG_ERROR("Failed to get VideoToolbox parameter set {}: {}", i, status);
+        return;
+      }
+      std::memcpy(write_ptr + written, startCode, sizeof(startCode));
+      written += sizeof(startCode);
+      std::memcpy(write_ptr + written, data, size);
+      written += size;
+    }
+  }
+  for (size_t offset = 0; offset < totalLength;) {
+    uint8_t header[4];
+    const uint8_t* hdr = nullptr;
+    if (is_contiguous) {
+      hdr = contiguous_bytes + offset;
+    } else {
+      if (CMBlockBufferCopyDataBytes(dataBuffer, offset, header_size, header) !=
+          noErr) {
+        LOG_ERROR("Failed to read VideoToolbox NAL length");
+        return;
+      }
+      hdr = header;
+    }
+    size_t nal_size = 0;
+    for (size_t i = 0; i < header_size; ++i) nal_size = (nal_size << 8) | hdr[i];
+    offset += header_size;
+    std::memcpy(write_ptr + written, startCode, sizeof(startCode));
+    written += sizeof(startCode);
+    if (is_contiguous) {
+      std::memcpy(write_ptr + written, contiguous_bytes + offset, nal_size);
+    } else if (CMBlockBufferCopyDataBytes(dataBuffer, offset, nal_size,
+                                          write_ptr + written) != noErr) {
+      LOG_ERROR("Failed to read VideoToolbox NAL payload");
+      return;
+    }
+    written += nal_size;
+    offset += nal_size;
+  }
+  frame.SetSize(written);
+
 #ifdef SAVE_ENCODED_H264_STREAM
-  if (file_h264_) fwrite(annexBData.data(), 1, annexBData.size(), file_h264_);
+  if (file_h264_) fwrite(frame.Buffer(), 1, frame.Size(), file_h264_);
 #endif
 
-  EncodedFrame frame(annexBData.data(), annexBData.size());
   frame.SetFrameType(isKeyframe ? VideoFrameType::kVideoFrameKey
                                 : VideoFrameType::kVideoFrameDelta);
-  const CMVideoDimensions dimensions = CMVideoFormatDescriptionGetDimensions(formatDesc);
   frame.SetEncodedWidth(dimensions.width);
   frame.SetEncodedHeight(dimensions.height);
   frame.SetCapturedTimestamp(CMSampleBufferGetOutputPresentationTimeStamp(sampleBuffer).value);
@@ -1481,8 +1605,7 @@ void VideoToolboxEncoder::Impl::HandleEncodedSampleBuffer(
     const uint64_t current_generation = session_generation_.load();
     if (context.generation == current_generation &&
         context.generation == h264_parser_generation_) {
-      h264_bitstream_parser_.ParseBitstream(annexBData.data(),
-                                            annexBData.size());
+      h264_bitstream_parser_.ParseBitstream(frame.Buffer(), frame.Size());
       const std::optional<int> qp = h264_bitstream_parser_.GetLastSliceQp();
       if (qp) {
         // WebRTC's H264BitstreamParser reports the last slice's base QP, not

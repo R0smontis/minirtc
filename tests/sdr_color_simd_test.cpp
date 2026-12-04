@@ -71,7 +71,7 @@ int main() {
   // 1. Exhaustive parity test across all 256x256 chroma pairs + sampled luma
   //    for all three conversion modes and odd widths (e.g. 514 = 16*32 + 2).
   const int w = 514;
-  const int h = 256;
+  const int h = 512;
   const size_t nv12_sz = size_t(w) * h * 3 / 2;
   std::vector<uint8_t> base(nv12_sz);
   for (int row = 0; row < h; ++row) {
@@ -150,6 +150,11 @@ int main() {
   }
   std::printf("NV12Scale neutral chroma (128) max_err=%d, scratch_cap=%zu\n",
               neutral_max_err, scratch.capacity());
+  if (neutral_max_err != 0) {
+    std::fprintf(stderr, "FAIL: NV12Scale neutral chroma error=%d != 0\n",
+                 neutral_max_err);
+    return 1;
+  }
 
   auto bench_scale = [&](bool legacy) {
     auto t0 = std::chrono::steady_clock::now();

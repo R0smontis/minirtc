@@ -223,9 +223,19 @@ class VideoToolboxDecoder::Impl {
     int64_t received_us;
     std::function<void(const DecodedFrame*)> on_decoded;
   };
+  static constexpr size_t kTimestampSlotCount = 64;
+  static constexpr uintptr_t kTimestampSlotMask = kTimestampSlotCount - 1;
+  static constexpr unsigned kTimestampSlotBits = 6;
+  struct TimestampSlot {
+    uintptr_t token = 0;
+    bool in_use = false;
+    FrameTimestamps value;
+  };
   std::mutex timestamps_mutex_;
-  std::unordered_map<uintptr_t, FrameTimestamps> pending_timestamps_;
-  uintptr_t next_frame_id_ = 0;
+  std::array<TimestampSlot, kTimestampSlotCount> timestamp_slots_{};
+  std::unordered_map<uintptr_t, FrameTimestamps> pending_timestamps_overflow_;
+  size_t next_timestamp_slot_ = 0;
+  uintptr_t next_frame_gen_ = 1;
 
   // Session, format and parameter sets form one generation. RTP never waits
   // on this mutex: only the decode worker may drain or create a session.
@@ -449,12 +459,43 @@ std::optional<int> VideoToolboxDecoder::Impl::DecodeLocked(
                          is_keyframe ? kCFBooleanFalse : kCFBooleanTrue);
   }
 
-  uintptr_t frame_id;
+  uintptr_t frame_id = 0;
   {
     std::lock_guard lock(timestamps_mutex_);
-    frame_id = ++next_frame_id_;
-    pending_timestamps_[frame_id] = {frame.CapturedTimestamp(), frame.ReceivedTimestamp(),
-                                     std::move(on_decoded)};
+    uintptr_t gen = next_frame_gen_++;
+    if (gen == 0) gen = next_frame_gen_++;
+    bool inserted = false;
+    for (size_t probe = 0; probe < kTimestampSlotCount; ++probe) {
+      const size_t idx = (next_timestamp_slot_ + probe) & kTimestampSlotMask;
+      if (!timestamp_slots_[idx].in_use) {
+        frame_id = (gen << kTimestampSlotBits) | static_cast<uintptr_t>(idx);
+        if (frame_id == 0) {
+          frame_id = (static_cast<uintptr_t>(1) << kTimestampSlotBits) |
+                     static_cast<uintptr_t>(idx);
+        }
+        timestamp_slots_[idx].token = frame_id;
+        timestamp_slots_[idx].in_use = true;
+        timestamp_slots_[idx].value = {frame.CapturedTimestamp(),
+                                       frame.ReceivedTimestamp(),
+                                       std::move(on_decoded)};
+        next_timestamp_slot_ = (idx + 1) & kTimestampSlotMask;
+        inserted = true;
+        break;
+      }
+    }
+    if (!inserted) {
+      do {
+        frame_id = (gen << kTimestampSlotBits) | kTimestampSlotMask;
+        ++gen;
+        next_frame_gen_ = gen;
+      } while (frame_id == 0 ||
+               pending_timestamps_overflow_.find(frame_id) !=
+                   pending_timestamps_overflow_.end());
+      pending_timestamps_overflow_.emplace(
+          frame_id, FrameTimestamps{frame.CapturedTimestamp(),
+                                    frame.ReceivedTimestamp(),
+                                    std::move(on_decoded)});
+    }
   }
   VTDecodeInfoFlags decode_flags = 0;
   status = VTDecompressionSessionDecodeFrame(decompression_session_, sample_buffer,
@@ -462,7 +503,14 @@ std::optional<int> VideoToolboxDecoder::Impl::DecodeLocked(
                                              reinterpret_cast<void*>(frame_id), &decode_flags);
   if (status != noErr || (decode_flags & kVTDecodeInfo_FrameDropped)) {
     std::lock_guard lock(timestamps_mutex_);
-    pending_timestamps_.erase(frame_id);
+    TimestampSlot& slot = timestamp_slots_[frame_id & kTimestampSlotMask];
+    if (slot.in_use && slot.token == frame_id) {
+      slot.value = {};
+      slot.token = 0;
+      slot.in_use = false;
+    } else if (!pending_timestamps_overflow_.empty()) {
+      pending_timestamps_overflow_.erase(frame_id);
+    }
   }
   CFRelease(sample_buffer);
   if (status != noErr) {
@@ -566,7 +614,12 @@ bool VideoToolboxDecoder::Impl::ConfigureAtKeyFrame() {
   }
   {
     std::lock_guard lock(timestamps_mutex_);
-    pending_timestamps_.clear();
+    for (auto& slot : timestamp_slots_) {
+      slot.value = {};
+      slot.token = 0;
+      slot.in_use = false;
+    }
+    pending_timestamps_overflow_.clear();
   }
   if (format_desc_) {
     CFRelease(format_desc_);
@@ -658,11 +711,21 @@ void VideoToolboxDecoder::Impl::DecodeCallback(void* decompression_output_ref_co
   FrameTimestamps timestamps{};
   {
     std::lock_guard lock(impl->timestamps_mutex_);
-    const auto it =
-        impl->pending_timestamps_.find(reinterpret_cast<uintptr_t>(source_frame_ref_con));
-    if (it == impl->pending_timestamps_.end()) return;
-    timestamps = std::move(it->second);
-    impl->pending_timestamps_.erase(it);
+    const uintptr_t token = reinterpret_cast<uintptr_t>(source_frame_ref_con);
+    TimestampSlot& slot = impl->timestamp_slots_[token & kTimestampSlotMask];
+    if (slot.in_use && slot.token == token) {
+      timestamps = std::move(slot.value);
+      slot.value = {};
+      slot.token = 0;
+      slot.in_use = false;
+    } else if (!impl->pending_timestamps_overflow_.empty()) {
+      const auto it = impl->pending_timestamps_overflow_.find(token);
+      if (it == impl->pending_timestamps_overflow_.end()) return;
+      timestamps = std::move(it->second);
+      impl->pending_timestamps_overflow_.erase(it);
+    } else {
+      return;
+    }
   }
 
   if (status != noErr) {

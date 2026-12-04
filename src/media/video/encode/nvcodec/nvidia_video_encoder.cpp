@@ -421,7 +421,11 @@ int NvidiaVideoEncoder::EncodeHardware(
     if (ResetEncodeResolution(raw_frame.Width(), raw_frame.Height()) != 0) return -1;
   }
 
-  const bool key_frame = next_frame_is_key_ || seq_ % key_frame_interval_ == 0;
+  const bool desktop = initial_config_.video_content_type ==
+                       MiniRtcVideoContentType::ScreenContent;
+  const bool periodic_key_frame =
+      !desktop && key_frame_interval_ > 0 && seq_ % key_frame_interval_ == 0;
+  const bool key_frame = next_frame_is_key_ || seq_ == 0 || periodic_key_frame;
   const VideoFrameType frame_type =
       key_frame ? VideoFrameType::kVideoFrameKey : VideoFrameType::kVideoFrameDelta;
 
@@ -510,9 +514,31 @@ int NvidiaVideoEncoder::EncodeHardware(
   NV_ENC_PIC_PARAMS picture{};
   if (key_frame)
     picture.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
-  encoder_->EncodeFrame(encoded_packets_, &picture, &encoded_packet_qps_);
+  const uint32_t encode_w = static_cast<uint32_t>(encoder_->GetEncodeWidth());
+  const uint32_t encode_h = static_cast<uint32_t>(encoder_->GetEncodeHeight());
+  std::vector<EncodedFrame> encoded_frames;
+  encoded_frames.reserve(1);
+  encoder_->EncodeFrameCallback(
+      [&](const uint8_t* data, uint32_t size, uint32_t avg_qp) {
+        // Copy directly from NVENC's locked bitstream into the final COW
+        // EncodedFrame once, eliminating intermediate std::vector<uint8_t>
+        // staging and invoking downstream callbacks after unlock.
+        EncodedFrame frame(data, size, encode_w, encode_h);
+        frame.SetFrameType(frame_type);
+        frame.SetEncodedWidth(encode_w);
+        frame.SetEncodedHeight(encode_h);
+        frame.SetCapturedTimestamp(raw_frame.CapturedTimestamp());
+        frame.SetEncodedTimestamp(clock_->CurrentTime());
+        frame.SetQp(static_cast<int>(avg_qp), 0, 51, true);
+        encoded_frames.push_back(std::move(frame));
+      },
+      &picture);
   if (refresh_frames_remaining_ > 0 && --refresh_frames_remaining_ == 0) {
-    apply_rate_control(false);
+    if (!apply_rate_control(false)) {
+      // Retry restoring baseline RC on the next frame instead of remaining
+      // stuck at the crisp-refresh boost.
+      refresh_frames_remaining_ = 1;
+    }
   }
 #ifdef _WIN32
   if (directx_) directx_->Finish();
@@ -529,32 +555,17 @@ int NvidiaVideoEncoder::EncodeHardware(
   }
 #endif
 
-  if (encoded_packets_.size() < 1) {
+  if (encoded_frames.empty()) {
     return -1;
   }
 
   next_frame_is_key_ = false;
   ++seq_;
-  for (size_t packet_index = 0; packet_index < encoded_packets_.size();
-       ++packet_index) {
-    const auto& packet = encoded_packets_[packet_index];
+  for (const auto& encoded_frame : encoded_frames) {
     if (on_encoded_image) {
-      EncodedFrame encoded_frame(packet.data(), packet.size(),
-                                 encoder_->GetEncodeWidth(),
-                                 encoder_->GetEncodeHeight());
-
-      encoded_frame.SetFrameType(frame_type);
-      encoded_frame.SetEncodedWidth(encoder_->GetEncodeWidth());
-      encoded_frame.SetEncodedHeight(encoder_->GetEncodeHeight());
-      encoded_frame.SetCapturedTimestamp(raw_frame.CapturedTimestamp());
-      encoded_frame.SetEncodedTimestamp(clock_->CurrentTime());
-      if (packet_index < encoded_packet_qps_.size()) {
-        encoded_frame.SetQp(static_cast<int>(encoded_packet_qps_[packet_index]),
-                            0, 51, true);
-      }
       on_encoded_image(encoded_frame);
 #ifdef SAVE_ENCODED_H264_STREAM
-      fwrite((unsigned char*)packet.data(), 1, packet.size(), file_h264_);
+      fwrite(encoded_frame.Buffer(), 1, encoded_frame.Size(), file_h264_);
 #endif
     }
   }
@@ -622,7 +633,6 @@ int NvidiaVideoEncoder::SetTargetBitrate(int bitrate) {
   init_params.encodeConfig->rcParams.vbvBufferSize = vbv_bits;
   init_params.encodeConfig->rcParams.vbvInitialDelay = vbv_bits;
   ApplyDefaultQpBounds(init_params.encodeConfig->rcParams, false);
-  refresh_frames_remaining_ = 0;
   reconfig_params.reInitEncodeParams = init_params;
   reconfig_params.forceIDR = 0;
   try {
@@ -633,6 +643,7 @@ int NvidiaVideoEncoder::SetTargetBitrate(int bitrate) {
   }
   // Publish only after the driver accepted the new configuration.
   average_bitrate_ = target_bitrate;
+  refresh_frames_remaining_ = 0;
   return 0;
 }
 

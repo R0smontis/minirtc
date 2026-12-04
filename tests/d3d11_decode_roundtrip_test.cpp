@@ -83,13 +83,13 @@ void TestAnnexBNalus() {
               hevc_nalus.size());
 }
 
-void RunRoundtrip(VideoCodecType codec, uint32_t width, uint32_t height,
+bool RunRoundtrip(VideoCodecType codec, uint32_t width, uint32_t height,
                   bool native_output) {
   if (!D3D11VideoDecoder::IsSupported(codec)) {
     std::printf("SKIP D3D11VA %s %ux%u native=%d (unsupported)\n",
                 VideoCodecTypeName(codec), width, height,
                 native_output ? 1 : 0);
-    return;
+    return false;
   }
 
   auto clock = std::make_shared<SystemClock>();
@@ -109,7 +109,7 @@ void RunRoundtrip(VideoCodecType codec, uint32_t width, uint32_t height,
   if (encoder.Init(cfg) != 0) {
     std::printf("SKIP NVENC %s %ux%u (encoder init failed)\n",
                 VideoCodecTypeName(codec), width, height);
-    return;
+    return false;
   }
 
   D3D11VideoDecoder decoder(clock, native_output, codec);
@@ -249,16 +249,22 @@ void RunRoundtrip(VideoCodecType codec, uint32_t width, uint32_t height,
       "mean=%.3f ms p50=%.3f ms p95=%.3f ms\n",
       dec_name.c_str(), width, height, native_output ? 1 : 0, decoded_count,
       kTotalFrames, max_y_mad, mean_ms, p50_ms, p95_ms);
+  return true;
 }
 
 }  // namespace
 
 int main() {
   TestAnnexBNalus();
-  RunRoundtrip(VideoCodecType::H264, 1920, 1080, true);
-  RunRoundtrip(VideoCodecType::H264, 1920, 1080, false);
-  RunRoundtrip(VideoCodecType::H265, 1920, 1080, true);
-  RunRoundtrip(VideoCodecType::H264, 2560, 1440, true);
-  std::printf("d3d11_decode_roundtrip_test: PASS\n");
+  int ran = 0;
+  ran += RunRoundtrip(VideoCodecType::H264, 1920, 1080, true) ? 1 : 0;
+  ran += RunRoundtrip(VideoCodecType::H264, 1920, 1080, false) ? 1 : 0;
+  ran += RunRoundtrip(VideoCodecType::H265, 1920, 1080, true) ? 1 : 0;
+  ran += RunRoundtrip(VideoCodecType::H264, 2560, 1440, true) ? 1 : 0;
+  if (ran == 0) {
+    std::printf("d3d11_decode_roundtrip_test: SKIP (0/4 roundtrips ran)\n");
+    return 77;
+  }
+  std::printf("d3d11_decode_roundtrip_test: PASS (%d/4 roundtrips)\n", ran);
   return 0;
 }

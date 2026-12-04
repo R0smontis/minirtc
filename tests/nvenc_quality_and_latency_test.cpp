@@ -133,11 +133,17 @@ bool RunCodec(VideoCodecType codec, uint32_t width, uint32_t height) {
     encoder.Encode(static_frame, [](const EncodedFrame&) { return 0; });
   }
   if (encoder.SetTargetBitrate(8'000'000) != 0 ||
-      encoder.SetTargetFrameRate(120) != 0) {
-    std::fprintf(stderr, "FAIL: SetTargetBitrate/SetTargetFrameRate failed\n");
+      encoder.SetTargetFrameRate(30) != 0) {
+    std::fprintf(stderr, "FAIL: SetTargetBitrate/SetTargetFrameRate(30) failed\n");
     std::exit(1);
   }
   static_frame.SetCapturedTimestamp(2300000);
+  encoder.Encode(static_frame, [](const EncodedFrame&) { return 0; });
+  if (encoder.SetTargetFrameRate(60) != 0) {
+    std::fprintf(stderr, "FAIL: SetTargetFrameRate(60) failed\n");
+    std::exit(1);
+  }
+  static_frame.SetCapturedTimestamp(2316666);
   encoder.Encode(static_frame, [](const EncodedFrame&) { return 0; });
 
   std::sort(encode_us.begin(), encode_us.end());
