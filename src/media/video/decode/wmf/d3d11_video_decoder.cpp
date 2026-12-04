@@ -8,10 +8,11 @@
 #include <wmcodecdsp.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
-#include <map>
 
+#include "libyuv.h"
 #include "native_nv12_frame.h"
 #include "openh264/openh264_decoder.h"
 #include "wmf/wmf_utils.h"
@@ -70,6 +71,21 @@ struct FrameOutput {
   NativeVideoFrameRef native;
 };
 
+struct FrameOutputs {
+  FrameOutput first;
+  bool has_first = false;
+  std::vector<FrameOutput> extra;
+
+  void Push(FrameOutput&& item) {
+    if (!has_first) {
+      first = std::move(item);
+      has_first = true;
+    } else {
+      extra.push_back(std::move(item));
+    }
+  }
+};
+
 bool HasKeySlice(const ReceivedFrame& frame, bool hevc) {
   const auto nalus = wmf::AnnexBNalus(frame.Buffer(), frame.Size(), hevc);
   return std::any_of(nalus.begin(), nalus.end(), [hevc](const auto& nalu) {
@@ -96,10 +112,19 @@ class D3D11VideoDecoder::Impl {
   void Reset() {
     wmf::ShutdownTransform(decoder_);
     staging_.Reset();
+    staging_width_ = staging_height_ = 0;
+    reusable_output_sample_.Reset();
+    output_stream_info_ = {};
+    has_output_stream_info_ = false;
+    for (auto& slot : input_pool_) {
+      slot.sample.Reset();
+      slot.buffer.Reset();
+      slot.capacity = 0;
+    }
     manager_.Reset();
     context_.Reset();
     device_.Reset();
-    timestamps_.clear();
+    timestamp_count_ = 0;
     width_ = height_ = crop_x_ = crop_y_ = 0;
   }
 
@@ -141,6 +166,11 @@ class D3D11VideoDecoder::Impl {
           !GetNv12FrameSize(width_, height_, &size))
         return MF_E_INVALIDMEDIATYPE;
       staging_.Reset();
+      staging_width_ = staging_height_ = 0;
+      reusable_output_sample_.Reset();
+      output_stream_info_ = {};
+      has_output_stream_info_ =
+          SUCCEEDED(decoder_->GetOutputStreamInfo(0, &output_stream_info_));
       return S_OK;
     }
   }
@@ -244,18 +274,19 @@ class D3D11VideoDecoder::Impl {
         height_ > desc.Height || crop_x_ > desc.Width - width_ ||
         crop_y_ > desc.Height - height_)
       return MF_E_INVALIDMEDIATYPE;
-    D3D11_TEXTURE2D_DESC staged{};
-    if (staging_) staging_->GetDesc(&staged);
-    if (!staging_ || staged.Width != desc.Width ||
-        staged.Height != desc.Height) {
+    if (!staging_ || staging_width_ != desc.Width ||
+        staging_height_ != desc.Height) {
       staging_.Reset();
-      staged = desc;
+      staging_width_ = staging_height_ = 0;
+      D3D11_TEXTURE2D_DESC staged = desc;
       staged.MipLevels = staged.ArraySize = 1;
       staged.Usage = D3D11_USAGE_STAGING;
       staged.BindFlags = staged.MiscFlags = 0;
       staged.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
       hr = device_->CreateTexture2D(&staged, nullptr, &staging_);
       if (FAILED(hr)) return hr;
+      staging_width_ = desc.Width;
+      staging_height_ = desc.Height;
     }
     context_->CopySubresourceRegion(staging_.Get(), 0, 0, 0, 0, texture.Get(),
                                     subresource, nullptr);
@@ -285,14 +316,25 @@ class D3D11VideoDecoder::Impl {
     }
     const auto* source = static_cast<const uint8_t*>(mapped.pData);
     const size_t pitch = mapped.RowPitch;
-    for (UINT y = 0; y < height_; ++y)
-      std::memcpy(destination + static_cast<size_t>(y) * width_,
-                  source + (crop_y_ + y) * pitch + crop_x_, width_);
     const size_t pixels = static_cast<size_t>(width_) * height_;
-    for (UINT y = 0; y < height_ / 2; ++y)
-      std::memcpy(destination + pixels + static_cast<size_t>(y) * width_,
-                  source + (desc.Height + crop_y_ / 2 + y) * pitch + crop_x_,
-                  width_);
+    if (crop_x_ == 0 && pitch == width_) {
+      std::memcpy(destination, source + static_cast<size_t>(crop_y_) * pitch,
+                  pixels);
+      std::memcpy(
+          destination + pixels,
+          source + (static_cast<size_t>(desc.Height) + crop_y_ / 2) * pitch,
+          pixels / 2);
+    } else {
+      libyuv::NV12Copy(
+          source + static_cast<size_t>(crop_y_) * pitch + crop_x_,
+          static_cast<int>(pitch),
+          source +
+              (static_cast<size_t>(desc.Height) + crop_y_ / 2) * pitch +
+              crop_x_,
+          static_cast<int>(pitch), destination, static_cast<int>(width_),
+          destination + pixels, static_cast<int>(width_),
+          static_cast<int>(width_), static_cast<int>(height_));
+    }
     context_->Unmap(staging_.Get(), 0);
     // Publish the logical size exactly once, only after the full copy has
     // completed and the staging texture is unmapped. The capacity constructor
@@ -303,24 +345,92 @@ class D3D11VideoDecoder::Impl {
     LONGLONG time = 0;
     hr = sample->GetSampleTime(&time);
     if (FAILED(hr)) return hr;
-    const auto metadata = timestamps_.find(time);
-    if (metadata == timestamps_.end()) return MF_E_INVALID_TIMESTAMP;
+    size_t match = timestamp_count_;
+    for (size_t i = 0; i < timestamp_count_; ++i) {
+      if (timestamps_[i].sample_time == time) {
+        match = i;
+        break;
+      }
+    }
+    if (match == timestamp_count_) return MF_E_INVALID_TIMESTAMP;
+    const int64_t captured_us = timestamps_[match].captured_us;
+    const int64_t received_us = timestamps_[match].received_us;
+    for (size_t i = match + 1; i < timestamp_count_; ++i) {
+      timestamps_[i - 1] = timestamps_[i];
+    }
+    --timestamp_count_;
     output.frame.SetWidth(width_);
     output.frame.SetHeight(height_);
     output.frame.SetDecodedWidth(width_);
     output.frame.SetDecodedHeight(height_);
-    output.frame.SetCapturedTimestamp(metadata->second.first);
-    output.frame.SetReceivedTimestamp(metadata->second.second);
+    output.frame.SetCapturedTimestamp(captured_us);
+    output.frame.SetReceivedTimestamp(received_us);
     output.frame.SetDecodedTimestamp(clock_->CurrentTime());
-    timestamps_.erase(metadata);
     return S_OK;
   }
 
-  HRESULT ReadFrames(std::vector<FrameOutput>& output) {
+  HRESULT AcquireInputSample(const uint8_t* data, size_t size, LONGLONG time,
+                             LONGLONG duration, ComPtr<IMFSample>& out) {
+    if (!data || !size || size > std::numeric_limits<DWORD>::max())
+      return E_INVALIDARG;
+    for (auto& slot : input_pool_) {
+      if (!slot.sample) {
+        const DWORD cap = static_cast<DWORD>(std::min<size_t>(
+            std::numeric_limits<DWORD>::max(), std::max<size_t>(size, 65536)));
+        ComPtr<IMFMediaBuffer> buf;
+        HRESULT hr = MFCreateMemoryBuffer(cap, &buf);
+        if (FAILED(hr)) return hr;
+        ComPtr<IMFSample> created;
+        hr = MFCreateSample(&created);
+        if (FAILED(hr)) return hr;
+        hr = created->AddBuffer(buf.Get());
+        if (FAILED(hr)) return hr;
+        hr = wmf::FillSampleBuffer(created.Get(), buf.Get(), data, size, time,
+                                   duration);
+        if (FAILED(hr)) return hr;
+        slot.sample = created;
+        slot.buffer = buf;
+        slot.capacity = cap;
+        out = created;
+        return S_OK;
+      }
+      slot.sample->AddRef();
+      const ULONG refs = slot.sample->Release();
+      if (refs != 1) continue;
+      if (slot.capacity < size) {
+        const size_t grown = size + size / 2;
+        const DWORD cap = static_cast<DWORD>(
+            std::min<size_t>(std::numeric_limits<DWORD>::max(), grown));
+        ComPtr<IMFMediaBuffer> buf;
+        HRESULT hr = MFCreateMemoryBuffer(cap, &buf);
+        if (FAILED(hr)) return hr;
+        ComPtr<IMFSample> created;
+        hr = MFCreateSample(&created);
+        if (FAILED(hr)) return hr;
+        hr = created->AddBuffer(buf.Get());
+        if (FAILED(hr)) return hr;
+        slot.sample = created;
+        slot.buffer = buf;
+        slot.capacity = cap;
+      }
+      HRESULT hr = wmf::FillSampleBuffer(slot.sample.Get(), slot.buffer.Get(),
+                                         data, size, time, duration);
+      if (FAILED(hr)) return hr;
+      out = slot.sample;
+      return S_OK;
+    }
+    return wmf::CreateSample(data, size, time, duration, out);
+  }
+
+  HRESULT ReadFrames(FrameOutputs& output) {
     // Bound retries for malformed streams and repeated driver stream changes.
     for (unsigned i = 0; i < 64; ++i) {
       ComPtr<IMFSample> sample;
-      const HRESULT hr = wmf::ReadOutput(decoder_.Get(), 0, sample);
+      const HRESULT hr =
+          has_output_stream_info_
+              ? wmf::ReadOutput(decoder_.Get(), 0, output_stream_info_, sample,
+                                reusable_output_sample_)
+              : wmf::ReadOutput(decoder_.Get(), 0, sample);
       if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return S_OK;
       if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
         const HRESULT changed = SetOutputType();
@@ -332,19 +442,18 @@ class D3D11VideoDecoder::Impl {
       FrameOutput frame;
       const HRESULT copied = CopyFrame(sample.Get(), frame);
       if (FAILED(copied)) return copied;
-      output.push_back(std::move(frame));
+      output.Push(std::move(frame));
     }
     return E_UNEXPECTED;
   }
 
-  HRESULT DecodeHardware(const ReceivedFrame& frame,
-                         std::vector<FrameOutput>& output) {
+  HRESULT DecodeHardware(const ReceivedFrame& frame, FrameOutputs& output) {
     if (!decoder_) return MF_E_NOT_INITIALIZED;
     ComPtr<IMFSample> sample;
     const LONGLONG time = next_time_;
     next_time_ += 166667;
     HRESULT hr =
-        wmf::CreateSample(frame.Buffer(), frame.Size(), time, 166667, sample);
+        AcquireInputSample(frame.Buffer(), frame.Size(), time, 166667, sample);
     if (FAILED(hr)) return hr;
     hr = decoder_->ProcessInput(0, sample.Get(), 0);
     if (hr == MF_E_NOTACCEPTING) {
@@ -354,8 +463,10 @@ class D3D11VideoDecoder::Impl {
       hr = decoder_->ProcessInput(0, sample.Get(), 0);
     }
     if (FAILED(hr)) return hr;
-    timestamps_[time] = {frame.CapturedTimestamp(), frame.ReceivedTimestamp()};
-    if (timestamps_.size() > 64) return MF_E_NOTACCEPTING;
+    if (timestamp_count_ >= timestamps_.size()) return MF_E_NOTACCEPTING;
+    timestamps_[timestamp_count_++] = {time, frame.CapturedTimestamp(),
+                                        frame.ReceivedTimestamp()};
+    if (timestamp_count_ > 64) return MF_E_NOTACCEPTING;
     return ReadFrames(output);
   }
 
@@ -366,6 +477,17 @@ class D3D11VideoDecoder::Impl {
     fallback_.reset();
     return -1;
   }
+
+  struct PooledInputSample {
+    ComPtr<IMFSample> sample;
+    ComPtr<IMFMediaBuffer> buffer;
+    DWORD capacity = 0;
+  };
+  struct TimestampEntry {
+    LONGLONG sample_time = 0;
+    int64_t captured_us = 0;
+    int64_t received_us = 0;
+  };
 
   wmf::CodecThread worker_;
   std::shared_ptr<SystemClock> clock_;
@@ -378,10 +500,17 @@ class D3D11VideoDecoder::Impl {
   ComPtr<IMFDXGIDeviceManager> manager_;
   ComPtr<IMFTransform> decoder_;
   ComPtr<ID3D11Texture2D> staging_;
+  UINT staging_width_ = 0;
+  UINT staging_height_ = 0;
+  MFT_OUTPUT_STREAM_INFO output_stream_info_{};
+  bool has_output_stream_info_ = false;
+  ComPtr<IMFSample> reusable_output_sample_;
+  std::array<PooledInputSample, 4> input_pool_;
   SdrColor color_;
   UINT width_ = 0, height_ = 0, crop_x_ = 0, crop_y_ = 0;
   LONGLONG next_time_ = 0;
-  std::map<LONGLONG, std::pair<int64_t, int64_t>> timestamps_;
+  std::array<TimestampEntry, 65> timestamps_{};
+  size_t timestamp_count_ = 0;
   std::unique_ptr<OpenH264Decoder> fallback_;
 };
 
@@ -426,7 +555,7 @@ int D3D11VideoDecoder::Decode(
   if (!frame || !frame->Buffer() || !frame->Size() ||
       frame->Size() > static_cast<size_t>(std::numeric_limits<int>::max()))
     return -1;
-  std::vector<FrameOutput> output;
+  FrameOutputs output;
   const int result = impl_->worker_.Call([&] {
     if (!impl_->initialized_) return -1;
     if (!impl_->fallback_) {
@@ -454,12 +583,16 @@ int D3D11VideoDecoder::Decode(
           FrameOutput copy;
           copy.frame = *decoded;
           copy.native = NativeVideoFrameRef(decoded->NativeFrame());
-          output.push_back(std::move(copy));
+          output.Push(std::move(copy));
         });
   });
-  for (auto& decoded : output) {
-    decoded.frame.SetNativeFrame(decoded.native.Get());
-    if (callback) callback(&decoded.frame);
+  if (output.has_first) {
+    output.first.frame.SetNativeFrame(output.first.native.Get());
+    if (callback) callback(&output.first.frame);
+    for (auto& decoded : output.extra) {
+      decoded.frame.SetNativeFrame(decoded.native.Get());
+      if (callback) callback(&decoded.frame);
+    }
   }
   return result;
 }

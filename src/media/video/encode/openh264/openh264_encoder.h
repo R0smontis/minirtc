@@ -93,9 +93,6 @@ class OpenH264Encoder : public MediaCodec {
   bool got_output = false;
   bool is_keyframe = false;
   int temporal_ = 1;
-  uint8_t* encoded_frame_ = nullptr;
-  size_t encoded_frame_capacity_ = 0;
-  size_t encoded_frame_size_ = 0;
   // Crisp-refresh pulse state. RequestQualityRefresh() may run on the
   // capture thread while Encode() runs on the encode queue, so the pending
   // flag is atomic; the countdown below is touched only inside Encode().

@@ -121,7 +121,7 @@ int AudioEncoder::Encode(
   }
 
   // Local output buffer (thread-safe)
-  unsigned char out_data[MAX_PACKET_SIZE] = {0};
+  unsigned char out_data[MAX_PACKET_SIZE];
 
   int ret = opus_encode(opus_encoder_, encode_input, frame_size_, out_data,
                         MAX_PACKET_SIZE);

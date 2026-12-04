@@ -204,8 +204,11 @@ std::vector<Nalu> AnnexBNalus(const uint8_t* data, size_t size, bool hevc) {
     return true;
   };
   for (size_t i = 0; i + 2 < size;) {
+    const void* hit = std::memchr(data + i, 0, size - 2 - i);
+    if (!hit) break;
+    i = static_cast<size_t>(static_cast<const uint8_t*>(hit) - data);
     size_t prefix = 0;
-    if (data[i] == 0 && data[i + 1] == 0) {
+    if (data[i + 1] == 0) {
       if (data[i + 2] == 1)
         prefix = 3;
       else if (i + 3 < size && data[i + 2] == 0 && data[i + 3] == 1)

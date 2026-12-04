@@ -59,8 +59,6 @@ class OpenH264Decoder : public MediaCodec {
   uint32_t frame_height_ = 720;
 
   unsigned char* yuv420p_planes_[3] = {nullptr, nullptr, nullptr};
-  std::vector<unsigned char> yuv420p_frame_;
-  std::vector<unsigned char> nv12_frame_;
   size_t frame_size_ = 0;
 };
 }  // namespace minirtc

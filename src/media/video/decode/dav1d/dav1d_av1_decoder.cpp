@@ -1,5 +1,7 @@
 #include "dav1d_av1_decoder.h"
 
+#include <algorithm>
+#include <thread>
 #include <utility>
 
 #include "log.h"
@@ -73,18 +75,14 @@ Dav1dAv1Decoder::~Dav1dAv1Decoder() {
     file_av1_ = nullptr;
   }
 #endif
-
-  if (nv12_frame_) {
-    delete[] nv12_frame_;
-    nv12_frame_ = nullptr;
-  }
 }
 
 int Dav1dAv1Decoder::Init() {
   Dav1dSettings s;
   dav1d_default_settings(&s);
 
-  s.n_threads = std::max(2, 8);
+  const int hc = static_cast<int>(std::thread::hardware_concurrency());
+  s.n_threads = std::clamp(hc > 0 ? hc : 4, 2, 8);
   s.max_frame_delay = 1;  // For low latency decoding.
   s.all_layers = 0;       // Don't output a frame for every spatial layer.
   // Limit max frame size to avoid OOM'ing fuzzers. crbug.com/325284120.
@@ -239,37 +237,32 @@ int Dav1dAv1Decoder::Decode(
   }
 #endif
 
-  if (!nv12_frame_) {
-    nv12_frame_capacity_ = nv12_frame_size_;
-    nv12_frame_ = new unsigned char[nv12_frame_capacity_];
+  if (!decoded_frame_) {
+    decoded_frame_ = new DecodedFrame(nv12_frame_size_,
+                                      frame_width_, frame_height_);
   }
-
-  if (nv12_frame_capacity_ < nv12_frame_size_) {
-    nv12_frame_capacity_ = nv12_frame_size_;
-    delete[] nv12_frame_;
-    nv12_frame_ = new unsigned char[nv12_frame_capacity_];
+  uint8_t* dst_nv12 = decoded_frame_->EnsureWritableBuffer(nv12_frame_size_);
+  if (!dst_nv12) {
+    return -1;
   }
 
   const int conversion_result = libyuv::I420ToNV12(
       (const uint8_t *)dav1d_picture.data[0], (int)dav1d_picture.stride[0],
       (const uint8_t *)dav1d_picture.data[1], (int)dav1d_picture.stride[1],
       (const uint8_t *)dav1d_picture.data[2], (int)dav1d_picture.stride[1],
-      nv12_frame_, frame_width_, nv12_frame_ + frame_width_ * frame_height_,
+      dst_nv12, frame_width_,
+      dst_nv12 + static_cast<size_t>(frame_width_) * frame_height_,
       frame_width_, frame_width_, frame_height_);
   if (conversion_result != 0) {
+    decoded_frame_->SetSize(0);
     LOG_ERROR("dav1d I420 to NV12 conversion failed, ret {}", conversion_result);
     return -1;
   }
 
-  if (!decoded_frame_) {
-    decoded_frame_ = new DecodedFrame(nv12_frame_size_,
-                                      frame_width_, frame_height_);
-  }
-
   // A smaller frame may reuse a larger allocation after a resolution change.
   // Publish only the decoded pixels, never the allocation's stale tail.
-  color.Normalize(nv12_frame_, frame_width_, frame_height_);
-  decoded_frame_->UpdateBuffer(nv12_frame_, nv12_frame_size_);
+  color.Normalize(dst_nv12, frame_width_, frame_height_);
+  decoded_frame_->SetSize(nv12_frame_size_);
   decoded_frame_->SetWidth(frame_width_);
   decoded_frame_->SetHeight(frame_height_);
   decoded_frame_->SetDecodedWidth(frame_width_);

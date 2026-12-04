@@ -66,9 +66,10 @@ constexpr int64_t kMinTierArea =
 
 int64_t ClampI64(int64_t value, int64_t min_v, int64_t max_v);
 
-// NV12 requires even dimensions. Round to the nearest even value.
+// NV12 requires even dimensions. Round non-negative sizes to the nearest even value.
 int RoundEvenDimension(double value) {
-  return static_cast<int>(std::llround(value)) & ~1;
+  if (value <= 0.0) return 0;
+  return static_cast<int>(static_cast<int64_t>(value + 0.5)) & ~1;
 }
 
 int64_t AspectError(int w, int h, int src_w, int src_h) {
@@ -150,6 +151,7 @@ bool BuildEvenAspectResolution(int src_w, int src_h, int64_t target_area,
   // search nearby heights. For each height the width window is exact, and the
   // even width nearest the source aspect is the best fit for that height.
   const double src_ratio = static_cast<double>(src_h) / src_w;
+  const double inv_src_ratio = static_cast<double>(src_w) / src_h;
   // A repaired fit must stay within about one even step of the clamped
   // target area and within a few even pixels of the source aspect. Without
   // these bounds the search prefers any distant exactly-proportional size
@@ -166,6 +168,10 @@ bool BuildEvenAspectResolution(int src_w, int src_h, int64_t target_area,
 
   auto consider_height = [&](int candidate_h) {
     if (candidate_h < 2 || candidate_h > even_fit_h) return;
+    if (static_cast<int64_t>(candidate_h) * even_fit_w < min_area ||
+        static_cast<int64_t>(candidate_h) * 2 > max_area) {
+      return;
+    }
     const int64_t min_w = (min_area + candidate_h - 1) / candidate_h;
     const int64_t max_w = max_area / candidate_h;
     const int even_min_w =
@@ -173,7 +179,7 @@ bool BuildEvenAspectResolution(int src_w, int src_h, int64_t target_area,
     const int even_max_w =
         static_cast<int>(std::min<int64_t>(max_w, even_fit_w) & ~1);
     if (even_min_w > even_max_w) return;
-    int candidate_w = RoundEvenDimension(candidate_h / src_ratio);
+    int candidate_w = RoundEvenDimension(candidate_h * inv_src_ratio);
     candidate_w = std::clamp(candidate_w, even_min_w, even_max_w);
     const int64_t area = static_cast<int64_t>(candidate_w) * candidate_h;
     const int64_t area_delta = area > clamped_area ? area - clamped_area
@@ -300,7 +306,8 @@ float ResolutionAdapter::GetBitrateAlpha() const {
 ResolutionBitrateLimits ResolutionAdapter::ComputeBitrateLimitsForResolution(
     int w, int h, bool is_highest) const {
   const float pixels = static_cast<float>(w * h);
-  const float pow_pixels = std::pow(pixels, GetBitrateAlpha());
+  const float alpha = GetBitrateAlpha();
+  const float pow_pixels = (alpha == 1.0f) ? pixels : std::pow(pixels, alpha);
   const float bitrate_coefficient = GetBitrateCoefficient();
 
   const int min_bps = static_cast<int>(bitrate_coefficient * pow_pixels);
@@ -367,13 +374,14 @@ int ResolutionAdapter::GetResolution(int target_bitrate, int current_width,
       std::min<int64_t>(GetMaxPixelsForQuality(), source_pixels);
   const int64_t min_pixels = std::min(kMinTierArea, max_pixels);
 
+  const float alpha = GetBitrateAlpha();
+  const float ratio =
+      static_cast<float>(target_bitrate) / GetBitrateCoefficient();
   const float estimated_pixels_f =
       video_degradation_preference_ ==
               MiniRtcVideoDegradationPreference::MaintainResolution
           ? static_cast<float>(max_pixels)
-          : std::pow(
-                static_cast<float>(target_bitrate) / GetBitrateCoefficient(),
-                1.0f / GetBitrateAlpha());
+          : (alpha == 1.0f ? ratio : std::pow(ratio, 1.0f / alpha));
   const int64_t estimated_pixels = static_cast<int64_t>(std::llround(
       std::max(static_cast<float>(min_pixels),
                std::min(estimated_pixels_f, static_cast<float>(max_pixels)))));
@@ -431,30 +439,45 @@ int ResolutionAdapter::ResolutionDowngrade(const RawFrame& video_frame,
 
   const size_t scaled_resolution =
       static_cast<size_t>(target_width) * target_height * 3 / 2;
-  if (scaled_resolution > tmp_buffer_.size()) {
-    tmp_buffer_.resize(scaled_resolution);
-  }
 
   const int src_width = video_frame.Width();
   const int src_height = video_frame.Height();
   const uint8_t* y_plane = video_frame.Buffer();
   const uint8_t* uv_plane = y_plane + src_width * src_height;
 
-  uint8_t* dst_y = tmp_buffer_.data();
-  uint8_t* dst_uv = dst_y + target_width * target_height;
+  const bool in_place = (&scaled_frame == &video_frame);
+  uint8_t* dst_y = nullptr;
+  if (in_place) {
+    if (scaled_resolution > tmp_buffer_.size()) {
+      tmp_buffer_.resize(scaled_resolution);
+    }
+    dst_y = tmp_buffer_.data();
+  } else {
+    dst_y = scaled_frame.EnsureWritableBuffer(scaled_resolution);
+    if (!dst_y) {
+      return -1;
+    }
+  }
+  uint8_t* dst_uv = dst_y + static_cast<size_t>(target_width) * target_height;
 
   const int result = ScaleNv12ViaI420(
       y_plane, src_width, uv_plane, src_width, src_width, src_height, dst_y,
       target_width, dst_uv, target_width, target_width, target_height,
       ScaleFilterForContent(video_content_type_), &scale_scratch_buffer_);
   if (result != 0) {
+    if (!in_place) {
+      scaled_frame.SetSize(0);
+    }
     return result;
   }
 
-  scaled_frame.UpdateBuffer(tmp_buffer_.data(), scaled_resolution);
+  if (in_place) {
+    scaled_frame.UpdateBuffer(tmp_buffer_.data(), scaled_resolution);
+  } else {
+    scaled_frame.SetSize(scaled_resolution);
+  }
   scaled_frame.SetWidth(target_width);
   scaled_frame.SetHeight(target_height);
-  scaled_frame.SetSize(scaled_resolution);
 
   return 0;
 }

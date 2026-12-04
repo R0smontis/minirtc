@@ -814,6 +814,22 @@ if is_os("windows") then
         add_syslinks("d3d11", "dxgi", "mfplat", "mf", "mfuuid", "ole32",
             "oleaut32", "strmiids")
     target_end()
+
+    target("d3d11_decode_roundtrip_test")
+        set_kind("binary")
+        set_default(false)
+        add_deps("media", "frame", "common", "log")
+        add_files("tests/d3d11_decode_roundtrip_test.cpp")
+        add_includedirs("src", "src/api", "src/log", "src/frame", "src/common",
+            "src/media", "src/media/nvcodec", "src/media/wmf",
+            "src/media/video/encode", "src/media/video/encode/nvcodec",
+            "src/media/video/decode", "src/media/video/decode/wmf",
+            "thirdparty/nvcodec/interface")
+        add_packages("spdlog", "openh264", "libyuv", "svt-av1", "dav1d",
+            "libopus")
+        add_syslinks("d3d11", "dxgi", "mfplat", "mf", "mfuuid", "ole32",
+            "oleaut32", "strmiids")
+    target_end()
 end
 
 target("svt_av1_roundtrip_test")

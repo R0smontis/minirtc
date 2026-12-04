@@ -40,8 +40,6 @@ class Dav1dAv1Decoder : public MediaCodec {
   std::shared_ptr<NativeNv12FramePool> native_frame_pool_;
 #endif
   DecodedFrame* decoded_frame_ = nullptr;
-  unsigned char* nv12_frame_ = 0;
-  size_t nv12_frame_capacity_ = 0;
   size_t nv12_frame_size_ = 0;
 
   uint32_t frame_width_ = 0;

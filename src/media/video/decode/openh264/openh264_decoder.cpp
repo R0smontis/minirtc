@@ -157,10 +157,6 @@ int OpenH264Decoder::Decode(
     frame_width_ = sDstBufInfo.UsrData.sSystemBuffer.iWidth;
     frame_height_ = sDstBufInfo.UsrData.sSystemBuffer.iHeight;
     frame_size_ = (size_t)frame_width_ * (size_t)frame_height_ * 3 / 2;
-    if (!native_video_output_) {
-      yuv420p_frame_.resize(frame_size_);
-      nv12_frame_.resize(frame_size_);
-    }
 
     if (on_receive_decoded_frame) {
       int stride_y = sDstBufInfo.UsrData.sSystemBuffer.iStride[0];
@@ -213,25 +209,28 @@ int OpenH264Decoder::Decode(
       }
 #endif
 
-      libyuv::I420Copy(
+      if (!decoded_frame_) {
+        decoded_frame_ =
+            new DecodedFrame(frame_size_, frame_width_, frame_height_);
+      }
+      uint8_t* dst_nv12 = decoded_frame_->EnsureWritableBuffer(frame_size_);
+      if (!dst_nv12) {
+        return -1;
+      }
+      const int conversion_result = libyuv::I420ToNV12(
           yuv420p_planes_[0], stride_y, yuv420p_planes_[1], stride_u,
-          yuv420p_planes_[2], stride_v, yuv420p_frame_.data(), frame_width_,
-          yuv420p_frame_.data() + frame_width_ * frame_height_,
-          frame_width_ / 2,
-          yuv420p_frame_.data() + frame_width_ * frame_height_ * 5 / 4,
-          frame_width_ / 2, frame_width_, frame_height_);
+          yuv420p_planes_[2], stride_v, dst_nv12, frame_width_,
+          dst_nv12 + static_cast<size_t>(frame_width_) * frame_height_,
+          frame_width_, frame_width_, frame_height_);
+      if (conversion_result != 0) {
+        decoded_frame_->SetSize(0);
+        LOG_ERROR("OpenH264 I420 to NV12 conversion failed, ret {}",
+                  conversion_result);
+        return -1;
+      }
 
-      libyuv::I420ToNV12(
-          yuv420p_frame_.data(), frame_width_,
-          yuv420p_frame_.data() + frame_width_ * frame_height_,
-          frame_width_ / 2,
-          yuv420p_frame_.data() + frame_width_ * frame_height_ * 5 / 4,
-          frame_width_ / 2, nv12_frame_.data(), frame_width_,
-          nv12_frame_.data() + frame_width_ * frame_height_, frame_width_,
-          frame_width_, frame_height_);
-
-      color_parser_.Color().Normalize(nv12_frame_.data(), frame_width_, frame_height_);
-      decoded_frame_->UpdateBuffer(nv12_frame_.data(), frame_size_);
+      color_parser_.Color().Normalize(dst_nv12, frame_width_, frame_height_);
+      decoded_frame_->SetSize(frame_size_);
       decoded_frame_->SetWidth(frame_width_);
       decoded_frame_->SetHeight(frame_height_);
       decoded_frame_->SetDecodedWidth(frame_width_);
