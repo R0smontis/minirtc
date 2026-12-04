@@ -89,6 +89,27 @@ public:
            UpgradeFrameRate(configured_frame_rate, balanced);
   }
 
+  static int CaptureLimitedTolerance(int capture_frame_rate) {
+    // Absorb 1-2 in-flight frames across window boundaries while scaling with
+    // capture rate (5%, matching kEncodeQueueDropThresholdPercent) at high FPS.
+    return std::max(2, capture_frame_rate / 20);
+  }
+
+  static int EffectiveUpgradeFrameRate(int configured_frame_rate,
+                                       bool capture_ready,
+                                       int capture_frame_rate,
+                                       bool balanced = false) {
+    const int nominal = UpgradeFrameRate(configured_frame_rate, balanced);
+    if (!capture_ready || capture_frame_rate < kMinimumPacerAdmissionSamples ||
+        capture_frame_rate >= configured_frame_rate) {
+      return nominal;
+    }
+    const int capture_bar =
+        std::max(1, std::min((capture_frame_rate * 11) / 12,
+                             capture_frame_rate - 2));
+    return std::min(nominal, capture_bar);
+  }
+
   static size_t CountLowFrameRateWindows(
       int configured_frame_rate,
       const std::array<int, kLowFrameRateWindowCount>& frame_rates,
@@ -107,6 +128,25 @@ public:
     return low_window_count;
   }
 
+  static size_t CountEncoderLimitedLowFrameRateWindows(
+      int configured_frame_rate,
+      const std::array<int, kLowFrameRateWindowCount>& frame_rates,
+      const std::array<bool, kLowFrameRateWindowCount>& capture_limited_windows,
+      size_t valid_window_count, bool balanced = false) {
+    const size_t count =
+        valid_window_count < frame_rates.size() ? valid_window_count
+                                                 : frame_rates.size();
+    const int minimum_frame_rate =
+        MinimumFrameRate(configured_frame_rate, balanced);
+    size_t low_window_count = 0;
+    for (size_t i = 0; i < count; ++i) {
+      if (!capture_limited_windows[i] && frame_rates[i] < minimum_frame_rate) {
+        ++low_window_count;
+      }
+    }
+    return low_window_count;
+  }
+
   static bool IsEncodedFrameRatePersistentlyLow(
       int configured_frame_rate,
       const std::array<int, kLowFrameRateWindowCount>& frame_rates,
@@ -117,19 +157,40 @@ public:
                                     balanced) >= kLowFrameRateRequiredWindows;
   }
 
+  static bool IsEncodedFrameRatePersistentlyLow(
+      int configured_frame_rate,
+      const std::array<int, kLowFrameRateWindowCount>& frame_rates,
+      const std::array<bool, kLowFrameRateWindowCount>& capture_limited_windows,
+      size_t valid_window_count, bool balanced = false) {
+    if (valid_window_count < kLowFrameRateWindowCount) return false;
+    const size_t latest =
+        (valid_window_count < frame_rates.size() ? valid_window_count
+                                                 : frame_rates.size()) -
+        1;
+    const int minimum_frame_rate =
+        MinimumFrameRate(configured_frame_rate, balanced);
+    // Once the latest window is either capture-limited or already back at or
+    // above the floor, older low windows must not trigger a stale downgrade.
+    if (capture_limited_windows[latest] ||
+        frame_rates[latest] >= minimum_frame_rate) {
+      return false;
+    }
+    return CountEncoderLimitedLowFrameRateWindows(
+               configured_frame_rate, frame_rates, capture_limited_windows,
+               valid_window_count, balanced) >= kLowFrameRateRequiredWindows;
+  }
+
   static bool IsCaptureLimited(int configured_frame_rate,
                                bool admission_metrics_ready,
                                int capture_frame_rate, int encoded_frame_rate,
                                bool balanced = false) {
-    // The independently sampled one-second windows can differ by 1-2 frames.
-    // If encoding keeps up with a slow source, reducing encoded dimensions
-    // cannot create the missing input frames.
-    constexpr int kFrameRateMeasurementTolerance = 2;
+    // If encoding keeps up with a source slower than the downgrade floor,
+    // reducing encoded dimensions cannot create the missing input frames.
+    const int tolerance = CaptureLimitedTolerance(capture_frame_rate);
     return admission_metrics_ready && capture_frame_rate > 0 &&
            capture_frame_rate <
                MinimumFrameRate(configured_frame_rate, balanced) &&
-           encoded_frame_rate + kFrameRateMeasurementTolerance >=
-               capture_frame_rate;
+           encoded_frame_rate + tolerance >= capture_frame_rate;
   }
 
   static bool ShouldDowngradeForFrameHealth(

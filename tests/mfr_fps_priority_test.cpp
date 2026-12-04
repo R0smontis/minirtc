@@ -21,11 +21,13 @@
 //   * only Balanced/MaintainResolution may proactively spend frame rate to
 //     buy bandwidth-supported pixels.
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
+#include <vector>
 
 #include "video_adaptation_policy.h"
-
+#include "video_frame_cadence.h"
 namespace {
 
 using minirtc::VideoAdaptationPolicy;
@@ -168,6 +170,154 @@ void TestProactiveTradeIsPixelPriorityOnly() {
   }
 }
 
+void TestCaptureLimited120FpsDoesNotDowngrade() {
+  // Live Windows RTX 3060 + 120 fps MaintainFrameRate regression:
+  // A GPU-bound game oscillating between 69 and 103 fps under a 120 fps tier
+  // (floor 90, upgrade bar 110) must not trigger spurious spatial downgrades
+  // when encoding keeps up with capture.
+  Expect(VideoAdaptationPolicy::IsCaptureLimited(120, true, 89, 86, false),
+         "86 encoded vs 89 capture at 120 fps tier is within 5% tolerance");
+  Expect(!VideoAdaptationPolicy::IsCaptureLimited(120, true, 89, 70, false),
+         "70 encoded vs 89 capture is a real encoder shortfall");
+  Expect(!VideoAdaptationPolicy::IsCaptureLimited(120, true, 102, 101, false),
+         "102 capture is above the 90 fps floor, not capture-limited");
+
+  // Two capture-limited low windows followed by recovery to 101/102 fps must
+  // not trigger a stale downgrade once capture rises above the floor.
+  const std::array<int, 3> recovered_rates = {75, 86, 101};
+  const std::array<bool, 3> capture_limited_first_two = {true, true, false};
+  Expect(!VideoAdaptationPolicy::IsEncodedFrameRatePersistentlyLow(
+             120, recovered_rates, capture_limited_first_two, 3, false),
+         "capture-limited windows + recovered latest window must not fire");
+
+  // Even if earlier windows were not capture-limited, a latest window already
+  // back above the floor must not fire a stale downgrade.
+  const std::array<bool, 3> none_capture_limited = {false, false, false};
+  Expect(!VideoAdaptationPolicy::IsEncodedFrameRatePersistentlyLow(
+             120, recovered_rates, none_capture_limited, 3, false),
+         "recovered latest window suppresses stale downgrade");
+
+  // Real encoder stall (120 fps capture, encoder struggling at 75/92/74 fps)
+  // must still fire persistently low.
+  const std::array<int, 3> real_stall = {75, 92, 74};
+  Expect(VideoAdaptationPolicy::IsEncodedFrameRatePersistentlyLow(
+             120, real_stall, none_capture_limited, 3, false),
+         "real encoder stall with low latest window still downgrades");
+
+  // Capture-limited healthy source (95 fps under 120 fps cap) can satisfy
+  // EffectiveUpgradeFrameRate without lowering the bar on full-rate or idle
+  // sources.
+  Expect(VideoAdaptationPolicy::EffectiveUpgradeFrameRate(120, true, 95, false) ==
+             87,
+         "95 fps capture sets proportional 87 fps upgrade bar");
+  Expect(
+      VideoAdaptationPolicy::EffectiveUpgradeFrameRate(120, true, 120, false) ==
+          110,
+      "full-rate 120 fps capture keeps nominal 110 fps upgrade bar");
+  Expect(VideoAdaptationPolicy::EffectiveUpgradeFrameRate(120, true, 10, false) ==
+             110,
+         "near-idle capture below 15 fps never relaxes upgrade bar");
+  Expect(VideoAdaptationPolicy::EffectiveUpgradeFrameRate(120, true, 24, false) ==
+             22,
+         "low active capture above 15 fps stays reachable");
+}
+
+void TestVideoFrameCadenceSubharmonicAndPause() {
+  using minirtc::VideoFrameCadence;
+  constexpr double kVsync144Us = 1000000.0 / 144.0;
+
+  auto measure_pattern = [&](const std::vector<int>& vsync_steps,
+                             int target_fps, double duration_s) {
+    VideoFrameCadence cadence;
+    int accepted = 0;
+    double t = 0.0;
+    size_t idx = 0;
+    while (t < duration_s * 1e6) {
+      if (cadence.Accept(static_cast<int64_t>(t), target_fps)) ++accepted;
+      t += vsync_steps[idx % vsync_steps.size()] * kVsync144Us;
+      ++idx;
+    }
+    return accepted / duration_s;
+  };
+
+  // 96 Hz quantized on a 144 Hz display ([1, 2] vsyncs = 6.94 ms, 13.89 ms)
+  // previously locked at 48.0 fps under a 60 fps cap.
+  const double fps_96_to_60 = measure_pattern({1, 2}, 60, 20.0);
+  Expect(fps_96_to_60 >= 59.5 && fps_96_to_60 <= 60.5,
+         "96 Hz (1,2@144) -> 60 fps must deliver ~60 fps, not 48 fps");
+
+  // 72 Hz ([2] vsyncs = 13.89 ms) and 64 Hz ([2,2,2,3]) must deliver ~60 fps.
+  const double fps_72_to_60 = measure_pattern({2}, 60, 20.0);
+  Expect(fps_72_to_60 >= 59.5 && fps_72_to_60 <= 60.5,
+         "72 Hz (2@144) -> 60 fps must deliver ~60 fps");
+  const double fps_64_to_60 = measure_pattern({2, 2, 2, 3}, 60, 20.0);
+  Expect(fps_64_to_60 >= 59.5 && fps_64_to_60 <= 60.5,
+         "64 Hz (2,2,2,3@144) -> 60 fps must deliver ~60 fps");
+
+  // 57.6 Hz ([2, 3] vsyncs = 13.89 ms, 20.83 ms) is below 60 fps and must
+  // admit every frame without dropping to 28.8 fps.
+  const double fps_57_to_60 = measure_pattern({2, 3}, 60, 20.0);
+  Expect(fps_57_to_60 >= 57.0,
+         "57.6 Hz (2,3@144) -> 60 fps must pass through all frames");
+
+  // 144 Hz -> 120 fps previously dropped to ~115.2 fps.
+  const double fps_144_to_120 = measure_pattern({1}, 120, 20.0);
+  Expect(fps_144_to_120 >= 119.5 && fps_144_to_120 <= 120.5,
+         "144 Hz -> 120 fps must deliver ~120 fps");
+
+  // 120 Hz -> 60 fps must keep exact 16.67 ms cadence.
+  {
+    VideoFrameCadence cadence;
+    int64_t last = -1;
+    int accepted = 0;
+    for (int i = 0; i < 240; ++i) {
+      const int64_t now = static_cast<int64_t>(i * (1000000.0 / 120.0));
+      if (cadence.Accept(now, 60)) {
+        if (last >= 0) {
+          const int64_t gap = now - last;
+          Expect(gap >= 16000 && gap <= 17000,
+                 "120 Hz -> 60 fps keeps steady 16.67 ms spacing");
+        }
+        last = now;
+        ++accepted;
+      }
+    }
+    Expect(accepted == 120, "120 Hz -> 60 fps accepts exactly half");
+  }
+
+  // Pause of 500 ms followed by 1000 Hz burst must never emit a catch-up burst.
+  {
+    VideoFrameCadence cadence;
+    for (int i = 0; i < 144; ++i) {
+      cadence.Accept(static_cast<int64_t>(i * kVsync144Us), 60);
+    }
+    std::vector<int64_t> post_pause;
+    for (int i = 0; i < 2000; ++i) {
+      const int64_t now = 1500000 + static_cast<int64_t>(i) * 1000;
+      if (cadence.Accept(now, 60)) post_pause.push_back(now);
+    }
+    size_t max_in_1s = 0;
+    size_t left = 0;
+    for (size_t right = 0; right < post_pause.size(); ++right) {
+      while (post_pause[left] <= post_pause[right] - 1000000) ++left;
+      if (right - left + 1 > max_in_1s) max_in_1s = right - left + 1;
+    }
+    Expect(max_in_1s <= 61,
+           "post-pause 1000 Hz input must not exceed 61 frames in any 1 s window");
+  }
+
+  // Dynamic FPS cap switch (60 -> 120) and non-monotonic timestamp must recover
+  // cleanly without stalling.
+  {
+    VideoFrameCadence cadence;
+    Expect(cadence.Accept(1000000, 60), "initial accept");
+    Expect(cadence.Accept(1008500, 120),
+           "stepping cap 60 -> 120 admits at 8.5 ms");
+    Expect(cadence.Accept(500000, 60),
+           "non-monotonic timestamp re-anchors cleanly");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -176,9 +326,11 @@ int main() {
   TestProbeBlocksStepUp();
   TestCapStepCannotRescueAProbe();
   TestProactiveTradeIsPixelPriorityOnly();
+  TestCaptureLimited120FpsDoesNotDowngrade();
+  TestVideoFrameCadenceSubharmonicAndPause();
   if (g_failures == 0) {
     std::fprintf(stderr,
-                 "PASS: frame-rate-priority cap/probe interaction tests\n");
+                 "PASS: frame-rate-priority cap/probe, capture-limited & cadence tests\n");
     return 0;
   }
   std::fprintf(stderr, "FAILURES: %d\n", g_failures);

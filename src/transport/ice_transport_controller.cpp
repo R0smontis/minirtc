@@ -1986,6 +1986,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   bool encoded_frame_rate_window_updated = false;
   if (context->encoded_frame_rate_window_started_ms == 0) {
     context->encoded_frame_rate_window_started_ms = now_ms;
+    context->encoded_frame_rate_window_capture_start = capture_input_total;
     // This frame is the interval boundary; count subsequent arrivals only.
     context->encoded_frame_rate_window_frame_count = 0;
   } else {
@@ -1998,23 +1999,49 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
                1000 +
            frame_rate_window_ms / 2) /
           frame_rate_window_ms);
+      // Sample capture input over the exact same window as encoded output so
+      // variable-rate sources do not create phantom capture-vs-encode gaps
+      // between asynchronous 500 ms and 1000 ms windows.
+      const uint64_t window_capture_samples =
+          capture_input_total >= context->encoded_frame_rate_window_capture_start
+              ? capture_input_total -
+                    context->encoded_frame_rate_window_capture_start
+              : 0;
+      context->measured_window_capture_frame_rate = static_cast<int>(
+          (window_capture_samples * 1000 + frame_rate_window_ms / 2) /
+          frame_rate_window_ms);
+      const bool window_capture_limited =
+          VideoAdaptationPolicy::IsCaptureLimited(
+              effective_fps_cap, true,
+              context->measured_window_capture_frame_rate,
+              context->measured_encoded_frame_rate, balanced);
       context->encoded_frame_rate_ready = true;
       if (context->encoded_frame_rate_valid_window_count <
           context->encoded_frame_rate_windows.size()) {
-        context->encoded_frame_rate_windows
-            [context->encoded_frame_rate_valid_window_count++] =
-                context->measured_encoded_frame_rate;
+        const size_t idx = context->encoded_frame_rate_valid_window_count++;
+        context->encoded_frame_rate_windows[idx] =
+            context->measured_encoded_frame_rate;
+        context->encoded_frame_rate_window_capture_limited[idx] =
+            window_capture_limited;
       } else {
         for (size_t i = 1; i < context->encoded_frame_rate_windows.size();
              ++i) {
           context->encoded_frame_rate_windows[i - 1] =
               context->encoded_frame_rate_windows[i];
+          context->encoded_frame_rate_window_capture_limited[i - 1] =
+              context->encoded_frame_rate_window_capture_limited[i];
         }
         context->encoded_frame_rate_windows.back() =
             context->measured_encoded_frame_rate;
+        context->encoded_frame_rate_window_capture_limited.back() =
+            window_capture_limited;
       }
       encoded_frame_rate_window_updated = true;
-      if (context->measured_encoded_frame_rate >= minimum_upgrade_frame_rate) {
+      const int window_upgrade_frame_rate =
+          VideoAdaptationPolicy::EffectiveUpgradeFrameRate(
+              effective_fps_cap, true,
+              context->measured_window_capture_frame_rate, balanced);
+      if (context->measured_encoded_frame_rate >= window_upgrade_frame_rate) {
         if (context->encoded_frame_rate_healthy_since_ms == 0) {
           context->encoded_frame_rate_healthy_since_ms = now_ms;
         }
@@ -2022,6 +2049,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         context->encoded_frame_rate_healthy_since_ms = 0;
       }
       context->encoded_frame_rate_window_started_ms = now_ms;
+      context->encoded_frame_rate_window_capture_start = capture_input_total;
       context->encoded_frame_rate_window_frame_count = 0;
     }
   }
@@ -2041,6 +2069,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       !zero_hz_idle &&
       VideoAdaptationPolicy::IsEncodedFrameRatePersistentlyLow(
           effective_fps_cap, context->encoded_frame_rate_windows,
+          context->encoded_frame_rate_window_capture_limited,
           context->encoded_frame_rate_valid_window_count, balanced);
   const auto frame_health = VideoAdaptationPolicy::EvaluateFrameHealth(
       effective_fps_cap, encoded_frame_rate_persistently_low,
@@ -2049,11 +2078,16 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       context->frame_admission_capture_samples,
       context->frame_admission_pacer_rejected_samples,
       context->frame_admission_encode_queue_dropped_samples, balanced);
+  const bool capture_limited_metrics_ready =
+      context->encoded_frame_rate_ready || context->frame_admission_metrics_ready;
+  const int capture_limited_fps =
+      context->encoded_frame_rate_ready
+          ? context->measured_window_capture_frame_rate
+          : context->measured_capture_input_frame_rate;
   const bool capture_limited =
       !zero_hz_idle &&
       VideoAdaptationPolicy::IsCaptureLimited(
-          effective_fps_cap, context->frame_admission_metrics_ready,
-          context->measured_capture_input_frame_rate,
+          effective_fps_cap, capture_limited_metrics_ready, capture_limited_fps,
           context->measured_encoded_frame_rate, balanced);
   const bool startup_critical_encode_backlog_candidate =
       queue_delay_ms >= kCriticalQueueDelayMs &&
@@ -2382,10 +2416,17 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
         balanced_screen_content &&
         probe_capture_samples <
             VideoAdaptationPolicy::kMinimumPacerAdmissionSamples;
+    const int probe_capture_frame_rate =
+        VideoAdaptationPolicy::ProbeMeasuredFrameRate(
+            static_cast<int64_t>(probe_capture_samples), probe_duration_ms);
+    const int probe_required_frame_rate =
+        VideoAdaptationPolicy::EffectiveUpgradeFrameRate(
+            effective_fps_cap, probe_capture_samples >= 8,
+            probe_capture_frame_rate, balanced);
     const bool probe_frame_rate_too_low =
         VideoAdaptationPolicy::IsProbeFrameRateConclusivelyLow(
             probe_duration_ms, insufficient_capture, probe_frame_rate,
-            minimum_upgrade_frame_rate);
+            probe_required_frame_rate);
     const bool probe_qp_too_high =
         probe_duration_ms >= kUpgradeProbeMinDurationMs &&
         context->normalized_qp_ewma >= 0.0f &&
@@ -2413,7 +2454,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
               : (probe_backlogged
                      ? "encode_backlog"
                      : (probe_frame_rate_too_low ? "low_frame_rate" : "high_qp")),
-          probe_frame_rate, minimum_upgrade_frame_rate,
+          probe_frame_rate, probe_required_frame_rate,
           context->average_encode_queue_delay_ms,
           context->p95_encode_queue_delay_ms,
           context->last_encoder_quality_stats.qp, failed_width, failed_height,
@@ -2530,7 +2571,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
           "duration_ms={} samples={}",
           channel_name, context->resolution_upgrade_probe_target_width,
           context->resolution_upgrade_probe_target_height, probe_frame_rate,
-          minimum_upgrade_frame_rate, context->last_encoder_quality_stats.qp,
+          probe_required_frame_rate, context->last_encoder_quality_stats.qp,
           context->average_encode_queue_delay_ms,
           context->p95_encode_queue_delay_ms, probe_duration_ms,
           context->resolution_upgrade_probe_sample_count);
@@ -2543,6 +2584,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       // capacity the ceiling remembered has returned. Reset the re-probe
       // ladder so a later regression starts again from the shortest backoff.
       if (context->encoder_throughput_ceiling.BaseArea() > 0 &&
+          probe_frame_rate >= minimum_upgrade_frame_rate &&
           static_cast<int64_t>(context->resolution_upgrade_probe_target_width) *
                   context->resolution_upgrade_probe_target_height >=
               context->encoder_throughput_ceiling.BaseArea()) {
@@ -2769,8 +2811,15 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     // initial recovery where the bandwidth confirmation is fresh. Steady-state
     // probes keep the full sustained-healthy requirement.
     const bool need_healthy_age = !initial_fast_recovery;
+    const int effective_upgrade_frame_rate =
+        (context->encoded_frame_rate_ready &&
+         !sustained_high_encode_queue_drop && !sustained_high_pacer_rejection)
+            ? VideoAdaptationPolicy::EffectiveUpgradeFrameRate(
+                  effective_fps_cap, true,
+                  context->measured_window_capture_frame_rate, balanced)
+            : minimum_upgrade_frame_rate;
     if (!context->encoded_frame_rate_ready ||
-        context->measured_encoded_frame_rate < minimum_upgrade_frame_rate ||
+        context->measured_encoded_frame_rate < effective_upgrade_frame_rate ||
         context->encoded_frame_rate_healthy_since_ms == 0 ||
         (need_healthy_age &&
          now_ms - context->encoded_frame_rate_healthy_since_ms <

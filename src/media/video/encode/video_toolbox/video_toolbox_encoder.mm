@@ -1290,9 +1290,11 @@ std::string VideoToolboxEncoder::Impl::DumpSessionConfiguration() const {
                              "constant_bitrate"));
 #endif
 #if TARGET_OS_OSX && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-  append(ReadSessionProperty(session,
-                             kVTCompressionPropertyKey_SpatialAdaptiveQPLevel,
-                             "spatial_aq"));
+  if (@available(macOS 15.0, *)) {
+    append(ReadSessionProperty(session,
+                               kVTCompressionPropertyKey_SpatialAdaptiveQPLevel,
+                               "spatial_aq"));
+  }
 #endif
   append("low_latency_rc=" +
          std::string(low_latency_active_ ? "requested" : "not_requested"));

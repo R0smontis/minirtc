@@ -788,7 +788,7 @@ target("mfr_fps_priority_test")
     set_kind("binary")
     set_default(false)
     add_files("tests/mfr_fps_priority_test.cpp")
-    add_includedirs("src", "src/api", "src/media/resolution_adapter")
+    add_includedirs("src", "src/api", "src/media/resolution_adapter", "src/transport")
 
 -- SIMD parity and benchmark for SdrColor::Normalize + direct NV12Scale.
 -- `xmake b sdr_color_simd_test && xmake r sdr_color_simd_test`.

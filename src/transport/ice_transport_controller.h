@@ -399,11 +399,14 @@ class IceTransportController
     // a transient overload cannot pin the session at half resolution forever.
     EncoderThroughputCeiling encoder_throughput_ceiling;
     int64_t encoded_frame_rate_window_started_ms = 0;
+    uint64_t encoded_frame_rate_window_capture_start = 0;
     int encoded_frame_rate_window_frame_count = 0;
     int measured_encoded_frame_rate = 0;
+    int measured_window_capture_frame_rate = 0;
     bool encoded_frame_rate_ready = false;
     int64_t encoded_frame_rate_healthy_since_ms = 0;
     std::array<int, 3> encoded_frame_rate_windows{};
+    std::array<bool, 3> encoded_frame_rate_window_capture_limited{};
     size_t encoded_frame_rate_valid_window_count = 0;
     std::atomic<uint64_t> capture_input_frame_total{0};
     std::atomic<uint64_t> pacer_rejected_frame_total{0};
@@ -650,11 +653,15 @@ class IceTransportController
       encoder_input_cadence.Reset();
       applied_input_frame_rate = 0;
       encoded_frame_rate_window_started_ms = 0;
+      encoded_frame_rate_window_capture_start =
+          capture_input_frame_total.load(std::memory_order_acquire);
       encoded_frame_rate_window_frame_count = 0;
       measured_encoded_frame_rate = 0;
+      measured_window_capture_frame_rate = 0;
       encoded_frame_rate_ready = false;
       encoded_frame_rate_healthy_since_ms = 0;
       encoded_frame_rate_windows.fill(0);
+      encoded_frame_rate_window_capture_limited.fill(false);
       encoded_frame_rate_valid_window_count = 0;
       ResetFrameAdmissionTracking();
     }
