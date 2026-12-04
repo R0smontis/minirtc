@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -29,8 +30,7 @@ class TaskQueueLockFree {
   TaskQueueLockFree(std::string task_name, bool log_enabled = false,
                     size_t numThreads = 1)
       : task_name_(std::move(task_name)),
-        log_enabled_(log_enabled),
-        stop_flag_(false) {
+        log_enabled_(log_enabled) {
     workers_.reserve(numThreads);
     for (size_t i = 0; i < numThreads; ++i) {
       workers_.emplace_back([this]() { this->WorkerThread(); });
@@ -40,31 +40,48 @@ class TaskQueueLockFree {
   ~TaskQueueLockFree() { Stop(); }
 
   void PostTask(AnyInvocable<void()> task) {
-    if (!task || stop_flag_.load(std::memory_order_acquire)) {
+    if (!task) {
+      return;
+    }
+
+    // Claim an active-producer slot before reading the stop bit so Stop()
+    // cannot finish joining workers while an enqueue is still in flight.
+    const uint64_t prev_state =
+        state_.fetch_add(1, std::memory_order_acq_rel);
+    if (prev_state & kStopBit) {
+      ReleaseProducer();
       return;
     }
 
     TaskItem item;
     item.enqueue_time = std::chrono::steady_clock::now();
     item.task = std::move(task);
-    task_queue_.enqueue(std::move(item));
-    pending_tasks_.fetch_add(1, std::memory_order_release);
-    std::atomic_thread_fence(std::memory_order_seq_cst);
 
-    if (waiting_workers_.load(std::memory_order_relaxed) > 0) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      cond_var_.notify_one();
-    }
-  }
-
-  void Stop() {
-    bool expected = false;
-    if (!stop_flag_.compare_exchange_strong(expected, true,
-                                            std::memory_order_acq_rel)) {
+    // Increment pending_tasks_ before enqueue() so a consumer can never
+    // observe a dequeued task before its count is accounted for.
+    pending_tasks_.fetch_add(1, std::memory_order_acq_rel);
+    const bool enqueued = task_queue_.enqueue(std::move(item));
+    if (!enqueued) {
+      pending_tasks_.fetch_sub(1, std::memory_order_acq_rel);
+      LOG_ERROR("[TaskQueue: {}] Failed to enqueue task", task_name_);
+      ReleaseProducer();
       return;
     }
 
-    {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (waiting_workers_.load(std::memory_order_acquire) > 0) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      cond_var_.notify_one();
+    }
+
+    ReleaseProducer();
+  }
+
+  void Stop() {
+    std::lock_guard<std::mutex> stop_lock(stop_mutex_);
+    const uint64_t prev_state =
+        state_.fetch_or(kStopBit, std::memory_order_acq_rel);
+    if ((prev_state & kStopBit) == 0) {
       std::lock_guard<std::mutex> lock(mutex_);
       cond_var_.notify_all();
     }
@@ -98,6 +115,17 @@ class TaskQueueLockFree {
   }
 
  private:
+  static constexpr uint64_t kStopBit = uint64_t{1} << 63;
+
+  void ReleaseProducer() {
+    const uint64_t after =
+        state_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (after == kStopBit) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      cond_var_.notify_all();
+    }
+  }
+
   struct TaskItem {
     std::chrono::steady_clock::time_point enqueue_time;
     AnyInvocable<void()> task;
@@ -107,9 +135,8 @@ class TaskQueueLockFree {
     TaskItem item;
     while (true) {
       while (task_queue_.try_dequeue(item)) {
-        // A successful dequeue must always reduce the pending count.
+        // A successful dequeue always matches an earlier pending_tasks_++.
         pending_tasks_.fetch_sub(1, std::memory_order_acq_rel);
-
         if (!item.task) {
           LOG_ERROR("[TaskQueue: {}] Dequeued empty task", task_name_);
           continue;
@@ -162,16 +189,21 @@ class TaskQueueLockFree {
           }
         }
       }
+      if (pending_tasks_.load(std::memory_order_acquire) > 0) {
+        // A producer incremented pending_tasks_ and is finishing enqueue().
+        std::this_thread::yield();
+        continue;
+      }
 
       std::unique_lock<std::mutex> lock(mutex_);
       waiting_workers_.fetch_add(1, std::memory_order_seq_cst);
       cond_var_.wait(lock, [this] {
-        return stop_flag_.load(std::memory_order_acquire) ||
+        return state_.load(std::memory_order_acquire) == kStopBit ||
                pending_tasks_.load(std::memory_order_acquire) > 0;
       });
       waiting_workers_.fetch_sub(1, std::memory_order_relaxed);
 
-      if (stop_flag_.load(std::memory_order_acquire) &&
+      if (state_.load(std::memory_order_acquire) == kStopBit &&
           pending_tasks_.load(std::memory_order_acquire) == 0) {
         break;
       }
@@ -182,15 +214,15 @@ class TaskQueueLockFree {
   std::string task_name_;
   bool log_enabled_;
 
-  std::atomic<bool> stop_flag_{false};
+  std::atomic<uint64_t> state_{0};
   std::atomic<int> pending_tasks_{0};
   std::atomic<int> waiting_workers_{0};
   moodycamel::ConcurrentQueue<TaskItem> task_queue_;
   std::vector<std::thread> workers_;
 
+  std::mutex stop_mutex_;
   std::mutex mutex_;
   std::condition_variable cond_var_;
-
   inline static thread_local long long tls_current_delay_ms_ = 0;
   std::atomic<long long> last_delay_ms_{0};
   std::atomic<long long> max_delay_ms_{0};

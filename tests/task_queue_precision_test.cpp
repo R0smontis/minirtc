@@ -80,10 +80,13 @@ class HintThread final : public ThreadBase {
       target_count_ = n;
     }
     Start();
-    std::unique_lock<std::mutex> lk(mtx_);
-    cv_.wait_for(lk, std::chrono::seconds(5),
-                 [&] { return timestamps_.size() >= n; });
+    {
+      std::unique_lock<std::mutex> lk(mtx_);
+      cv_.wait_for(lk, std::chrono::seconds(5),
+                   [&] { return timestamps_.size() >= n; });
+    }
     Stop();
+    std::lock_guard<std::mutex> lk(mtx_);
     return timestamps_;
   }
 
@@ -190,6 +193,122 @@ int main() {
     const double secs = std::chrono::duration<double>(t1 - t0).count();
     std::printf("TaskQueueLockFree 4P1C %d tasks: %.1f ms (%.2f M tasks/s)\n",
                 kTotal, secs * 1000.0, (kTotal / 1e6) / secs);
+  }
+
+  // Regression: delayed tasks must not be starved by a continuous immediate
+  // PostTask flood.
+  {
+    TaskQueue tq("starvation_test");
+    std::atomic<bool> stop_flood{false};
+    std::atomic<bool> delayed_fired{false};
+    std::mutex mtx;
+    std::condition_variable cv;
+
+    std::thread flood([&] {
+      while (!stop_flood.load(std::memory_order_relaxed)) {
+        tq.PostTask([] {});
+        std::this_thread::yield();
+      }
+    });
+
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!tq.PostDelayedHighPrecisionTask(
+            [&] {
+              delayed_fired.store(true, std::memory_order_release);
+              std::lock_guard<std::mutex> lk(mtx);
+              cv.notify_one();
+            },
+            std::chrono::milliseconds(20))) {
+      stop_flood.store(true, std::memory_order_relaxed);
+      flood.join();
+      std::fprintf(stderr, "FAIL: starvation delayed post returned false\n");
+      return 1;
+    }
+    {
+      std::unique_lock<std::mutex> lk(mtx);
+      const bool ok = cv.wait_for(lk, std::chrono::seconds(2), [&] {
+        return delayed_fired.load(std::memory_order_acquire);
+      });
+      stop_flood.store(true, std::memory_order_relaxed);
+      if (!ok) {
+        flood.join();
+        std::fprintf(stderr, "FAIL: delayed task starved under immediate flood\n");
+        return 1;
+      }
+    }
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    flood.join();
+    std::printf("TaskQueue delayed non-starvation under flood: %.2f ms\n",
+                elapsed_ms);
+  }
+
+  // Regression: concurrent PostTask + Stop on TaskQueueLockFree must execute
+  // every accepted task without losing wakeups or driving PendingTasks < 0.
+  {
+    for (int iter = 0; iter < 50; ++iter) {
+      auto lf = std::make_unique<TaskQueueLockFree>("stop_race_test", false, 1);
+      std::atomic<int> executed{0};
+      std::atomic<int> destroyed_unrun{0};
+      std::atomic<bool> negative_pending{false};
+      struct Guard {
+        std::atomic<int>* executed_ptr;
+        std::atomic<int>* destroyed_unrun_ptr;
+        bool ran = false;
+        Guard(std::atomic<int>* e, std::atomic<int>* d)
+            : executed_ptr(e), destroyed_unrun_ptr(d) {}
+        Guard(Guard&& o) noexcept
+            : executed_ptr(o.executed_ptr),
+              destroyed_unrun_ptr(o.destroyed_unrun_ptr),
+              ran(o.ran) {
+          o.destroyed_unrun_ptr = nullptr;
+        }
+        Guard(const Guard&) = delete;
+        ~Guard() {
+          if (destroyed_unrun_ptr && !ran) {
+            destroyed_unrun_ptr->fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      };
+      std::vector<std::thread> producers;
+      for (int p = 0; p < 4; ++p) {
+        producers.emplace_back([&] {
+          for (int i = 0; i < 200; ++i) {
+            Guard g(&executed, &destroyed_unrun);
+            lf->PostTask([g = std::move(g), &lf, &negative_pending]() mutable {
+              g.ran = true;
+              g.executed_ptr->fetch_add(1, std::memory_order_relaxed);
+              if (lf->PendingTasks() < 0) {
+                negative_pending.store(true, std::memory_order_relaxed);
+              }
+            });
+          }
+        });
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(100));
+      lf->Stop();
+      for (auto& t : producers) t.join();
+      const int pending_after_stop = lf->PendingTasks();
+      const int unrun_before_destroy =
+          destroyed_unrun.load(std::memory_order_acquire);
+      lf.reset();
+      const int orphaned_in_queue =
+          destroyed_unrun.load(std::memory_order_acquire) - unrun_before_destroy;
+      if (negative_pending.load() || pending_after_stop != 0 ||
+          orphaned_in_queue != 0 ||
+          executed.load() + unrun_before_destroy != 800) {
+        std::fprintf(stderr,
+                     "FAIL: LockFree stop race iter=%d executed=%d rejected=%d "
+                     "orphaned=%d pending=%d neg=%d\n",
+                     iter, executed.load(), unrun_before_destroy,
+                     orphaned_in_queue, pending_after_stop,
+                     negative_pending.load() ? 1 : 0);
+        return 1;
+      }
+    }
+    std::printf("TaskQueueLockFree concurrent PostTask+Stop (50 iters): PASS\n");
   }
 
   std::printf("task_queue_precision_test: PASS\n");

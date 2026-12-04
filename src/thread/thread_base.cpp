@@ -13,6 +13,9 @@
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
+#elif defined(__APPLE__)
+#include <sys/event.h>
+#include <unistd.h>
 #endif
 
 namespace minirtc {
@@ -30,6 +33,16 @@ ThreadBase::ThreadBase()
   if (!timer_) {
     timer_ = CreateWaitableTimerW(nullptr, FALSE, nullptr);
   }
+#elif defined(__APPLE__)
+  kq_ = kqueue();
+  if (kq_ >= 0) {
+    struct kevent reg {};
+    EV_SET(&reg, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+    if (kevent(kq_, &reg, 1, nullptr, 0, nullptr) < 0) {
+      close(kq_);
+      kq_ = -1;
+    }
+  }
 #endif
 }
 
@@ -38,6 +51,11 @@ ThreadBase::~ThreadBase() {
 #ifdef _WIN32
   if (timer_) CloseHandle(static_cast<HANDLE>(timer_));
   if (wake_event_) CloseHandle(static_cast<HANDLE>(wake_event_));
+#elif defined(__APPLE__)
+  if (kq_ >= 0) {
+    close(kq_);
+    kq_ = -1;
+  }
 #endif
 }
 
@@ -61,6 +79,14 @@ void ThreadBase::Stop() {
       return;
     }
     running_ = false;
+#ifdef __APPLE__
+    if (kq_ >= 0 && kq_sleeping_) {
+      kq_sleeping_ = false;
+      struct kevent ev {};
+      EV_SET(&ev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+      kevent(kq_, &ev, 1, nullptr, 0, nullptr);
+    }
+#endif
   }
 
 #ifdef _WIN32
@@ -95,6 +121,14 @@ void ThreadBase::RequestProcess() {
   {
     std::lock_guard<std::mutex> lock(cv_mtx_);
     process_requested_ = true;
+#ifdef __APPLE__
+    if (kq_ >= 0 && kq_sleeping_) {
+      kq_sleeping_ = false;
+      struct kevent ev {};
+      EV_SET(&ev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+      kevent(kq_, &ev, 1, nullptr, 0, nullptr);
+    }
+#endif
   }
 #ifdef _WIN32
   if (wake_event_) SetEvent(static_cast<HANDLE>(wake_event_));
@@ -129,6 +163,20 @@ void ThreadBase::Run() {
           }
           lock.lock();
         }
+      } else
+#elif defined(__APPLE__)
+      if (kq_ >= 0) {
+        kq_sleeping_ = true;
+        const intptr_t timeout_us =
+            static_cast<intptr_t>(wait.count()) * 1000;
+        lock.unlock();
+        struct kevent change {};
+        EV_SET(&change, 2, EVFILT_TIMER, EV_ADD | EV_ENABLE | EV_ONESHOT,
+               NOTE_USECONDS | NOTE_CRITICAL, timeout_us, nullptr);
+        struct kevent events[2];
+        kevent(kq_, &change, 1, events, 2, nullptr);
+        lock.lock();
+        kq_sleeping_ = false;
       } else
 #endif
       {

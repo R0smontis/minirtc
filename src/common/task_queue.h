@@ -36,6 +36,9 @@
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
+#elif defined(__APPLE__)
+#include <sys/event.h>
+#include <unistd.h>
 #endif
 
 #include "any_invocable.h"
@@ -60,32 +63,38 @@ class TaskQueue {
 
   bool PostTask(AnyInvocable<void()> task) {
     if (!task) return false;
-#ifdef _WIN32
-    HANDLE to_wake = nullptr;
-#else
-    bool notify = false;
-#endif
+    bool notify_cv = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (stop_) return false;
       immediateQueue_.push_back(std::move(task));
+      bool woke_event = false;
 #ifdef _WIN32
       for (WorkerWaitState* w : worker_wait_states_) {
-        if (w->sleeping) {
+        if (w->sleeping && w->wake_event) {
           w->sleeping = false;
-          to_wake = w->wake_event;
+          // Signal while holding mutex_ so ~WaitStateGuard cannot CloseHandle
+          // the event concurrently.
+          SetEvent(w->wake_event);
+          woke_event = true;
           break;
         }
       }
-#else
-      notify = (waiting_workers_ > 0);
+#elif defined(__APPLE__)
+      for (WorkerWaitState* w : worker_wait_states_) {
+        if (w->sleeping && w->kq >= 0) {
+          w->sleeping = false;
+          WakeKqueue(w->kq);
+          woke_event = true;
+          break;
+        }
+      }
 #endif
+      if (!woke_event && waiting_workers_ > 0) {
+        notify_cv = true;
+      }
     }
-#ifdef _WIN32
-    if (to_wake) SetEvent(to_wake);
-#else
-    if (notify) cond_var_.notify_one();
-#endif
+    if (notify_cv) cond_var_.notify_one();
     return true;
   }
 
@@ -115,48 +124,48 @@ class TaskQueue {
   void ClearTasks() {
     decltype(immediateQueue_) cleared_immediate;
     decltype(taskQueue_) cleared_tasks;
-#ifdef _WIN32
-    std::vector<HANDLE> to_wake;
-#endif
+    bool notify_cv = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       immediateQueue_.swap(cleared_immediate);
       taskQueue_.swap(cleared_tasks);
 #ifdef _WIN32
       for (WorkerWaitState* w : worker_wait_states_) {
-        if (w->sleeping) {
+        if (w->sleeping && w->wake_event) {
           w->sleeping = false;
-          to_wake.push_back(w->wake_event);
+          SetEvent(w->wake_event);
+        }
+      }
+#elif defined(__APPLE__)
+      for (WorkerWaitState* w : worker_wait_states_) {
+        if (w->sleeping && w->kq >= 0) {
+          w->sleeping = false;
+          WakeKqueue(w->kq);
         }
       }
 #endif
+      notify_cv = (waiting_workers_ > 0);
     }
-#ifdef _WIN32
-    for (HANDLE ev : to_wake) SetEvent(ev);
-#else
-    cond_var_.notify_all();
-#endif
+    if (notify_cv) cond_var_.notify_all();
   }
 
   void Stop() {
-#ifdef _WIN32
-    std::vector<HANDLE> to_wake;
-#endif
     {
       std::lock_guard<std::mutex> lock(mutex_);
       stop_ = true;
 #ifdef _WIN32
       for (WorkerWaitState* w : worker_wait_states_) {
         w->sleeping = false;
-        to_wake.push_back(w->wake_event);
+        if (w->wake_event) SetEvent(w->wake_event);
+      }
+#elif defined(__APPLE__)
+      for (WorkerWaitState* w : worker_wait_states_) {
+        w->sleeping = false;
+        if (w->kq >= 0) WakeKqueue(w->kq);
       }
 #endif
     }
-#ifdef _WIN32
-    for (HANDLE ev : to_wake) SetEvent(ev);
-#else
     cond_var_.notify_all();
-#endif
     for (std::thread& worker : workers_) {
       if (worker.joinable()) {
         worker.join();
@@ -173,17 +182,26 @@ class TaskQueue {
     bool sleeping = false;
     std::chrono::steady_clock::time_point wake_deadline{};
   };
+#elif defined(__APPLE__)
+  struct WorkerWaitState {
+    int kq = -1;
+    bool sleeping = false;
+    std::chrono::steady_clock::time_point wake_deadline{};
+  };
+
+  static void WakeKqueue(int kq) {
+    if (kq < 0) return;
+    struct kevent ev {};
+    EV_SET(&ev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+    kevent(kq, &ev, 1, nullptr, 0, nullptr);
+  }
 #endif
 
   bool PostDelayedTaskAt(
       AnyInvocable<void()> task,
       std::chrono::steady_clock::time_point execute_time) {
     if (!task) return false;
-#ifdef _WIN32
-    HANDLE to_wake = nullptr;
-#else
-    bool notify = false;
-#endif
+    bool notify_cv = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (stop_) {
@@ -192,25 +210,33 @@ class TaskQueue {
       const bool earlier =
           taskQueue_.empty() || execute_time < taskQueue_.top().execute_time;
       taskQueue_.emplace(execute_time, next_sequence_id_++, std::move(task));
-#ifdef _WIN32
       if (earlier) {
+        bool woke_event = false;
+#ifdef _WIN32
         for (WorkerWaitState* w : worker_wait_states_) {
-          if (w->sleeping && execute_time < w->wake_deadline) {
+          if (w->sleeping && w->wake_event && execute_time < w->wake_deadline) {
             w->sleeping = false;
-            to_wake = w->wake_event;
+            SetEvent(w->wake_event);
+            woke_event = true;
             break;
           }
         }
+#elif defined(__APPLE__)
+        for (WorkerWaitState* w : worker_wait_states_) {
+          if (w->sleeping && w->kq >= 0 && execute_time < w->wake_deadline) {
+            w->sleeping = false;
+            WakeKqueue(w->kq);
+            woke_event = true;
+            break;
+          }
+        }
+#endif
+        if (!woke_event && waiting_workers_ > 0) {
+          notify_cv = true;
+        }
       }
-#else
-      if (earlier && waiting_workers_ > 0) notify = true;
-#endif
     }
-#ifdef _WIN32
-    if (to_wake) SetEvent(to_wake);
-#else
-    if (notify) cond_var_.notify_one();
-#endif
+    if (notify_cv) cond_var_.notify_one();
     return true;
   }
 
@@ -278,6 +304,40 @@ class TaskQueue {
         if (state->wake_event) CloseHandle(state->wake_event);
       }
     } wait_guard(this, &wait_state);
+#elif defined(__APPLE__)
+    WorkerWaitState wait_state{};
+    wait_state.kq = kqueue();
+    if (wait_state.kq >= 0) {
+      struct kevent reg {};
+      EV_SET(&reg, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+      if (kevent(wait_state.kq, &reg, 1, nullptr, 0, nullptr) < 0) {
+        close(wait_state.kq);
+        wait_state.kq = -1;
+      }
+    }
+    bool kq_timer_armed = false;
+    struct WaitStateGuard {
+      TaskQueue* self;
+      WorkerWaitState* state;
+      WaitStateGuard(TaskQueue* s, WorkerWaitState* st) : self(s), state(st) {
+        std::lock_guard<std::mutex> lock(self->mutex_);
+        self->worker_wait_states_.push_back(state);
+      }
+      ~WaitStateGuard() {
+        {
+          std::lock_guard<std::mutex> lock(self->mutex_);
+          auto& vec = self->worker_wait_states_;
+          for (size_t i = 0; i < vec.size(); ++i) {
+            if (vec[i] == state) {
+              vec[i] = vec.back();
+              vec.pop_back();
+              break;
+            }
+          }
+        }
+        if (state->kq >= 0) close(state->kq);
+      }
+    } wait_guard(this, &wait_state);
 #endif
 
     while (true) {
@@ -288,11 +348,6 @@ class TaskQueue {
       {
         std::unique_lock<std::mutex> lock(mutex_);
         while (true) {
-          if (!immediateQueue_.empty()) {
-            next_task = std::move(immediateQueue_.front());
-            immediateQueue_.pop_front();
-            break;
-          }
           if (!taskQueue_.empty()) {
             const auto& top = taskQueue_.top();
             const auto execute_time = top.execute_time;
@@ -302,6 +357,11 @@ class TaskQueue {
               next_task = std::move(const_cast<TaskItem&>(top).task);
               taskQueue_.pop();
               from_delayed = true;
+              break;
+            }
+            if (!immediateQueue_.empty()) {
+              next_task = std::move(immediateQueue_.front());
+              immediateQueue_.pop_front();
               break;
             }
             if (stop_) return;
@@ -315,8 +375,6 @@ class TaskQueue {
                 lock.unlock();
                 std::this_thread::yield();
                 lock.lock();
-                if (!immediateQueue_.empty()) continue;
-                if (stop_ && taskQueue_.empty()) return;
                 continue;
               }
               wait_state.sleeping = true;
@@ -332,8 +390,34 @@ class TaskQueue {
                                    FALSE)) {
                 WaitForMultipleObjects(2, handles, FALSE, INFINITE);
               } else {
-                WaitForSingleObject(wait_state.wake_event,
-                                    static_cast<DWORD>((remaining_us + 999) / 1000));
+                WaitForSingleObject(
+                    wait_state.wake_event,
+                    static_cast<DWORD>((remaining_us + 999) / 1000));
+              }
+              lock.lock();
+              wait_state.sleeping = false;
+              continue;
+            }
+#elif defined(__APPLE__)
+            if (wait_state.kq >= 0) {
+              wait_state.sleeping = true;
+              wait_state.wake_deadline = execute_time;
+              lock.unlock();
+              struct kevent change {};
+              const intptr_t timeout_us =
+                  static_cast<intptr_t>(std::max<int64_t>(1, remaining_us));
+              EV_SET(&change, 2, EVFILT_TIMER, EV_ADD | EV_ENABLE | EV_ONESHOT,
+                     NOTE_USECONDS | NOTE_CRITICAL, timeout_us, nullptr);
+              kq_timer_armed = true;
+              struct kevent events[2];
+              const int nev =
+                  kevent(wait_state.kq, &change, 1, events, 2, nullptr);
+              if (nev > 0) {
+                for (int i = 0; i < nev; ++i) {
+                  if (events[i].filter == EVFILT_TIMER) {
+                    kq_timer_armed = false;
+                  }
+                }
               }
               lock.lock();
               wait_state.sleeping = false;
@@ -347,6 +431,12 @@ class TaskQueue {
             continue;
           }
 
+          if (!immediateQueue_.empty()) {
+            next_task = std::move(immediateQueue_.front());
+            immediateQueue_.pop_front();
+            break;
+          }
+
           if (stop_) return;
 #ifdef _WIN32
           if (wait_state.wake_event) {
@@ -356,6 +446,24 @@ class TaskQueue {
             ResetEvent(wait_state.wake_event);
             lock.unlock();
             WaitForSingleObject(wait_state.wake_event, INFINITE);
+            lock.lock();
+            wait_state.sleeping = false;
+            continue;
+          }
+#elif defined(__APPLE__)
+          if (wait_state.kq >= 0) {
+            wait_state.sleeping = true;
+            wait_state.wake_deadline =
+                std::chrono::steady_clock::time_point::max();
+            lock.unlock();
+            if (kq_timer_armed) {
+              struct kevent del {};
+              EV_SET(&del, 2, EVFILT_TIMER, EV_DELETE, 0, 0, nullptr);
+              kevent(wait_state.kq, &del, 1, nullptr, 0, nullptr);
+              kq_timer_armed = false;
+            }
+            struct kevent events[2];
+            kevent(wait_state.kq, nullptr, 0, events, 2, nullptr);
             lock.lock();
             wait_state.sleeping = false;
             continue;
@@ -404,7 +512,7 @@ class TaskQueue {
   std::mutex mutex_;
   std::condition_variable cond_var_;
   int waiting_workers_ = 0;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
   std::vector<WorkerWaitState*> worker_wait_states_;
 #endif
   bool stop_;

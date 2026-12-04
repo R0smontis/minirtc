@@ -60,6 +60,9 @@ class ThreadBase {
 #ifdef _WIN32
   void* wake_event_ = nullptr;
   void* timer_ = nullptr;
+#elif defined(__APPLE__)
+  int kq_ = -1;
+  bool kq_sleeping_ = false;
 #endif
 };
 }  // namespace minirtc
