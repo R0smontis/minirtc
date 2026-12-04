@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -41,9 +42,17 @@ void* operator new(std::size_t size, std::align_val_t align) {
   if (g_count_allocs) {
     ++g_alloc_count;
   }
-  const std::size_t a = static_cast<std::size_t>(align);
+  const std::size_t a =
+      std::max(static_cast<std::size_t>(align), sizeof(void*));
   const std::size_t sz = ((size ? size : 1) + a - 1) & ~(a - 1);
+#ifdef _WIN32
   void* p = _aligned_malloc(sz, a);
+#else
+  void* p = nullptr;
+  if (posix_memalign(&p, a, sz) != 0) {
+    p = nullptr;
+  }
+#endif
   if (!p) throw std::bad_alloc();
   return p;
 }
@@ -51,10 +60,18 @@ void* operator new(std::size_t size, std::align_val_t align) {
 void operator delete(void* ptr) noexcept { std::free(ptr); }
 void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
 void operator delete(void* ptr, std::align_val_t) noexcept {
+#ifdef _WIN32
   _aligned_free(ptr);
+#else
+  std::free(ptr);
+#endif
 }
 void operator delete(void* ptr, std::size_t, std::align_val_t) noexcept {
+#ifdef _WIN32
   _aligned_free(ptr);
+#else
+  std::free(ptr);
+#endif
 }
 
 namespace {
@@ -312,6 +329,52 @@ void TestTransportFeedbackAdapterBench() {
                  static_cast<long long>(adapter.GetOutstandingData().bytes()));
     std::exit(1);
   }
+
+  // Regression: expiring a >60s old entry must not erase a newer mapping with
+  // the same wrapped 16-bit RTP sequence number.
+  {
+    webrtc::TransportFeedbackAdapter wrap_adapter;
+    constexpr uint32_t kWrapSsrc = 0x55667788u;
+    constexpr uint16_t kWrappedSeq = 42;
+    auto add_and_send = [&](int64_t ts_seq, uint16_t rtp_s, int64_t time_ms) {
+      webrtc::RtpPacketToSend p(1000);
+      p.SetSsrc(kWrapSsrc);
+      p.SetSequenceNumber(rtp_s);
+      p.set_packet_type(webrtc::RtpPacketMediaType::kVideo);
+      p.set_transport_sequence_number(ts_seq);
+      wrap_adapter.AddPacket(p, webrtc::PacedPacketInfo(), 16,
+                             webrtc::Timestamp::Millis(time_ms));
+      rtc::SentPacket sent;
+      sent.packet_id = static_cast<int>(ts_seq & 0xFFFF);
+      sent.send_time_ms = time_ms;
+      sent.info.included_in_feedback = true;
+      sent.info.included_in_allocation = true;
+      sent.info.packet_size_bytes = 1016;
+      wrap_adapter.ProcessSentPacket(sent);
+    };
+
+    add_and_send(1, kWrappedSeq, 1000);
+    add_and_send(2, kWrappedSeq, 31000);
+    // Expires ts_seq=1 (>60s old at t=62000ms); must keep ts_seq=2 mapping.
+    add_and_send(3, static_cast<uint16_t>(kWrappedSeq + 1), 62000);
+
+    std::vector<webrtc::rtcp::CongestionControlFeedback::PacketInfo> infos(1);
+    infos[0].ssrc = kWrapSsrc;
+    infos[0].sequence_number = kWrappedSeq;
+    infos[0].arrival_time_offset = webrtc::TimeDelta::Millis(4);
+    infos[0].ecn = webrtc::EcnMarking::kEct0;
+    webrtc::rtcp::CongestionControlFeedback fb(std::move(infos),
+                                               start_compact_ntp);
+    auto parsed = wrap_adapter.ProcessCongestionControlFeedback(
+        fb, webrtc::Timestamp::Millis(62010));
+    if (!parsed || parsed->packet_feedbacks.size() != 1 ||
+        parsed->packet_feedbacks[0].sent_packet.sequence_number != 2) {
+      std::fprintf(stderr,
+                   "FAIL: expired old entry clobbered wrapped RTP seq mapping\n");
+      std::exit(1);
+    }
+  }
+
   const double us_per_pkt =
       std::chrono::duration<double, std::micro>(t1 - t0).count() /
       static_cast<double>(total_feedback_pkts);
@@ -351,12 +414,12 @@ void TestCongestionControlFeedbackTrackerBench() {
 
     std::vector<webrtc::rtcp::CongestionControlFeedback::PacketInfo> fb;
     t.AddPacketsToFeedback(webrtc::Timestamp::Millis(110), fb);
-    // Expect seq 10, 11(lost), 12(offset=5ms per tracker's min-offset rule, ECN-CE).
+    // Expect seq 10, 11(lost), 12(offset=8ms for first arrival 102ms at fb 110ms, ECN-CE).
     if (fb.size() != 3 || fb[0].sequence_number != 10 ||
         fb[1].sequence_number != 11 ||
         fb[1].arrival_time_offset.IsFinite() ||
         fb[2].sequence_number != 12 ||
-        fb[2].arrival_time_offset != webrtc::TimeDelta::Millis(5) ||
+        fb[2].arrival_time_offset != webrtc::TimeDelta::Millis(8) ||
         fb[2].ecn != webrtc::EcnMarking::kCe) {
       std::fprintf(stderr,
                    "FAIL: CongestionControlFeedbackTracker duplicate/CE/loss "
@@ -368,6 +431,66 @@ void TestCongestionControlFeedbackTrackerBench() {
                        ? static_cast<long long>(fb[2].arrival_time_offset.ms())
                        : -1LL,
                    fb.size() > 2 ? static_cast<int>(fb[2].ecn) : -1);
+      std::exit(1);
+    }
+
+    // Regression: late packet >16384 behind head must not overwrite newer
+    // ring slots or revoke already-acked packets in overlapping feedback.
+    webrtc::CongestionControlFeedbackTracker ring_t;
+    std::vector<webrtc::rtcp::CongestionControlFeedback::PacketInfo> ring_fb;
+    for (int i = 0; i <= 16500; ++i) {
+      webrtc::RtpPacketReceived p;
+      p.SetSsrc(kSsrc);
+      p.SetSequenceNumber(static_cast<uint16_t>(i));
+      p.set_arrival_time(webrtc::Timestamp::Millis(1000 + i));
+      p.set_ecn(webrtc::EcnMarking::kEct0);
+      ring_t.ReceivedPacket(p);
+      if ((i % 64) == 63 || i == 16500) {
+        ring_fb.clear();
+        ring_t.AddPacketsToFeedback(webrtc::Timestamp::Millis(1001 + i),
+                                    ring_fb);
+      }
+    }
+    // Ancient packet seq=100 collides with 16484 (mod 16384); must be ignored.
+    webrtc::RtpPacketReceived ancient;
+    ancient.SetSsrc(kSsrc);
+    ancient.SetSequenceNumber(100);
+    ancient.set_arrival_time(webrtc::Timestamp::Millis(20000));
+    ring_t.ReceivedPacket(ancient);
+
+    // Slightly reordered packet 16480 + new packet 16501 trigger overlapping fb
+    // covering 16480..16501, including 16484 which must remain ACKed.
+    webrtc::RtpPacketReceived late_recent;
+    late_recent.SetSsrc(kSsrc);
+    late_recent.SetSequenceNumber(16480);
+    late_recent.set_arrival_time(webrtc::Timestamp::Millis(20001));
+    ring_t.ReceivedPacket(late_recent);
+
+    webrtc::RtpPacketReceived next_pkt;
+    next_pkt.SetSsrc(kSsrc);
+    next_pkt.SetSequenceNumber(16501);
+    next_pkt.set_arrival_time(webrtc::Timestamp::Millis(20002));
+    ring_t.ReceivedPacket(next_pkt);
+
+    ring_fb.clear();
+    ring_t.AddPacketsToFeedback(webrtc::Timestamp::Millis(20010), ring_fb);
+    bool saw_16484_acked = false;
+    for (const auto& entry : ring_fb) {
+      if (entry.sequence_number == 16484 &&
+          entry.arrival_time_offset.IsFinite()) {
+        saw_16484_acked = true;
+      }
+      if (!entry.arrival_time_offset.IsFinite()) {
+        std::fprintf(stderr,
+                     "FAIL: ring collision revoked ACK for seq=%u\n",
+                     entry.sequence_number);
+        std::exit(1);
+      }
+    }
+    if (!saw_16484_acked || ring_fb.size() != 22) {
+      std::fprintf(stderr,
+                   "FAIL: expected 22 acked entries including 16484, got %zu\n",
+                   ring_fb.size());
       std::exit(1);
     }
   }

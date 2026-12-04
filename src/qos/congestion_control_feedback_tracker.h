@@ -51,6 +51,8 @@ class CongestionControlFeedbackTracker {
   };
 
   std::optional<int64_t> last_sequence_number_in_feedback_;
+  std::optional<int64_t> max_sequence_number_in_feedback_;
+  int64_t highest_received_seq_ = std::numeric_limits<int64_t>::min();
   SeqNumUnwrapper<uint16_t> unwrapper_;
 
   std::vector<PacketInfo> packets_;

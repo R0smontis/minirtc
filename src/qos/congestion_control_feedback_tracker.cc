@@ -28,6 +28,17 @@ void CongestionControlFeedbackTracker::ReceivedPacket(
     const RtpPacketReceived& packet) {
   int64_t unwrapped_sequence_number =
       unwrapper_.Unwrap(packet.SequenceNumber());
+  if (highest_received_seq_ != std::numeric_limits<int64_t>::min() &&
+      highest_received_seq_ - unwrapped_sequence_number >=
+          static_cast<int64_t>(kMaxHistorySize)) {
+    // Older than the retained ring window; recording it would collide with a
+    // newer slot or rewind feedback across already-evicted packets.
+    return;
+  }
+  if (highest_received_seq_ == std::numeric_limits<int64_t>::min() ||
+      unwrapped_sequence_number > highest_received_seq_) {
+    highest_received_seq_ = unwrapped_sequence_number;
+  }
   if (last_sequence_number_in_feedback_ &&
       unwrapped_sequence_number < *last_sequence_number_in_feedback_ + 1) {
     last_sequence_number_in_feedback_ = unwrapped_sequence_number - 1;
@@ -38,13 +49,16 @@ void CongestionControlFeedbackTracker::ReceivedPacket(
   HistorySlot& slot =
       history_ring_[static_cast<size_t>(unwrapped_sequence_number) &
                     kHistoryMask];
-  if (slot.unwrapped_seq != unwrapped_sequence_number) {
+  if (unwrapped_sequence_number > slot.unwrapped_seq) {
     slot.unwrapped_seq = unwrapped_sequence_number;
     slot.arrival_time = packet.arrival_time();
     slot.ecn = packet.ecn();
-  } else {
+  } else if (unwrapped_sequence_number == slot.unwrapped_seq) {
     if (packet.arrival_time() < slot.arrival_time) {
       slot.arrival_time = packet.arrival_time();
+      if (slot.ecn != EcnMarking::kCe) {
+        slot.ecn = packet.ecn();
+      }
     }
     if (packet.ecn() == EcnMarking::kCe) {
       slot.ecn = EcnMarking::kCe;
@@ -79,68 +93,82 @@ void CongestionControlFeedbackTracker::AddPacketsToFeedback(
     last_sequence_number_in_feedback_ =
         packets_.front().unwrapped_sequence_number - 1;
   }
-  const int64_t span = packets_.back().unwrapped_sequence_number -
-                       *last_sequence_number_in_feedback_;
-  if (span > 0 && span <= 4096) {
-    packet_feedback.reserve(packet_feedback.size() +
-                            static_cast<size_t>(span));
+  int64_t start_seq = *last_sequence_number_in_feedback_ + 1;
+  if (highest_received_seq_ != std::numeric_limits<int64_t>::min()) {
+    const int64_t min_retained =
+        highest_received_seq_ - static_cast<int64_t>(kMaxHistorySize) + 1;
+    if (start_seq < min_retained) {
+      start_seq = min_retained;
+    }
   }
-
-  auto packet_it = packets_.begin();
-  uint32_t ssrc = packet_it->ssrc;
-  for (int64_t sequence_number = *last_sequence_number_in_feedback_ + 1;
-       sequence_number <= packets_.back().unwrapped_sequence_number;
-       ++sequence_number) {
-    EcnMarking ecn = EcnMarking::kNotEct;
-    TimeDelta arrival_time_offset = TimeDelta::MinusInfinity();
-    if (!history_ring_.empty()) {
-      const HistorySlot& slot =
-          history_ring_[static_cast<size_t>(sequence_number) & kHistoryMask];
-      if (slot.unwrapped_seq == sequence_number) {
-        arrival_time_offset = feedback_time - slot.arrival_time;
-        ecn = slot.ecn;
-      }
+  const int64_t end_seq = packets_.back().unwrapped_sequence_number;
+  if (start_seq <= end_seq) {
+    const int64_t span = end_seq - start_seq + 1;
+    if (span > 0 && span <= 4096) {
+      packet_feedback.reserve(packet_feedback.size() +
+                              static_cast<size_t>(span));
     }
 
-    if (sequence_number == packet_it->unwrapped_sequence_number) {
-      TimeDelta offset_current = feedback_time - packet_it->arrival_time;
-      if (arrival_time_offset.IsFinite()) {
-        arrival_time_offset = std::min(arrival_time_offset, offset_current);
-      } else {
-        arrival_time_offset = offset_current;
-      }
-      if (packet_it->ecn == EcnMarking::kCe) {
-        ecn = EcnMarking::kCe;
-      } else if (ecn == EcnMarking::kNotEct) {
-        ecn = packet_it->ecn;
-      }
+    auto packet_it = packets_.begin();
+    const uint32_t ssrc = packet_it->ssrc;
+    while (packet_it != packets_.end() &&
+           packet_it->unwrapped_sequence_number < start_seq) {
       ++packet_it;
-      while (packet_it != packets_.end() &&
-             packet_it->unwrapped_sequence_number == sequence_number) {
-        // According to RFC 8888:
-        // If duplicate copies of a particular RTP packet are received, then
-        // the arrival time of the first copy to arrive MUST be reported. If
-        // any of the copies of the duplicated packet are ECN-CE marked, then
-        // an ECN-CE mark MUST be reported for that packet; otherwise, the ECN
-        // mark of the first copy to arrive is reported.
-        TimeDelta candidate_offset = feedback_time - packet_it->arrival_time;
-        if (arrival_time_offset.IsFinite()) {
-          arrival_time_offset = std::min(arrival_time_offset, candidate_offset);
-        } else {
-          arrival_time_offset = candidate_offset;
+    }
+    for (int64_t sequence_number = start_seq; sequence_number <= end_seq;
+         ++sequence_number) {
+      EcnMarking ecn = EcnMarking::kNotEct;
+      Timestamp earliest_arrival = Timestamp::PlusInfinity();
+      if (!history_ring_.empty()) {
+        const HistorySlot& slot =
+            history_ring_[static_cast<size_t>(sequence_number) & kHistoryMask];
+        if (slot.unwrapped_seq == sequence_number) {
+          earliest_arrival = slot.arrival_time;
+          ecn = slot.ecn;
         }
-        if (packet_it->ecn == EcnMarking::kCe) {
-          ecn = EcnMarking::kCe;
-        }
-        LOG_DEBUG("Received duplicate packet ssrc:{} seq:{} ecn:{}", ssrc,
-                 static_cast<uint16_t>(sequence_number), static_cast<int>(ecn));
-        ++packet_it;
       }
-    }  // else - the packet has not been received yet.
-    packet_feedback.push_back({ssrc, static_cast<uint16_t>(sequence_number),
-                               arrival_time_offset, ecn});
+
+      if (packet_it != packets_.end() &&
+          sequence_number == packet_it->unwrapped_sequence_number) {
+        // RFC 8888 section 3.1: report the arrival time of the first copy to
+        // arrive (largest feedback_time - arrival_time). If any copy is
+        // ECN-CE marked, report ECN-CE; otherwise report the first copy's ECN.
+        bool duplicate_logged = false;
+        while (packet_it != packets_.end() &&
+               packet_it->unwrapped_sequence_number == sequence_number) {
+          const bool was_received = earliest_arrival.IsFinite();
+          if (packet_it->arrival_time < earliest_arrival) {
+            earliest_arrival = packet_it->arrival_time;
+            if (ecn != EcnMarking::kCe) {
+              ecn = packet_it->ecn;
+            }
+          } else if (!was_received && ecn == EcnMarking::kNotEct) {
+            ecn = packet_it->ecn;
+          }
+          if (packet_it->ecn == EcnMarking::kCe) {
+            ecn = EcnMarking::kCe;
+          }
+          if (was_received && !duplicate_logged) {
+            duplicate_logged = true;
+            LOG_DEBUG("Received duplicate packet ssrc:{} seq:{} ecn:{}", ssrc,
+                      static_cast<uint16_t>(sequence_number),
+                      static_cast<int>(ecn));
+          }
+          ++packet_it;
+        }
+      }  // else - the packet has not been received yet.
+      const TimeDelta arrival_time_offset = earliest_arrival.IsFinite()
+                                                ? (feedback_time - earliest_arrival)
+                                                : TimeDelta::MinusInfinity();
+      packet_feedback.push_back({ssrc, static_cast<uint16_t>(sequence_number),
+                                 arrival_time_offset, ecn});
+    }
   }
-  last_sequence_number_in_feedback_ = packets_.back().unwrapped_sequence_number;
+  if (!max_sequence_number_in_feedback_ ||
+      end_seq > *max_sequence_number_in_feedback_) {
+    max_sequence_number_in_feedback_ = end_seq;
+  }
+  last_sequence_number_in_feedback_ = *max_sequence_number_in_feedback_;
   packets_.clear();
   packets_sorted_ = true;
 }

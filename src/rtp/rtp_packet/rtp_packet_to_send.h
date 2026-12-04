@@ -190,7 +190,6 @@ class RtpPacketToSend : public minirtc::RtpPacket {
 
  private:
   std::string stream_name_;
-  std::vector<uint8_t> rtp_packet_frame_;
 };
 
 }  // namespace webrtc

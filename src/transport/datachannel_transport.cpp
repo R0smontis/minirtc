@@ -12,6 +12,7 @@
 #include "video_frame_wrapper.h"
 
 #if defined(__APPLE__)
+#include "cvpixelbuffer_scaler.h"
 #if USE_CUDA
 #pragma message("Warning: CUDA is ignored on macOS.")
 #endif
@@ -43,6 +44,9 @@ DataChannelTransport::DataChannelTransport(
   task_queue_encode_ = std::make_shared<TaskQueueLockFree>("encode");
   task_queue_decode_ = std::make_shared<TaskQueueLockFree>("decode");
   media_handler_ = std::make_shared<WebMediaHandler>();
+#if defined(__APPLE__)
+  cv_pixel_buffer_scaler_ = CreateCVPixelBufferScaler();
+#endif
 }
 
 DataChannelTransport::~DataChannelTransport() {
@@ -422,9 +426,21 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
         (stream->adapted_width_ != static_cast<int>(raw_frame.Width()) ||
          stream->adapted_height_ != static_cast<int>(raw_frame.Height()));
     if (scale && raw_frame.NativeFrame() &&
-        codec->SupportsNativeFrameInput(raw_frame.NativeFrame()->type) &&
-        raw_frame.TryScaleNativeFrame(stream->adapted_width_, stream->adapted_height_)) {
-      scale = false;
+        codec->SupportsNativeFrameInput(raw_frame.NativeFrame()->type)) {
+#if defined(__APPLE__)
+      if (raw_frame.NativeFrame()->type == MiniRtcNativeVideoFrameCVPixelBuffer &&
+          self->cv_pixel_buffer_scaler_ &&
+          self->cv_pixel_buffer_scaler_->TryScale(
+              raw_frame, static_cast<uint32_t>(stream->adapted_width_),
+              static_cast<uint32_t>(stream->adapted_height_))) {
+        scale = false;
+      }
+#endif
+      if (scale &&
+          raw_frame.TryScaleNativeFrame(stream->adapted_width_,
+                                        stream->adapted_height_)) {
+        scale = false;
+      }
     }
     if (const auto* native_frame = raw_frame.NativeFrame();
         native_frame &&

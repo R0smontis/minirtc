@@ -227,6 +227,8 @@ class IceTransportController
  private:
   int ProtectOutgoingPacket(const char* data, size_t size,
                             std::vector<uint8_t>& protected_packet);
+  int ProtectOutgoingPacketInPlace(uint8_t* buffer, size_t size,
+                                   size_t* protected_size);
   int PrepareUnpacedPacket(const char*& data, size_t& size,
                            std::vector<uint8_t>& protected_packet);
   bool InstallSrtpSessions();
@@ -831,6 +833,7 @@ class IceTransportController
   std::shared_ptr<TaskQueue> task_queue_cc_;
   std::shared_ptr<TaskQueue> task_queue_pacer_;
   std::shared_ptr<TaskQueueLockFree> task_queue_encode_;
+  std::atomic<int> encode_queue_admissions_in_flight_{0};
   std::shared_ptr<TaskQueueLockFree> task_queue_decode_;
   bool inline_decode_enabled_ = true;
   std::shared_ptr<TaskQueueLockFree> task_queue_trans_fb_;

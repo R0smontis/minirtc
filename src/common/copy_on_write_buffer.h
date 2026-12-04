@@ -26,6 +26,12 @@ class CopyOnWriteBuffer {
     if (header_) header_->size = size;
   }
 
+  CopyOnWriteBuffer(size_t size, size_t capacity) {
+    const size_t alloc_capacity = std::max(size, capacity);
+    Allocate(alloc_capacity);
+    if (header_) header_->size = size;
+  }
+
   CopyOnWriteBuffer(const uint8_t* data, size_t size) {
     if (size == 0) return;
     Allocate(size);
@@ -101,6 +107,10 @@ class CopyOnWriteBuffer {
   size_t size() const { return header_ ? header_->size : 0; }
 
   size_t capacity() const { return header_ ? header_->capacity : 0; }
+
+  bool IsUnique() const noexcept {
+    return header_ && header_->refs.load(std::memory_order_acquire) == 1;
+  }
 
   uint8_t& operator[](size_t index) {
     if (!header_ || index >= header_->size) {

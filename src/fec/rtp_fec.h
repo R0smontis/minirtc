@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -108,15 +109,16 @@ class RtpFecReceiver {
   struct Block;
   using Key = std::pair<uint32_t, uint16_t>;  // RTP timestamp, base sequence
   void TryDecode(Block& block, FecSymbols* recovered);
-  void Cache(const uint8_t* packet, size_t size, int64_t now_ms);
+  bool Cache(const uint8_t* packet, size_t size, int64_t now_ms);
+  void RemoveActiveBlock(const Key& key);
   uint32_t media_ssrc_;
   uint32_t repair_ssrc_;
   uint8_t media_pt_;
-  std::map<uint16_t, Source> sources_;
+  std::unordered_map<uint16_t, Source> sources_;
   std::map<Key, std::unique_ptr<Block>> blocks_;
   std::deque<std::pair<int64_t, uint16_t>> source_order_;
   std::deque<std::pair<int64_t, Key>> block_order_;
-  std::vector<Key> active_blocks_;
+  std::unordered_map<uint32_t, std::vector<Key>> active_blocks_by_ts_;
   std::vector<uint8_t> decode_symbol_scratch_;
   int64_t last_now_ms_ = 0;
   FecTransportStats stats_;

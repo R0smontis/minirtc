@@ -118,6 +118,7 @@ RtpVideoReceiver::~RtpVideoReceiver() {
   incomplete_h264_frame_list_.clear();
   incomplete_av1_frame_list_.clear();
   incomplete_h265_packets_.clear();
+  frame_packet_counts_.clear();
 
   {
     std::lock_guard<std::mutex> lock(pending_frames_mtx_);
@@ -258,6 +259,7 @@ void RtpVideoReceiver::CommitPendingFrame(
 void RtpVideoReceiver::ClearFrameMarkers(uint32_t timestamp) {
   fua_start_sequence_numbers_.erase(timestamp);
   fua_end_sequence_numbers_.erase(timestamp);
+  frame_packet_counts_.erase(timestamp);
 }
 
 // Stamps receive and capture time at commit, exactly as the legacy scratch
@@ -589,13 +591,33 @@ void RtpVideoReceiver::ProcessH265RtpPacket(RtpPacket& packet,
   const uint8_t nal_type = fu ? payload[2] & 63 : type;
   TrackPendingFramePacket(ts, seq, nal_type >= 16 && nal_type <= 21,
                           arrival_time_ms);
-  incomplete_h265_packets_.insert_or_assign(seq, std::move(packet));
+  {
+    auto existing = incomplete_h265_packets_.find(seq);
+    if (existing != incomplete_h265_packets_.end()) {
+      const uint32_t old_ts = existing->second.Timestamp();
+      if (old_ts != ts) {
+        auto cnt_it = frame_packet_counts_.find(old_ts);
+        if (cnt_it != frame_packet_counts_.end() && --cnt_it->second == 0) {
+          frame_packet_counts_.erase(cnt_it);
+        }
+        ++frame_packet_counts_[ts];
+      }
+      existing->second = std::move(packet);
+    } else {
+      incomplete_h265_packets_.emplace(seq, std::move(packet));
+      ++frame_packet_counts_[ts];
+    }
+  }
   if (type == 35) fua_start_sequence_numbers_[ts] = seq;
   if (marker) fua_end_sequence_numbers_[ts] = seq;
 
   uint16_t start, end;
   uint32_t count;
   if (!GetFrameSequenceRange(ts, "H265", &start, &end, &count)) return;
+  {
+    auto cnt_it = frame_packet_counts_.find(ts);
+    if (cnt_it == frame_packet_counts_.end() || cnt_it->second < count) return;
+  }
   // Existence validation doubles as the exact bounds computation: one start
   // code per packet covers every case (each packet begins at most one NAL)
   // and the per-packet 3-byte FU / 2-byte single-NAL header overhead is
@@ -677,20 +699,53 @@ void RtpVideoReceiver::ProcessH264RtpPacket(RtpPacketH264& rtp_packet_h264,
                        rtp_packet_h264.SequenceNumber(), false);
   } else if (rtp::NAL_UNIT_TYPE::FU_A == nalu_type) {
     const uint16_t seq = rtp_packet_h264.SequenceNumber();
+    const uint32_t ts = rtp_packet_h264.Timestamp();
     const bool is_start = rtp_packet_h264.FuAStart();
     const bool is_end = rtp_packet_h264.FuAEnd();
-    auto [it, _] = incomplete_h264_frame_list_.insert_or_assign(
-        seq, std::move(rtp_packet_h264));
-    CheckIsH264FrameCompleted(it->second, is_start, is_end, arrival_time_ms);
+    auto existing = incomplete_h264_frame_list_.find(seq);
+    if (existing != incomplete_h264_frame_list_.end()) {
+      const uint32_t old_ts = existing->second.Timestamp();
+      if (old_ts != ts) {
+        auto cnt_it = frame_packet_counts_.find(old_ts);
+        if (cnt_it != frame_packet_counts_.end() && --cnt_it->second == 0) {
+          frame_packet_counts_.erase(cnt_it);
+        }
+        ++frame_packet_counts_[ts];
+      }
+      existing->second = std::move(rtp_packet_h264);
+      CheckIsH264FrameCompleted(existing->second, is_start, is_end,
+                                arrival_time_ms);
+    } else {
+      auto [it, _] = incomplete_h264_frame_list_.emplace(
+          seq, std::move(rtp_packet_h264));
+      ++frame_packet_counts_[ts];
+      CheckIsH264FrameCompleted(it->second, is_start, is_end, arrival_time_ms);
+    }
   }
 }
 
 void RtpVideoReceiver::ProcessAv1RtpPacket(RtpPacketAv1& rtp_packet_av1,
                                            int64_t arrival_time_ms) {
   const uint16_t seq = rtp_packet_av1.SequenceNumber();
-  auto [it, _] = incomplete_av1_frame_list_.insert_or_assign(
-      seq, std::move(rtp_packet_av1));
-  CheckIsAv1FrameCompleted(it->second, arrival_time_ms);
+  const uint32_t ts = rtp_packet_av1.Timestamp();
+  auto existing = incomplete_av1_frame_list_.find(seq);
+  if (existing != incomplete_av1_frame_list_.end()) {
+    const uint32_t old_ts = existing->second.Timestamp();
+    if (old_ts != ts) {
+      auto cnt_it = frame_packet_counts_.find(old_ts);
+      if (cnt_it != frame_packet_counts_.end() && --cnt_it->second == 0) {
+        frame_packet_counts_.erase(cnt_it);
+      }
+      ++frame_packet_counts_[ts];
+    }
+    existing->second = std::move(rtp_packet_av1);
+    CheckIsAv1FrameCompleted(existing->second, arrival_time_ms);
+  } else {
+    auto [it, _] =
+        incomplete_av1_frame_list_.emplace(seq, std::move(rtp_packet_av1));
+    ++frame_packet_counts_[ts];
+    CheckIsAv1FrameCompleted(it->second, arrival_time_ms);
+  }
 }
 
 bool RtpVideoReceiver::CheckIsH264FrameCompleted(RtpPacketH264& rtp_packet_h264,
@@ -718,6 +773,12 @@ bool RtpVideoReceiver::CheckIsH264FrameCompleted(RtpPacketH264& rtp_packet_h264,
   if (!GetFrameSequenceRange(timestamp, "H264", &start_seq, &end_seq,
                              &packet_count)) {
     return false;
+  }
+  {
+    auto cnt_it = frame_packet_counts_.find(timestamp);
+    if (cnt_it == frame_packet_counts_.end() || cnt_it->second < packet_count) {
+      return false;
+    }
   }
 
   std::vector<decltype(incomplete_h264_frame_list_)::iterator> packet_its;
@@ -819,6 +880,12 @@ bool RtpVideoReceiver::CheckIsAv1FrameCompleted(RtpPacketAv1& rtp_packet_av1,
   if (!GetFrameSequenceRange(timestamp, "AV1", &start_seq, &end_seq,
                              &packet_count)) {
     return false;
+  }
+  {
+    auto cnt_it = frame_packet_counts_.find(timestamp);
+    if (cnt_it == frame_packet_counts_.end() || cnt_it->second < packet_count) {
+      return false;
+    }
   }
 
   std::vector<decltype(incomplete_av1_frame_list_)::iterator> packet_its;

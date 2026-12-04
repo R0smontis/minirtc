@@ -128,8 +128,13 @@ int64_t TransportFeedbackAdapter::AddPacket(const RtpPacketToSend& packet_to_sen
       in_flight_.RemoveInFlightPacketBytes(history_.begin()->second);
 
     const PacketFeedback& packet = history_.begin()->second;
-    rtp_to_transport_sequence_number_.erase(
-        PackRtpKey(packet.ssrc, packet.rtp_sequence_number));
+    const uint64_t expired_key =
+        PackRtpKey(packet.ssrc, packet.rtp_sequence_number);
+    auto mapping_it = rtp_to_transport_sequence_number_.find(expired_key);
+    if (mapping_it != rtp_to_transport_sequence_number_.end() &&
+        mapping_it->second == packet.sent.sequence_number) {
+      rtp_to_transport_sequence_number_.erase(mapping_it);
+    }
     history_.erase(history_.begin());
   }
   // Note that it can happen that the same SSRC and sequence number is sent
@@ -433,8 +438,13 @@ std::optional<PacketFeedback> TransportFeedbackAdapter::RetrieveFromHistory(
     // Note: Lost packets are not removed from history because they might
     // be reported as received by a later feedback.
     if (erase_mapping) {
-      rtp_to_transport_sequence_number_.erase(
-          PackRtpKey(packet_feedback.ssrc, packet_feedback.rtp_sequence_number));
+      const uint64_t key =
+          PackRtpKey(packet_feedback.ssrc, packet_feedback.rtp_sequence_number);
+      auto mapping_it = rtp_to_transport_sequence_number_.find(key);
+      if (mapping_it != rtp_to_transport_sequence_number_.end() &&
+          mapping_it->second == packet_feedback.sent.sequence_number) {
+        rtp_to_transport_sequence_number_.erase(mapping_it);
+      }
     }
     history_.erase(it);
   }

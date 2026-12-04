@@ -53,4 +53,21 @@ void RtpPacketizer::AppendAbsoluteSendTimeExtension(
   // actual Q6.18 value is written immediately before transport send.
   rtp_packet_frame.insert(rtp_packet_frame.end(), 3, 0);
 }
+
+size_t RtpPacketizer::WriteAbsoluteSendTimeExtension(uint8_t* dst) const {
+  if (!abs_send_time_ext_id_.has_value()) {
+    return 0;
+  }
+  dst[0] = static_cast<uint8_t>(kOneByteExtensionProfileId >> 8);
+  dst[1] = static_cast<uint8_t>(kOneByteExtensionProfileId);
+  dst[2] = 0;
+  dst[3] = 1;
+  constexpr uint8_t kAbsoluteSendTimeLengthMinusOne = 2;
+  dst[4] = static_cast<uint8_t>((*abs_send_time_ext_id_ << 4) |
+                                kAbsoluteSendTimeLengthMinusOne);
+  dst[5] = 0;
+  dst[6] = 0;
+  dst[7] = 0;
+  return 8;
+}
 }  // namespace minirtc

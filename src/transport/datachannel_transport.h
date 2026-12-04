@@ -34,6 +34,7 @@
 namespace minirtc {
 
 class ResolutionAdapter;
+class CVPixelBufferScaler;
 
 class Stream {
  public:
@@ -153,6 +154,9 @@ class DataChannelTransport
 
  private:
   std::unique_ptr<ResolutionAdapter> resolution_adapter_;
+#if defined(__APPLE__)
+  std::shared_ptr<CVPixelBufferScaler> cv_pixel_buffer_scaler_;
+#endif
   std::shared_ptr<WebMediaHandler> media_handler_;
   std::mutex feedback_mutex_;
   uint64_t feedback_sequence_ = 0;

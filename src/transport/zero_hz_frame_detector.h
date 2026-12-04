@@ -295,6 +295,67 @@ class ZeroHzFrameDetector {
     return hash;
   }
 
+  // Interleaved UV (NV12 / 8-bit 4:4:4 bi-planar) strided FNV-1a: always sample
+  // both U (even byte) and V (odd byte) at every grid step so even stride_x
+  // values do not skip the Cr channel.
+  static uint64_t HashInterleavedUvStrided(const uint8_t* plane,
+                                           uint32_t width_bytes,
+                                           uint32_t height, uint32_t row_stride,
+                                           int stride_x, int stride_y) {
+    if (!plane || width_bytes < 2 || height == 0 || row_stride < width_bytes) {
+      return 0;
+    }
+    uint64_t hash = 1469598103934665603ull;
+    const uint32_t sx =
+        std::max<uint32_t>(2u, static_cast<uint32_t>(std::max(1, stride_x)) & ~1u);
+    const uint32_t sy = static_cast<uint32_t>(std::max(1, stride_y));
+    for (uint32_t y = 0; y < height; y += sy) {
+      const uint8_t* row = plane + static_cast<size_t>(y) * row_stride;
+      for (uint32_t x = 0; x + 1 < width_bytes; x += sx) {
+        const uint8_t pos = static_cast<uint8_t>((x ^ y) & 0xFF);
+        hash ^= static_cast<uint8_t>(row[x] ^ pos);
+        hash *= 1099511628211ull;
+        hash ^= static_cast<uint8_t>(row[x + 1] ^ static_cast<uint8_t>(pos ^ 0x5Au));
+        hash *= 1099511628211ull;
+      }
+    }
+    return hash;
+  }
+
+  // Interleaved 16-bit CbCr variant for 10-bit bi-planar formats (e.g. xf44).
+  static uint64_t HashInterleavedUvStrided16(const uint8_t* plane,
+                                             uint32_t width_samples,
+                                             uint32_t height,
+                                             uint32_t row_stride, int stride_x,
+                                             int stride_y) {
+    if (!plane || width_samples < 2 || height == 0 ||
+        row_stride < width_samples * 2) {
+      return 0;
+    }
+    uint64_t hash = 1469598103934665603ull;
+    const uint32_t sx =
+        std::max<uint32_t>(2u, static_cast<uint32_t>(std::max(1, stride_x)) & ~1u);
+    const uint32_t sy = static_cast<uint32_t>(std::max(1, stride_y));
+    for (uint32_t y = 0; y < height; y += sy) {
+      const uint16_t* row = reinterpret_cast<const uint16_t*>(
+          plane + static_cast<size_t>(y) * row_stride);
+      for (uint32_t x = 0; x + 1 < width_samples; x += sx) {
+        const uint8_t pos = static_cast<uint8_t>((x ^ y) & 0xFF);
+        const uint16_t cb = row[x];
+        hash ^= static_cast<uint8_t>((cb >> 8) ^ pos);
+        hash *= 1099511628211ull;
+        hash ^= static_cast<uint8_t>(cb & 0xFF);
+        hash *= 1099511628211ull;
+        const uint16_t cr = row[x + 1];
+        hash ^= static_cast<uint8_t>((cr >> 8) ^ static_cast<uint8_t>(pos ^ 0x5Au));
+        hash *= 1099511628211ull;
+        hash ^= static_cast<uint8_t>(cr & 0xFF);
+        hash *= 1099511628211ull;
+      }
+    }
+    return hash;
+  }
+
  private:
   void Adopt(uint64_t y_hash, uint64_t uv_hash, uint32_t width,
              uint32_t height) {
@@ -318,9 +379,10 @@ class ZeroHzFrameDetector {
               HashPlaneStrided(cpu.y_plane, *width, *height, cpu.y_stride,
                                config_.stride_x, config_.stride_y);
           *uv_hash = config_.hash_chroma
-                         ? HashPlaneStrided(cpu.uv_plane, *width, *height / 2,
-                                            cpu.uv_stride, config_.stride_x,
-                                            config_.stride_y)
+                         ? HashInterleavedUvStrided(cpu.uv_plane, *width,
+                                                    *height / 2, cpu.uv_stride,
+                                                    config_.stride_x,
+                                                    config_.stride_y)
                          : 0;
           return true;
         }
@@ -368,9 +430,10 @@ class ZeroHzFrameDetector {
               *uv_hash =
                   (config_.hash_chroma && uv_plane &&
                    uv_stride >= static_cast<size_t>(w) * 4)
-                      ? HashPlaneStrided16(uv_plane, w * 2, is_444 ? h : h / 2,
-                                           static_cast<uint32_t>(uv_stride),
-                                           config_.stride_x, config_.stride_y)
+                      ? HashInterleavedUvStrided16(
+                            uv_plane, w * 2, is_444 ? h : h / 2,
+                            static_cast<uint32_t>(uv_stride), config_.stride_x,
+                            config_.stride_y)
                       : 0;
             }
           } else {
@@ -385,9 +448,10 @@ class ZeroHzFrameDetector {
                                          config_.stride_x, config_.stride_y);
               *uv_hash =
                   (config_.hash_chroma && uv_plane && uv_stride >= uv_width)
-                      ? HashPlaneStrided(uv_plane, uv_width, uv_rows,
-                                         static_cast<uint32_t>(uv_stride),
-                                         config_.stride_x, config_.stride_y)
+                      ? HashInterleavedUvStrided(
+                            uv_plane, uv_width, uv_rows,
+                            static_cast<uint32_t>(uv_stride), config_.stride_x,
+                            config_.stride_y)
                       : 0;
             }
           }
@@ -414,9 +478,9 @@ class ZeroHzFrameDetector {
     *y_hash = HashPlaneStrided(base, w, h, w, config_.stride_x,
                                config_.stride_y);
     *uv_hash = config_.hash_chroma
-                   ? HashPlaneStrided(base + static_cast<size_t>(w) * h, w,
-                                      h / 2, w, config_.stride_x,
-                                      config_.stride_y)
+                   ? HashInterleavedUvStrided(base + static_cast<size_t>(w) * h,
+                                              w, h / 2, w, config_.stride_x,
+                                              config_.stride_y)
                    : 0;
     return true;
   }

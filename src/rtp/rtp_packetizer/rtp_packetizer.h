@@ -52,6 +52,10 @@ class RtpPacketizer {
   }
   void AppendAbsoluteSendTimeExtension(
       std::vector<uint8_t>& rtp_packet_frame) const;
+  size_t AbsoluteSendTimeExtensionSize() const {
+    return abs_send_time_ext_id_.has_value() ? 8 : 0;
+  }
+  size_t WriteAbsoluteSendTimeExtension(uint8_t* dst) const;
 
  private:
   std::optional<uint8_t> abs_send_time_ext_id_;

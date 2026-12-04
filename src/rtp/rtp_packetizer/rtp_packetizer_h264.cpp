@@ -61,54 +61,45 @@ std::vector<std::unique_ptr<RtpPacket>> RtpPacketizerH264::BuildNalu(
   fu_indicator.nal_reference_idc = 1;
   fu_indicator.nal_unit_type = rtp::NAL_UNIT_TYPE::NALU;
 
-  rtp_packet_frame_.clear();
-  rtp_packet_frame_.push_back((version_ << 6) | (has_padding_ << 5) |
-                              (has_extension_ << 4) | csrc_count_);
-  rtp_packet_frame_.push_back((marker_ << 7) | payload_type_);
-  rtp_packet_frame_.push_back((sequence_number_ >> 8) & 0xFF);
-  rtp_packet_frame_.push_back(sequence_number_ & 0xFF);
-  rtp_packet_frame_.push_back((timestamp_ >> 24) & 0xFF);
-  rtp_packet_frame_.push_back((timestamp_ >> 16) & 0xFF);
-  rtp_packet_frame_.push_back((timestamp_ >> 8) & 0xFF);
-  rtp_packet_frame_.push_back(timestamp_ & 0xFF);
-  rtp_packet_frame_.push_back((ssrc_ >> 24) & 0xFF);
-  rtp_packet_frame_.push_back((ssrc_ >> 16) & 0xFF);
-  rtp_packet_frame_.push_back((ssrc_ >> 8) & 0xFF);
-  rtp_packet_frame_.push_back(ssrc_ & 0xFF);
-
-  for (uint32_t index = 0; index < csrc_count_ && !csrcs_.empty(); index++) {
-    rtp_packet_frame_.push_back((csrcs_[index] >> 24) & 0xFF);
-    rtp_packet_frame_.push_back((csrcs_[index] >> 16) & 0xFF);
-    rtp_packet_frame_.push_back((csrcs_[index] >> 8) & 0xFF);
-    rtp_packet_frame_.push_back(csrcs_[index] & 0xFF);
-  }
-
+  const size_t ext_size = has_extension_ ? AbsoluteSendTimeExtensionSize() : 0;
+  const size_t total_size = kFixedHeaderSize + ext_size + 1 + payload_size;
+  CopyOnWriteBuffer wire(total_size, total_size + 16);
+  uint8_t* dst = wire.MutableData();
+  dst[0] = static_cast<uint8_t>((version_ << 6) | (has_padding_ << 5) |
+                                (has_extension_ << 4) | csrc_count_);
+  dst[1] = static_cast<uint8_t>((marker_ << 7) | payload_type_);
+  dst[2] = static_cast<uint8_t>((sequence_number_ >> 8) & 0xFF);
+  dst[3] = static_cast<uint8_t>(sequence_number_ & 0xFF);
+  dst[4] = static_cast<uint8_t>((timestamp_ >> 24) & 0xFF);
+  dst[5] = static_cast<uint8_t>((timestamp_ >> 16) & 0xFF);
+  dst[6] = static_cast<uint8_t>((timestamp_ >> 8) & 0xFF);
+  dst[7] = static_cast<uint8_t>(timestamp_ & 0xFF);
+  dst[8] = static_cast<uint8_t>((ssrc_ >> 24) & 0xFF);
+  dst[9] = static_cast<uint8_t>((ssrc_ >> 16) & 0xFF);
+  dst[10] = static_cast<uint8_t>((ssrc_ >> 8) & 0xFF);
+  dst[11] = static_cast<uint8_t>(ssrc_ & 0xFF);
+  size_t pos = kFixedHeaderSize;
   if (has_extension_) {
-    AppendAbsoluteSendTimeExtension(rtp_packet_frame_);
+    pos += WriteAbsoluteSendTimeExtension(dst + pos);
   }
-
-  rtp_packet_frame_.push_back((fu_indicator.forbidden_bit << 7) |
-                              (fu_indicator.nal_reference_idc << 5) |
-                              fu_indicator.nal_unit_type);
-
-  rtp_packet_frame_.insert(rtp_packet_frame_.end(), payload,
-                           payload + payload_size);
+  dst[pos++] = static_cast<uint8_t>((fu_indicator.forbidden_bit << 7) |
+                                    (fu_indicator.nal_reference_idc << 5) |
+                                    fu_indicator.nal_unit_type);
+  if (payload_size > 0) {
+    std::memcpy(dst + pos, payload, payload_size);
+  }
 
   if (use_rtp_packet_to_send) {
-    std::unique_ptr<webrtc::RtpPacketToSend> rtp_packet =
-        std::make_unique<webrtc::RtpPacketToSend>();
-    if (rtp_packet->Build(rtp_packet_frame_.data(),
-                          rtp_packet_frame_.size())) {
+    auto rtp_packet = std::make_unique<webrtc::RtpPacketToSend>();
+    if (rtp_packet->Build(std::move(wire))) {
       rtp_packets.emplace_back(std::move(rtp_packet));
     }
   } else {
-    std::unique_ptr<RtpPacket> rtp_packet = std::make_unique<RtpPacket>();
-    if (rtp_packet->Build(rtp_packet_frame_.data(),
-                          rtp_packet_frame_.size())) {
+    auto rtp_packet = std::make_unique<RtpPacket>();
+    if (rtp_packet->Build(std::move(wire))) {
       rtp_packets.emplace_back(std::move(rtp_packet));
     }
   }
-
   return rtp_packets;
 }
 
@@ -149,62 +140,49 @@ std::vector<std::unique_ptr<RtpPacket>> RtpPacketizerH264::BuildFua(
     fu_header.remain_bit = 0;
     fu_header.nal_unit_type = rtp::NAL_UNIT_TYPE::FU_A;
 
-    rtp_packet_frame_.clear();
-    rtp_packet_frame_.push_back((version_ << 6) | (has_padding_ << 5) |
-                                (has_extension_ << 4) | csrc_count_);
-    rtp_packet_frame_.push_back((marker_ << 7) | payload_type_);
-    rtp_packet_frame_.push_back((sequence_number_ >> 8) & 0xFF);
-    rtp_packet_frame_.push_back(sequence_number_ & 0xFF);
-    rtp_packet_frame_.push_back((timestamp_ >> 24) & 0xFF);
-    rtp_packet_frame_.push_back((timestamp_ >> 16) & 0xFF);
-    rtp_packet_frame_.push_back((timestamp_ >> 8) & 0xFF);
-    rtp_packet_frame_.push_back(timestamp_ & 0xFF);
-    rtp_packet_frame_.push_back((ssrc_ >> 24) & 0xFF);
-    rtp_packet_frame_.push_back((ssrc_ >> 16) & 0xFF);
-    rtp_packet_frame_.push_back((ssrc_ >> 8) & 0xFF);
-    rtp_packet_frame_.push_back(ssrc_ & 0xFF);
-
-    for (uint32_t csrc_index = 0; csrc_index < csrc_count_ && !csrcs_.empty();
-         csrc_index++) {
-      rtp_packet_frame_.push_back((csrcs_[csrc_index] >> 24) & 0xFF);
-      rtp_packet_frame_.push_back((csrcs_[csrc_index] >> 16) & 0xFF);
-      rtp_packet_frame_.push_back((csrcs_[csrc_index] >> 8) & 0xFF);
-      rtp_packet_frame_.push_back(csrcs_[csrc_index] & 0xFF);
-    }
-
+    const size_t chunk_size =
+        (index == packet_num - 1 && last_packet_size > 0) ? last_packet_size
+                                                          : max_payload_size_;
+    const size_t ext_size =
+        has_extension_ ? AbsoluteSendTimeExtensionSize() : 0;
+    const size_t total_size = kFixedHeaderSize + ext_size + 2 + chunk_size;
+    CopyOnWriteBuffer wire(total_size, total_size + 16);
+    uint8_t* dst = wire.MutableData();
+    dst[0] = static_cast<uint8_t>((version_ << 6) | (has_padding_ << 5) |
+                                  (has_extension_ << 4) | csrc_count_);
+    dst[1] = static_cast<uint8_t>((marker_ << 7) | payload_type_);
+    dst[2] = static_cast<uint8_t>((sequence_number_ >> 8) & 0xFF);
+    dst[3] = static_cast<uint8_t>(sequence_number_ & 0xFF);
+    dst[4] = static_cast<uint8_t>((timestamp_ >> 24) & 0xFF);
+    dst[5] = static_cast<uint8_t>((timestamp_ >> 16) & 0xFF);
+    dst[6] = static_cast<uint8_t>((timestamp_ >> 8) & 0xFF);
+    dst[7] = static_cast<uint8_t>(timestamp_ & 0xFF);
+    dst[8] = static_cast<uint8_t>((ssrc_ >> 24) & 0xFF);
+    dst[9] = static_cast<uint8_t>((ssrc_ >> 16) & 0xFF);
+    dst[10] = static_cast<uint8_t>((ssrc_ >> 8) & 0xFF);
+    dst[11] = static_cast<uint8_t>(ssrc_ & 0xFF);
+    size_t pos = kFixedHeaderSize;
     if (has_extension_) {
-      AppendAbsoluteSendTimeExtension(rtp_packet_frame_);
+      pos += WriteAbsoluteSendTimeExtension(dst + pos);
     }
-
-    rtp_packet_frame_.push_back(fu_indicator.forbidden_bit << 7 |
-                                fu_indicator.nal_reference_idc << 5 |
-                                fu_indicator.nal_unit_type);
-
-    rtp_packet_frame_.push_back(fu_header.start << 7 | fu_header.end << 6 |
-                                fu_header.remain_bit << 5 |
-                                fu_header.nal_unit_type);
-
-    if (index == packet_num - 1 && last_packet_size > 0) {
-      rtp_packet_frame_.insert(
-          rtp_packet_frame_.end(), payload + index * max_payload_size_,
-          payload + index * max_payload_size_ + last_packet_size);
-    } else {
-      rtp_packet_frame_.insert(
-          rtp_packet_frame_.end(), payload + index * max_payload_size_,
-          payload + index * max_payload_size_ + max_payload_size_);
+    dst[pos++] = static_cast<uint8_t>((fu_indicator.forbidden_bit << 7) |
+                                      (fu_indicator.nal_reference_idc << 5) |
+                                      fu_indicator.nal_unit_type);
+    dst[pos++] = static_cast<uint8_t>(
+        (fu_header.start << 7) | (fu_header.end << 6) |
+        (fu_header.remain_bit << 5) | fu_header.nal_unit_type);
+    if (chunk_size > 0) {
+      std::memcpy(dst + pos, payload + index * max_payload_size_, chunk_size);
     }
 
     if (use_rtp_packet_to_send) {
-      std::unique_ptr<webrtc::RtpPacketToSend> rtp_packet =
-          std::make_unique<webrtc::RtpPacketToSend>();
-      if (rtp_packet->Build(rtp_packet_frame_.data(),
-                            rtp_packet_frame_.size())) {
+      auto rtp_packet = std::make_unique<webrtc::RtpPacketToSend>();
+      if (rtp_packet->Build(std::move(wire))) {
         rtp_packets.emplace_back(std::move(rtp_packet));
       }
     } else {
-      std::unique_ptr<RtpPacket> rtp_packet = std::make_unique<RtpPacket>();
-      if (rtp_packet->Build(rtp_packet_frame_.data(),
-                            rtp_packet_frame_.size())) {
+      auto rtp_packet = std::make_unique<RtpPacket>();
+      if (rtp_packet->Build(std::move(wire))) {
         rtp_packets.emplace_back(std::move(rtp_packet));
       }
     }
@@ -238,46 +216,41 @@ std::vector<std::unique_ptr<RtpPacket>> RtpPacketizerH264::BuildPadding(
     sequence_number_++;
     timestamp_ = rtp_timestamp;
 
-    rtp_packet_frame_.clear();
-    rtp_packet_frame_.push_back((version_ << 6) | (has_padding_ << 5) |
-                                (has_extension_ << 4) | csrc_count_);
-    rtp_packet_frame_.push_back((marker_ << 7) | payload_type);
-    rtp_packet_frame_.push_back((sequence_number_ >> 8) & 0xFF);
-    rtp_packet_frame_.push_back(sequence_number_ & 0xFF);
-    rtp_packet_frame_.push_back((timestamp_ >> 24) & 0xFF);
-    rtp_packet_frame_.push_back((timestamp_ >> 16) & 0xFF);
-    rtp_packet_frame_.push_back((timestamp_ >> 8) & 0xFF);
-    rtp_packet_frame_.push_back(timestamp_ & 0xFF);
-    rtp_packet_frame_.push_back((ssrc_ >> 24) & 0xFF);
-    rtp_packet_frame_.push_back((ssrc_ >> 16) & 0xFF);
-    rtp_packet_frame_.push_back((ssrc_ >> 8) & 0xFF);
-    rtp_packet_frame_.push_back(ssrc_ & 0xFF);
-
-    for (uint32_t index = 0; index < csrc_count_ && !csrcs_.empty(); index++) {
-      rtp_packet_frame_.push_back((csrcs_[index] >> 24) & 0xFF);
-      rtp_packet_frame_.push_back((csrcs_[index] >> 16) & 0xFF);
-      rtp_packet_frame_.push_back((csrcs_[index] >> 8) & 0xFF);
-      rtp_packet_frame_.push_back(csrcs_[index] & 0xFF);
-    }
-
+    const size_t ext_size =
+        has_extension_ ? AbsoluteSendTimeExtensionSize() : 0;
+    const size_t total_size = kFixedHeaderSize + ext_size + packet_data_size;
+    CopyOnWriteBuffer wire(total_size, total_size + 16);
+    uint8_t* dst = wire.MutableData();
+    dst[0] = static_cast<uint8_t>((version_ << 6) | (has_padding_ << 5) |
+                                  (has_extension_ << 4) | csrc_count_);
+    dst[1] = static_cast<uint8_t>((marker_ << 7) | payload_type);
+    dst[2] = static_cast<uint8_t>((sequence_number_ >> 8) & 0xFF);
+    dst[3] = static_cast<uint8_t>(sequence_number_ & 0xFF);
+    dst[4] = static_cast<uint8_t>((timestamp_ >> 24) & 0xFF);
+    dst[5] = static_cast<uint8_t>((timestamp_ >> 16) & 0xFF);
+    dst[6] = static_cast<uint8_t>((timestamp_ >> 8) & 0xFF);
+    dst[7] = static_cast<uint8_t>(timestamp_ & 0xFF);
+    dst[8] = static_cast<uint8_t>((ssrc_ >> 24) & 0xFF);
+    dst[9] = static_cast<uint8_t>((ssrc_ >> 16) & 0xFF);
+    dst[10] = static_cast<uint8_t>((ssrc_ >> 8) & 0xFF);
+    dst[11] = static_cast<uint8_t>(ssrc_ & 0xFF);
+    size_t pos = kFixedHeaderSize;
     if (has_extension_) {
-      AppendAbsoluteSendTimeExtension(rtp_packet_frame_);
+      pos += WriteAbsoluteSendTimeExtension(dst + pos);
     }
-
-    rtp_packet_frame_.insert(rtp_packet_frame_.end(), packet_data_size, 0);
-    rtp_packet_frame_.back() = kRtpPaddingSize;
+    if (packet_data_size > 0) {
+      std::memset(dst + pos, 0, packet_data_size);
+      dst[pos + packet_data_size - 1] = kRtpPaddingSize;
+    }
 
     if (use_rtp_packet_to_send) {
-      std::unique_ptr<webrtc::RtpPacketToSend> rtp_packet =
-          std::make_unique<webrtc::RtpPacketToSend>();
-      if (rtp_packet->Build(rtp_packet_frame_.data(),
-                            rtp_packet_frame_.size())) {
+      auto rtp_packet = std::make_unique<webrtc::RtpPacketToSend>();
+      if (rtp_packet->Build(std::move(wire))) {
         rtp_packets.emplace_back(std::move(rtp_packet));
       }
     } else {
-      std::unique_ptr<RtpPacket> rtp_packet = std::make_unique<RtpPacket>();
-      if (rtp_packet->Build(rtp_packet_frame_.data(),
-                            rtp_packet_frame_.size())) {
+      auto rtp_packet = std::make_unique<RtpPacket>();
+      if (rtp_packet->Build(std::move(wire))) {
         rtp_packets.emplace_back(std::move(rtp_packet));
       }
     }

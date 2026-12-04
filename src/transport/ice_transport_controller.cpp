@@ -374,9 +374,28 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
           size_t send_size = 0;
 
           if (self->enable_srtp_) {
-            const int result = self->ProtectOutgoingPacket(
-                reinterpret_cast<const char*>(packet->Buffer().data()),
-                packet->Size(), protected_packet);
+            // Only original kVideo packets retain their plaintext payload after
+            // Send() (for FEC generation and RTX history). Retransmissions,
+            // padding, FEC repair, and audio packets are never re-read after
+            // Send(), so encrypt them in-place when unique tailroom exists.
+            const bool allow_in_place =
+                packet->packet_type() != webrtc::RtpPacketMediaType::kVideo;
+            uint8_t* in_place_buf =
+                allow_in_place ? packet->MutableBufferForInPlaceProtect(16)
+                               : nullptr;
+            int result = 0;
+            if (in_place_buf) {
+              result = self->ProtectOutgoingPacketInPlace(
+                  in_place_buf, packet->Size(), &send_size);
+              send_buffer = reinterpret_cast<const char*>(in_place_buf);
+            } else {
+              result = self->ProtectOutgoingPacket(
+                  reinterpret_cast<const char*>(packet->Buffer().data()),
+                  packet->Size(), protected_packet);
+              send_buffer =
+                  reinterpret_cast<const char*>(protected_packet.data());
+              send_size = protected_packet.size();
+            }
             if (result < 0) {
               LOG_ERROR("SRTP protect failed for stream [{}]: {} ({})",
                         packet->Ssrc(),
@@ -386,10 +405,6 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
               notify_send_failure();
               return;
             }
-
-            send_buffer =
-                reinterpret_cast<const char*>(protected_packet.data());
-            send_size = protected_packet.size();
           } else {
             send_buffer =
                 reinterpret_cast<const char*>(packet->Buffer().data());
@@ -1213,7 +1228,9 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       std::shared_ptr<MediaCodec> codec = context->codec;
       frames_in_flight = codec->FramesInFlight();
     }
-    const bool encode_queue_pending = task_queue_encode_->PendingTasks() > 0;
+    const bool encode_queue_pending =
+        task_queue_encode_->PendingTasks() > 0 ||
+        encode_queue_admissions_in_flight_.load(std::memory_order_acquire) > 0;
     const bool encoder_in_flight_full =
         frames_in_flight >= kMaxEncodeFramesInFlight;
     if (encode_queue_pending || encoder_in_flight_full) {
@@ -1417,11 +1434,17 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       context->video_stage_encode_eligible_since_ms.store(clock_->CurrentTimeMs(),
                                                           std::memory_order_relaxed);
     }
-    // Release stream_senders_mutex_ before copying the CPU frame buffer and
-    // posting onto the lock-free encode queue so stats/control paths do not
-    // contend on multi-MB memcpy at 4K.
+    // Reserve the encode admission slot before unlocking stream_senders_mutex_
+    // so another capture thread cannot pass the pending-task gate during the
+    // multi-MB CPU RawFrame copy prior to PostTask().
+    encode_queue_admissions_in_flight_.fetch_add(1, std::memory_order_acq_rel);
+    struct EncodeAdmissionGuard {
+      std::atomic<int>* counter;
+      ~EncodeAdmissionGuard() {
+        if (counter) counter->fetch_sub(1, std::memory_order_acq_rel);
+      }
+    } encode_admission_guard{&encode_queue_admissions_in_flight_};
     lock.unlock();
-
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
     using StageClock = std::chrono::steady_clock;
     const auto copy_start =
@@ -3627,6 +3650,31 @@ int IceTransportController::ProtectOutgoingPacket(
   return result;
 }
 
+int IceTransportController::ProtectOutgoingPacketInPlace(
+    uint8_t* buffer, size_t size, size_t* protected_size) {
+  if (!buffer || !protected_size || size < 12 ||
+      size > static_cast<size_t>(std::numeric_limits<int>::max() - 16)) {
+    return -static_cast<int>(srtp_err_status_bad_param);
+  }
+  if (!dtls_ready_.load()) {
+    return -static_cast<int>(srtp_err_status_no_ctx);
+  }
+  const uint32_t ssrc = (static_cast<uint32_t>(buffer[8]) << 24) |
+                        (static_cast<uint32_t>(buffer[9]) << 16) |
+                        (static_cast<uint32_t>(buffer[10]) << 8) | buffer[11];
+  auto it = ssrc_to_srtp_sender_.find(ssrc);
+  if (it == ssrc_to_srtp_sender_.end() || !it->second ||
+      !it->second->valid()) {
+    return -static_cast<int>(srtp_err_status_no_ctx);
+  }
+  int len = static_cast<int>(size);
+  const int result = it->second->protectRtp(buffer, &len);
+  if (result == 0) {
+    *protected_size = static_cast<size_t>(len);
+  }
+  return result;
+}
+
 int IceTransportController::DecryptIncomingPacket(uint8_t* buffer, int* size,
                                                   uint32_t* out_ssrc) {
   if (!buffer || !size || *size < 12) {
@@ -3668,11 +3716,12 @@ int IceTransportController::DecryptIncomingPacket(uint8_t* buffer, int* size,
 int IceTransportController::OnReceiveVideoRtpPacket(const char* data,
                                                     size_t size,
                                                     uint32_t ssrc) {
+  std::shared_lock lock(stream_receivers_mutex_);
   const auto name_it = ssrc_to_name_.find(ssrc);
   if (name_it != ssrc_to_name_.end()) {
-    std::shared_lock lock(stream_receivers_mutex_);
     const auto recv_it = stream_receivers_.find(name_it->second);
-    if (recv_it != stream_receivers_.end()) {
+    if (recv_it != stream_receivers_.end() && recv_it->second &&
+        recv_it->second->transceiver) {
       return recv_it->second->transceiver->OnReceiveRtpPacket(data, size);
     }
   }
@@ -3682,11 +3731,12 @@ int IceTransportController::OnReceiveVideoRtpPacket(const char* data,
 int IceTransportController::OnReceiveAudioRtpPacket(const char* data,
                                                     size_t size,
                                                     uint32_t ssrc) {
+  std::shared_lock lock(stream_receivers_mutex_);
   const auto name_it = ssrc_to_name_.find(ssrc);
   if (name_it != ssrc_to_name_.end()) {
-    std::shared_lock lock(stream_receivers_mutex_);
     const auto recv_it = stream_receivers_.find(name_it->second);
-    if (recv_it != stream_receivers_.end()) {
+    if (recv_it != stream_receivers_.end() && recv_it->second &&
+        recv_it->second->transceiver) {
       return recv_it->second->transceiver->OnReceiveRtpPacket(data, size);
     }
   }
@@ -3696,11 +3746,12 @@ int IceTransportController::OnReceiveAudioRtpPacket(const char* data,
 
 int IceTransportController::OnReceiveDataRtpPacket(const char* data,
                                                    size_t size, uint32_t ssrc) {
+  std::shared_lock lock(stream_receivers_mutex_);
   const auto name_it = ssrc_to_name_.find(ssrc);
   if (name_it != ssrc_to_name_.end()) {
-    std::shared_lock lock(stream_receivers_mutex_);
     const auto recv_it = stream_receivers_.find(name_it->second);
-    if (recv_it != stream_receivers_.end()) {
+    if (recv_it != stream_receivers_.end() && recv_it->second &&
+        recv_it->second->transceiver) {
       return recv_it->second->transceiver->OnReceiveRtpPacket(data, size);
     }
   } else {
@@ -3713,9 +3764,11 @@ int IceTransportController::OnReceiveDataRtpPacket(const char* data,
 int IceTransportController::OnReceiveDataAckRtpPacket(
     const char* data, size_t size, uint32_t ssrc,
     const std::string& channel_name) {
-  if (stream_senders_.find(channel_name) != stream_senders_.end()) {
-    auto data_sender_context = stream_senders_[channel_name];
-    data_sender_context->transceiver->OnReceiveRtpPacket(data, size);
+  std::shared_lock lock(stream_senders_mutex_);
+  const auto sender_it = stream_senders_.find(channel_name);
+  if (sender_it != stream_senders_.end() && sender_it->second &&
+      sender_it->second->transceiver) {
+    return sender_it->second->transceiver->OnReceiveRtpPacket(data, size);
   }
 
   return -1;

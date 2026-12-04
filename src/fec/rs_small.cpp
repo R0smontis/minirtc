@@ -290,6 +290,60 @@ MINIRTC_TARGET_AVX2 inline size_t ScaleCopy4Avx2(
   }
   return i;
 }
+#elif defined(MINIRTC_RS_NEON)
+inline size_t MultiplyAdd4Neon(uint8_t* dst0, uint8_t* dst1, uint8_t* dst2,
+                               uint8_t* dst3, const uint8_t* src, size_t size,
+                               const uint8_t c[4], const Field& gf) {
+  const uint8x16_t l0 = vld1q_u8(gf.low[c[0]].data());
+  const uint8x16_t h0 = vld1q_u8(gf.high[c[0]].data());
+  const uint8x16_t l1 = vld1q_u8(gf.low[c[1]].data());
+  const uint8x16_t h1 = vld1q_u8(gf.high[c[1]].data());
+  const uint8x16_t l2 = vld1q_u8(gf.low[c[2]].data());
+  const uint8x16_t h2 = vld1q_u8(gf.high[c[2]].data());
+  const uint8x16_t l3 = vld1q_u8(gf.low[c[3]].data());
+  const uint8x16_t h3 = vld1q_u8(gf.high[c[3]].data());
+  const uint8x16_t mask = vdupq_n_u8(0x0f);
+  size_t i = 0;
+  for (; i + 16 <= size; i += 16) {
+    const uint8x16_t v = vld1q_u8(src + i);
+    const uint8x16_t lo = vandq_u8(v, mask);
+    const uint8x16_t hi = vshrq_n_u8(v, 4);
+    auto accum = [&](uint8_t* dst, uint8x16_t l, uint8x16_t h) {
+      const uint8x16_t prod = veorq_u8(vqtbl1q_u8(l, lo), vqtbl1q_u8(h, hi));
+      vst1q_u8(dst + i, veorq_u8(vld1q_u8(dst + i), prod));
+    };
+    accum(dst0, l0, h0);
+    accum(dst1, l1, h1);
+    accum(dst2, l2, h2);
+    accum(dst3, l3, h3);
+  }
+  return i;
+}
+
+inline size_t ScaleCopy4Neon(uint8_t* dst0, uint8_t* dst1, uint8_t* dst2,
+                             uint8_t* dst3, const uint8_t* src, size_t size,
+                             const uint8_t c[4], const Field& gf) {
+  const uint8x16_t l0 = vld1q_u8(gf.low[c[0]].data());
+  const uint8x16_t h0 = vld1q_u8(gf.high[c[0]].data());
+  const uint8x16_t l1 = vld1q_u8(gf.low[c[1]].data());
+  const uint8x16_t h1 = vld1q_u8(gf.high[c[1]].data());
+  const uint8x16_t l2 = vld1q_u8(gf.low[c[2]].data());
+  const uint8x16_t h2 = vld1q_u8(gf.high[c[2]].data());
+  const uint8x16_t l3 = vld1q_u8(gf.low[c[3]].data());
+  const uint8x16_t h3 = vld1q_u8(gf.high[c[3]].data());
+  const uint8x16_t mask = vdupq_n_u8(0x0f);
+  size_t i = 0;
+  for (; i + 16 <= size; i += 16) {
+    const uint8x16_t v = vld1q_u8(src + i);
+    const uint8x16_t lo = vandq_u8(v, mask);
+    const uint8x16_t hi = vshrq_n_u8(v, 4);
+    vst1q_u8(dst0 + i, veorq_u8(vqtbl1q_u8(l0, lo), vqtbl1q_u8(h0, hi)));
+    vst1q_u8(dst1 + i, veorq_u8(vqtbl1q_u8(l1, lo), vqtbl1q_u8(h1, hi)));
+    vst1q_u8(dst2 + i, veorq_u8(vqtbl1q_u8(l2, lo), vqtbl1q_u8(h2, hi)));
+    vst1q_u8(dst3 + i, veorq_u8(vqtbl1q_u8(l3, lo), vqtbl1q_u8(h3, hi)));
+  }
+  return i;
+}
 #endif
 
 // dst ^= coefficient * src. Unaligned loads are supported; the scalar tail
@@ -386,7 +440,7 @@ inline void ScaleCopy(uint8_t* dst, const uint8_t* src, size_t size,
   Scale(dst, size, coefficient, gf);
 }
 
-#if defined(MINIRTC_RS_X86)
+#if defined(MINIRTC_RS_X86) || defined(MINIRTC_RS_NEON)
 inline void MultiplyAddTail(uint8_t* dst, const uint8_t* src, size_t offset,
                             size_t size, uint8_t coefficient, const Field& gf) {
   if (!coefficient || offset >= size) return;
@@ -405,7 +459,15 @@ inline void ScaleCopyTail(uint8_t* dst, const uint8_t* src, size_t offset,
 void MultiplyAdd4(uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3,
                   const uint8_t* src, size_t size, const uint8_t c[4],
                   const Field& gf) {
-#if defined(MINIRTC_RS_X86)
+#if defined(MINIRTC_RS_NEON)
+  const size_t done =
+      MultiplyAdd4Neon(dst0, dst1, dst2, dst3, src, size, c, gf);
+  MultiplyAddTail(dst0, src, done, size, c[0], gf);
+  MultiplyAddTail(dst1, src, done, size, c[1], gf);
+  MultiplyAddTail(dst2, src, done, size, c[2], gf);
+  MultiplyAddTail(dst3, src, done, size, c[3], gf);
+  return;
+#elif defined(MINIRTC_RS_X86)
   if (CpuSimd() == SimdKind::kAvx2) {
     const size_t done =
         MultiplyAdd4Avx2(dst0, dst1, dst2, dst3, src, size, c, gf);
@@ -425,7 +487,14 @@ void MultiplyAdd4(uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3,
 void ScaleCopy4(uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3,
                 const uint8_t* src, size_t size, const uint8_t c[4],
                 const Field& gf) {
-#if defined(MINIRTC_RS_X86)
+#if defined(MINIRTC_RS_NEON)
+  const size_t done = ScaleCopy4Neon(dst0, dst1, dst2, dst3, src, size, c, gf);
+  ScaleCopyTail(dst0, src, done, size, c[0], gf);
+  ScaleCopyTail(dst1, src, done, size, c[1], gf);
+  ScaleCopyTail(dst2, src, done, size, c[2], gf);
+  ScaleCopyTail(dst3, src, done, size, c[3], gf);
+  return;
+#elif defined(MINIRTC_RS_X86)
   if (CpuSimd() == SimdKind::kAvx2) {
     const size_t done =
         ScaleCopy4Avx2(dst0, dst1, dst2, dst3, src, size, c, gf);

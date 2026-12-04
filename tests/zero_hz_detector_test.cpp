@@ -214,10 +214,18 @@ void TestChromaOnlyChange() {
   d.Evaluate(&f.frame, nullptr, 0, false);
   d.Evaluate(&f.frame, nullptr, 1000, false);  // idle
   CHECK(d.idle());
-  // Pure chroma change (e.g. color flash) must wake.
+  // Pure U (Cb) change must wake.
   f.uv()[0] ^= 0x80;
   CHECK(d.Evaluate(&f.frame, nullptr, 1010, false) ==
-          ZeroHzFrameDetector::Verdict::kEncode);
+        ZeroHzFrameDetector::Verdict::kEncode);
+  // Re-enter idle, then verify pure V (Cr, odd byte) change also wakes.
+  d.Evaluate(&f.frame, nullptr, 1026, false);
+  CHECK(d.Evaluate(&f.frame, nullptr, 2026, false) ==
+        ZeroHzFrameDetector::Verdict::kDrop);
+  CHECK(d.idle());
+  f.uv()[1] ^= 0x80;
+  CHECK(d.Evaluate(&f.frame, nullptr, 2036, false) ==
+        ZeroHzFrameDetector::Verdict::kEncode);
 }
 
 void Benchmark4K() {

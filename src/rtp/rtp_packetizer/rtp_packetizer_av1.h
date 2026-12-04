@@ -59,8 +59,6 @@ class RtpPacketizerAv1 : public RtpPacketizer {
   uint8_t av1_aggr_header_ = 0;
   bool current_frame_is_key_frame_ = false;
 
- private:
-  std::vector<uint8_t> rtp_packet_frame_;
 };
 }  // namespace minirtc
 

@@ -283,6 +283,15 @@ class RtpPacket {
   // Entire RTP buffer
   const CopyOnWriteBuffer &Buffer() const { return buffer_; }
   size_t Size() const { return size_; }
+  // Returns writable storage for in-place SRTP protection when the packet owns
+  // the sole COW reference and has at least `extra_tailroom` bytes of spare
+  // capacity past `size_`. Never mutates shared buffers or reallocates.
+  uint8_t *MutableBufferForInPlaceProtect(size_t extra_tailroom) {
+    if (!buffer_.IsUnique() || buffer_.capacity() < size_ + extra_tailroom) {
+      return nullptr;
+    }
+    return buffer_.MutableData();
+  }
 
   // Header
   const uint8_t *Header() const { return buffer_.data(); };

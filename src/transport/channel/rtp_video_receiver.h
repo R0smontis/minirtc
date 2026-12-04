@@ -292,6 +292,7 @@ class RtpVideoReceiver : public ThreadBase {
   std::unique_ptr<RtpFecReceiver> fec_receiver_;
   std::unordered_map<uint64_t, uint16_t> fua_end_sequence_numbers_;
   std::unordered_map<uint64_t, uint16_t> fua_start_sequence_numbers_;
+  std::unordered_map<uint32_t, uint32_t> frame_packet_counts_;
 
  private:
   std::thread rtcp_thread_;

@@ -37,31 +37,40 @@ bool RtpPacketizerH265::AppendPacket(Packets& packets, uint32_t timestamp,
                                      bool to_send, bool marker, bool padding,
                                      const uint8_t* prefix, size_t prefix_size,
                                      const uint8_t* data, size_t size) {
-  auto& wire = wire_scratch_;
-  wire.clear();
-  wire.reserve(kFixedHeaderSize + 8 + prefix_size + size);
-  wire.resize(kFixedHeaderSize);
-  wire[0] =
-      0x80 | (padding ? 0x20 : 0) | (HasAbsoluteSendTimeExtension() ? 0x10 : 0);
-  wire[1] = (marker ? 0x80 : 0) | (padding ? rtp::H265 - 1 : rtp::H265);
-  ByteWriter<uint16_t>::WriteBigEndian(wire.data() + 2, ++sequence_);
-  ByteWriter<uint32_t>::WriteBigEndian(wire.data() + 4, timestamp);
-  ByteWriter<uint32_t>::WriteBigEndian(wire.data() + 8, ssrc_);
-  AppendAbsoluteSendTimeExtension(wire);
-  if (prefix_size) wire.insert(wire.end(), prefix, prefix + prefix_size);
+  const bool has_ext = HasAbsoluteSendTimeExtension();
+  const size_t ext_size = has_ext ? AbsoluteSendTimeExtensionSize() : 0;
+  const size_t total_size = kFixedHeaderSize + ext_size + prefix_size + size;
+  CopyOnWriteBuffer wire(total_size, total_size + 16);
+  uint8_t* dst = wire.MutableData();
+  dst[0] = static_cast<uint8_t>(0x80 | (padding ? 0x20 : 0) |
+                                (has_ext ? 0x10 : 0));
+  dst[1] = static_cast<uint8_t>((marker ? 0x80 : 0) |
+                                (padding ? rtp::H265 - 1 : rtp::H265));
+  ByteWriter<uint16_t>::WriteBigEndian(dst + 2, ++sequence_);
+  ByteWriter<uint32_t>::WriteBigEndian(dst + 4, timestamp);
+  ByteWriter<uint32_t>::WriteBigEndian(dst + 8, ssrc_);
+  size_t pos = kFixedHeaderSize;
+  if (has_ext) {
+    pos += WriteAbsoluteSendTimeExtension(dst + pos);
+  }
+  if (prefix_size > 0) {
+    std::memcpy(dst + pos, prefix, prefix_size);
+    pos += prefix_size;
+  }
   if (padding) {
-    wire.resize(wire.size() + size, 0);
-    wire.back() = 1;
-  } else {
-    wire.insert(wire.end(), data, data + size);
+    if (size > 0) {
+      std::memset(dst + pos, 0, size);
+      dst[pos + size - 1] = 1;
+    }
+  } else if (size > 0) {
+    std::memcpy(dst + pos, data, size);
   }
   std::unique_ptr<RtpPacket> packet;
   if (to_send)
     packet = std::make_unique<webrtc::RtpPacketToSend>();
   else
     packet = std::make_unique<RtpPacket>();
-  if (!packet->Build(wire.data(), static_cast<uint32_t>(wire.size())))
-    return false;
+  if (!packet->Build(std::move(wire))) return false;
   packets.push_back(std::move(packet));
   return true;
 }

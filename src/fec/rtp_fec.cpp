@@ -302,6 +302,9 @@ struct RtpFecReceiver::Block {
   size_t k = 0, r = 0, size = 0;
   int64_t arrival = 0;
   bool done = false;
+  uint64_t source_mask = 0;
+  size_t have_sources = 0;
+  size_t repair_count = 0;
   FecSymbols repairs;
   std::vector<bool> present;
 };
@@ -324,16 +327,20 @@ void RtpFecReceiver::Expire(int64_t now_ms) {
       if (now_ms < i->second->arrival ||
           now_ms - i->second->arrival >= kFecWindowMs) {
         if (!i->second->done) ++stats_.expired_blocks;
+        RemoveActiveBlock(i->first);
         i = blocks_.erase(i);
       } else
         ++i;
     }
-    source_order_.clear();
     block_order_.clear();
     for (const auto& kv : sources_)
       source_order_.emplace_back(kv.second.arrival, kv.first);
     for (const auto& kv : blocks_)
       block_order_.emplace_back(kv.second->arrival, kv.first);
+    std::sort(source_order_.begin(), source_order_.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::sort(block_order_.begin(), block_order_.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
   } else {
     while (!source_order_.empty() &&
            now_ms - source_order_.front().first >= kFecWindowMs) {
@@ -350,25 +357,29 @@ void RtpFecReceiver::Expire(int64_t now_ms) {
       auto it = blocks_.find(front.second);
       if (it != blocks_.end() && it->second->arrival == front.first) {
         if (!it->second->done) ++stats_.expired_blocks;
+        RemoveActiveBlock(it->first);
         blocks_.erase(it);
       }
       block_order_.pop_front();
     }
   }
-  active_blocks_.erase(
-      std::remove_if(active_blocks_.begin(), active_blocks_.end(),
-                     [&](const Key& key) {
-                       auto it = blocks_.find(key);
-                       return it == blocks_.end() || it->second->done;
-                     }),
-      active_blocks_.end());
   last_now_ms_ = now_ms;
 }
 
-void RtpFecReceiver::Cache(const uint8_t* p, size_t size, int64_t now_ms) {
+void RtpFecReceiver::RemoveActiveBlock(const Key& key) {
+  auto ts_it = active_blocks_by_ts_.find(key.first);
+  if (ts_it == active_blocks_by_ts_.end()) return;
+  auto& keys = ts_it->second;
+  keys.erase(std::remove(keys.begin(), keys.end(), key), keys.end());
+  if (keys.empty()) {
+    active_blocks_by_ts_.erase(ts_it);
+  }
+}
+
+bool RtpFecReceiver::Cache(const uint8_t* p, size_t size, int64_t now_ms) {
   const uint16_t seq = Read16(p + 2);
   // A duplicate must not refresh the retention deadline.
-  if (sources_.count(seq)) return;
+  if (sources_.count(seq)) return false;
   while (sources_.size() >= 512 && !source_order_.empty()) {
     const auto front = source_order_.front();
     source_order_.pop_front();
@@ -386,6 +397,7 @@ void RtpFecReceiver::Cache(const uint8_t* p, size_t size, int64_t now_ms) {
   src.arrival = now_ms;
   sources_.emplace(seq, std::move(src));
   source_order_.emplace_back(now_ms, seq);
+  return true;
 }
 
 FecSymbols RtpFecReceiver::AddPacket(const uint8_t* p, size_t size,
@@ -400,17 +412,42 @@ FecSymbols RtpFecReceiver::AddPacket(const uint8_t* p, size_t size,
   if ((p[1] & 127) == media_pt_ && Read32(p + 8) == media_ssrc_ &&
       size <= kFecMaxMediaPacket) {
     ++stats_.source_packets;
-    Cache(p, size, now_ms);
+    const bool newly_cached = Cache(p, size, now_ms);
     const uint32_t ts = Read32(p + 4);
     const uint16_t seq = Read16(p + 2);
-    for (size_t idx = 0; idx < active_blocks_.size(); ++idx) {
-      auto it = blocks_.find(active_blocks_[idx]);
-      if (it == blocks_.end() || it->second->done) continue;
-      auto& blk = *it->second;
-      if (blk.timestamp != ts ||
-          static_cast<uint16_t>(seq - blk.base) >= blk.k)
-        continue;
-      TryDecode(blk, &recovered);
+    if (newly_cached) {
+      auto ts_it = active_blocks_by_ts_.find(ts);
+      if (ts_it != active_blocks_by_ts_.end()) {
+        auto& keys = ts_it->second;
+        for (size_t idx = 0; idx < keys.size();) {
+          const Key key = keys[idx];
+          auto it = blocks_.find(key);
+          if (it == blocks_.end() || it->second->done) {
+            keys.erase(keys.begin() + static_cast<ptrdiff_t>(idx));
+            continue;
+          }
+          auto& blk = *it->second;
+          const uint16_t offset = static_cast<uint16_t>(seq - blk.base);
+          if (offset < blk.k) {
+            const uint64_t bit = uint64_t{1} << offset;
+            if ((blk.source_mask & bit) == 0) {
+              blk.source_mask |= bit;
+              ++blk.have_sources;
+            }
+            if (blk.have_sources + blk.repair_count >= blk.k) {
+              TryDecode(blk, &recovered);
+            }
+          }
+          if (blk.done) {
+            keys.erase(keys.begin() + static_cast<ptrdiff_t>(idx));
+          } else {
+            ++idx;
+          }
+        }
+        if (keys.empty()) {
+          active_blocks_by_ts_.erase(ts_it);
+        }
+      }
     }
   } else if ((p[1] & 127) == kRsFecPayloadType &&
              Read32(p + 8) == repair_ssrc_ && size - header >= kFecHeaderSize) {
@@ -434,6 +471,7 @@ FecSymbols RtpFecReceiver::AddPacket(const uint8_t* p, size_t size,
         auto bit = blocks_.find(front.second);
         if (bit != blocks_.end() && bit->second->arrival == front.first) {
           if (!bit->second->done) ++stats_.expired_blocks;
+          RemoveActiveBlock(bit->first);
           blocks_.erase(bit);
           break;
         }
@@ -441,6 +479,7 @@ FecSymbols RtpFecReceiver::AddPacket(const uint8_t* p, size_t size,
       if (blocks_.size() >= 64) {
         auto first = blocks_.begin();
         if (!first->second->done) ++stats_.expired_blocks;
+        RemoveActiveBlock(first->first);
         blocks_.erase(first);
       }
       auto block = std::make_unique<Block>();
@@ -452,9 +491,17 @@ FecSymbols RtpFecReceiver::AddPacket(const uint8_t* p, size_t size,
       block->arrival = now_ms;
       block->repairs.resize(r);
       block->present.assign(r, false);
+      for (size_t i = 0; i < k; ++i) {
+        const auto sit = sources_.find(uint16_t(block->base + i));
+        if (sit != sources_.end() &&
+            Read32(sit->second.bytes.data() + 4) == block->timestamp) {
+          block->source_mask |= (uint64_t{1} << i);
+          ++block->have_sources;
+        }
+      }
       it = blocks_.emplace(key, std::move(block)).first;
       block_order_.emplace_back(now_ms, key);
-      active_blocks_.push_back(key);
+      active_blocks_by_ts_[key.first].push_back(key);
     }
     auto& b = *it->second;
     if (b.k != k || b.r != r || b.size != symbol_size) {
@@ -464,8 +511,12 @@ FecSymbols RtpFecReceiver::AddPacket(const uint8_t* p, size_t size,
     if (b.done || b.present[id - k]) return recovered;
     b.repairs[id - k].assign(h + kFecHeaderSize, p + size);
     b.present[id - k] = true;
+    ++b.repair_count;
     ++stats_.repair_packets;
-    TryDecode(b, &recovered);
+    if (b.have_sources + b.repair_count >= b.k) {
+      TryDecode(b, &recovered);
+      if (b.done) RemoveActiveBlock(key);
+    }
   } else {
     ++stats_.rejected_packets;
   }
@@ -476,6 +527,7 @@ FecSymbols RtpFecReceiver::AddPacket(const uint8_t* p, size_t size,
 void RtpFecReceiver::TryDecode(Block& b, FecSymbols* recovered) {
   if (b.done) return;
   size_t have = 0;
+  uint64_t verified_mask = 0;
   std::array<const std::vector<uint8_t>*, kFecWideMaxSources> present{};
   for (size_t i = 0; i < b.k; ++i) {
     const auto it = sources_.find(uint16_t(b.base + i));
@@ -489,16 +541,17 @@ void RtpFecReceiver::TryDecode(Block& b, FecSymbols* recovered) {
       return;
     }
     present[i] = &bytes;
+    verified_mask |= (uint64_t{1} << i);
     ++have;
   }
+  b.source_mask = verified_mask;
+  b.have_sources = have;
   if (have == b.k) {
     b.done = true;
     b.repairs.clear();
     return;
   }
-  const size_t repairs = std::count(b.present.begin(), b.present.end(), true);
-  if (have + repairs < b.k) return;
-  // Decode only once, and only when enough distinct symbols exist.
+  if (have + b.repair_count < b.k) return;
   b.done = true;
   auto& decoder = decoder_;
   if (!decoder.Reset(b.k, b.r, b.size)) {

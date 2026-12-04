@@ -43,9 +43,6 @@ class RtpPacketizerGeneric : public RtpPacketizer {
   uint16_t extension_len_;
   uint8_t* extension_data_;
 
- private:
- private:
-  std::vector<uint8_t> rtp_packet_frame_;
 };
 }  // namespace minirtc
 
