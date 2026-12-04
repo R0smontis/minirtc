@@ -53,6 +53,7 @@ class VideoToolboxEncoder : public MediaCodec {
   void RequestQualityRefresh() override;
 
   int SetTargetBitrate(int bitrate) override;
+  void SetMaxBitrate(int max_bitrate) override;
 
   int SetTargetFrameRate(int frame_rate) override;
 

@@ -1,5 +1,6 @@
 #include "svt_av1_encoder.h"
 
+#include <algorithm>
 #include <limits>
 #include <new>
 
@@ -299,6 +300,11 @@ int SvtAv1Encoder::SetTargetBitrate(int bitrate) {
   target_bitrate_ = target_bitrate;
   enc_config_ = updated_config;
   return 0;
+}
+
+void SvtAv1Encoder::SetMaxBitrate(int max_bitrate) {
+  if (max_bitrate <= 0) return;
+  max_bitrate_ = std::clamp(max_bitrate, 1'000'000, kMaxCustomBitrateBps);
 }
 
 int SvtAv1Encoder::GetResolution(int* width, int* height) const {

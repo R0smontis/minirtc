@@ -1,5 +1,6 @@
 #include "openh264_encoder.h"
 
+#include <algorithm>
 #include <chrono>
 
 #include "libyuv.h"
@@ -483,6 +484,11 @@ int OpenH264Encoder::SetTargetBitrate(int bitrate) {
   encoder_params_.iTargetBitrate = new_target_bitrate;
   encoder_params_.sSpatialLayers[0].iSpatialBitrate = new_target_bitrate;
   return 0;
+}
+
+void OpenH264Encoder::SetMaxBitrate(int max_bitrate) {
+  if (max_bitrate <= 0) return;
+  max_bitrate_ = std::clamp(max_bitrate, 1'000'000, kMaxCustomBitrateBps);
 }
 
 int OpenH264Encoder::SetTargetFrameRate(int frame_rate) {

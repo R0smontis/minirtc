@@ -250,8 +250,11 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   controller_ = std::make_unique<CongestionControl>(
       starting_bitrates_, disable_receiver_padding_probing_);
   if (const int limit = video_bitrate_limit_bps_.load(std::memory_order_relaxed);
-      limit > 0)
+      limit > 0) {
     controller_->SetMaxTotalAllocatedBitrate(DataRate::BitsPerSec(limit));
+    controller_->SetMaxTargetBitrate(
+        DataRate::BitsPerSec(std::max(limit, MaxNetworkBitrateCap())));
+  }
   const int relay_path_state =
       relay_path_state_.load(std::memory_order_acquire);
   if (relay_path_state >= 0) {
@@ -2089,7 +2092,11 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
       VideoAdaptationPolicy::IsCaptureLimited(
           effective_fps_cap, capture_limited_metrics_ready, capture_limited_fps,
           context->measured_encoded_frame_rate, balanced);
+  const bool in_encoder_cold_start_grace =
+      VideoAdaptationPolicy::InEncoderColdStartGrace(
+          now_ms, context->source_resolution_initialized_ms);
   const bool startup_critical_encode_backlog_candidate =
+      !in_encoder_cold_start_grace &&
       queue_delay_ms >= kCriticalQueueDelayMs &&
       (!context->encoded_frame_rate_ready ||
        context->measured_encoded_frame_rate < kCriticalFrameRate);
@@ -2922,15 +2929,15 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
   // a hardware ceiling so network recovery alone cannot probe straight back
   // into the same overload. Capture- or network-limited downgrades carry no
   // such evidence and leave the ceiling unset.
-  if ((sustained_encode_backlog || startup_critical_encode_backlog ||
-       sustained_high_encode_queue_drop) &&
-      !capture_limited) {
+  if (VideoAdaptationPolicy::ShouldLatchEncoderThroughputCeiling(
+          sustained_encode_backlog, sustained_high_encode_queue_drop,
+          context->encoded_frame_rate_ready, capture_limited)) {
     // The downgrade target is the size the stream is moving to because the
     // larger one saturated: it is the largest size still considered safe, so
     // it becomes the ceiling's blocking boundary.
     context->encoder_throughput_ceiling.Set(bw, bh, nw, nh,
-                                         context->measured_encoded_frame_rate,
-                                         now_ms);
+                                            context->measured_encoded_frame_rate,
+                                            now_ms);
   }
   context->last_resolution_change_ms = now_ms;
   // A smaller output does not establish that the failed larger size works.
@@ -4167,16 +4174,9 @@ bool IceTransportController::InstallSrtpSessions() {
 }
 
 int IceTransportController::UpdateVideoBitrateLimit(int max_bitrate_bps) {
-  // The acceptance range is a stable API contract — [0, 100M] before and after
-  // D2 — so a gallery demand at the top tier never invalidates the whole
-  // settings batch. The applied budget is clamped to the process network
-  // ceiling (env-overridable): a demand above the ceiling cannot be realized
-  // on the wire anyway, and an env-capped control arm degrades gracefully
-  // instead of rejecting what the default build accepts.
   if (!is_running_.load() || !task_queue_cc_ || max_bitrate_bps < 0 ||
-      max_bitrate_bps > 100'000'000) return -1;
-  const int effective_bitrate_bps =
-      std::min(max_bitrate_bps, MaxNetworkBitrateCap());
+      max_bitrate_bps > kMaxCustomBitrateBps) return -1;
+  const int effective_bitrate_bps = ClampRequestedBitrateLimit(max_bitrate_bps);
   std::weak_ptr<IceTransportController> weak = shared_from_this();
   return task_queue_cc_->PostTask([weak, effective_bitrate_bps] {
     auto self = weak.lock();
@@ -4335,19 +4335,37 @@ int IceTransportController::UpdateVideoSettings(
     const auto& current_config = self->media_config_;
     ResolutionAdapter adapter(quality, frame_rate, current_config.video_content_type,
                               preference);
+    const int64_t transport_bitrate =
+        self->video_transport_bitrate_bps_.load(std::memory_order_relaxed);
+    const int fallback_bitrate =
+        transport_bitrate > MINIRTC_INIT_BITRATE
+            ? static_cast<int>(std::min<int64_t>(
+                  transport_bitrate, std::numeric_limits<int>::max()))
+            : MINIRTC_INIT_BITRATE;
+    const bool native_original_ceiling =
+        preference == MiniRtcVideoDegradationPreference::MaintainResolution &&
+        quality == MiniRtcVideoQualityHigh &&
+        self->video_resolution_width_ == 0 &&
+        self->video_resolution_height_ == 0;
     for (auto& [name, context] : self->stream_senders_) {
       if (!context || context->type != StreamType::kVideo) continue;
       auto config = current_config;
       config.max_frame_rate = frame_rate;
       config.video_degradation_preference = preference;
-      config.init_width = context->target_width.value_or(config.init_width);
-      config.init_height = context->target_height.value_or(config.init_height);
-      config.init_bitrate =
-          context->applied_target_bitrate.value_or(MINIRTC_INIT_BITRATE);
+      config.init_bitrate = context->applied_target_bitrate.value_or(
+          context->desired_target_bitrate.value_or(fallback_bitrate));
       if (context->source_width > 0 && context->source_height > 0) {
-        adapter.GetResolution(config.init_bitrate, context->source_width,
-                              context->source_height, &config.init_width,
-                              &config.init_height);
+        if (native_original_ceiling) {
+          config.init_width = context->source_width;
+          config.init_height = context->source_height;
+        } else {
+          adapter.GetResolution(config.init_bitrate, context->source_width,
+                                context->source_height, &config.init_width,
+                                &config.init_height);
+        }
+      } else {
+        config.init_width = context->target_width.value_or(config.init_width);
+        config.init_height = context->target_height.value_or(config.init_height);
       }
       encoders.push_back({name, context, context->codec, config});
     }
@@ -4425,6 +4443,9 @@ int IceTransportController::UpdateVideoSettings(
       if (prepared.width > 0 && prepared.height > 0) {
         context->target_width = prepared.width;
         context->target_height = prepared.height;
+      } else if (native_original_ceiling) {
+        context->target_width.reset();
+        context->target_height.reset();
       }
       context->initial_resolution_recovery = true;
       context->native_resolution_probe_attempted = false;
@@ -4593,6 +4614,8 @@ std::shared_ptr<MediaCodec> IceTransportController::CreateVideoCodec(
     {
       std::shared_lock lock(stream_senders_mutex_);
       config = media_config_;
+      config.max_bitrate = EffectiveEncoderBitrateCap(
+          video_bitrate_limit_bps_.load(std::memory_order_relaxed));
       if (context->desired_target_bitrate.value_or(0) > 0) {
         config.init_bitrate = *context->desired_target_bitrate;
         config.average_bitrate = config.init_bitrate;
@@ -5078,6 +5101,48 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
                          VideoAdaptationPolicy::
                              kStaticContentExitHoldMs) {
             context->freeze_resolution = false;
+          }
+
+          if (!allow_spatial_downgrade) {
+            int locked_width = source_width;
+            int locked_height = source_height;
+            const bool native_original_ceiling =
+                video_quality_ == MiniRtcVideoQualityHigh &&
+                video_resolution_width_ == 0 && video_resolution_height_ == 0;
+            if (!native_original_ceiling &&
+                resolution_adapter_->GetResolution(
+                    std::numeric_limits<int>::max(), source_width,
+                    source_height, &locked_width, &locked_height) != 0) {
+              continue;
+            }
+            context->mapped_target_width = locked_width;
+            context->mapped_target_height = locked_height;
+            context->ResetPendingBandwidthMapping();
+            const bool use_native =
+                static_cast<int64_t>(locked_width) * locked_height >=
+                static_cast<int64_t>(source_width) * source_height;
+            if (use_native) {
+              if (context->target_width.has_value() ||
+                  context->target_height.has_value()) {
+                context->target_width.reset();
+                context->target_height.reset();
+                context->last_resolution_change_ms = now_ms;
+                context->ResetEncodedFrameRateTracking();
+                context->ResetEncoderQualityTracking();
+                context->ResetEncodeQueueDelayTracking();
+                context->post_upgrade_protection_until_ms = 0;
+              }
+            } else if (context->target_width != locked_width ||
+                       context->target_height != locked_height) {
+              context->target_width = locked_width;
+              context->target_height = locked_height;
+              context->last_resolution_change_ms = now_ms;
+              context->ResetEncodedFrameRateTracking();
+              context->ResetEncoderQualityTracking();
+              context->ResetEncodeQueueDelayTracking();
+              context->post_upgrade_protection_until_ms = 0;
+            }
+            continue;
           }
 
           int target_width = -1;
@@ -5718,20 +5783,23 @@ void IceTransportController::ApplyVideoBitrateOnEncodeQueue(
     const std::string& channel_name,
     const std::shared_ptr<StreamContext>& context) {
   int target_bitrate;
+  int active_limit = 0;
   {
     std::shared_lock lock(stream_senders_mutex_);
     target_bitrate = context->desired_target_bitrate.value_or(0);
     const int applied = context->applied_target_bitrate.value_or(0);
-    const int limit = video_bitrate_limit_bps_.load(std::memory_order_relaxed);
+    active_limit = video_bitrate_limit_bps_.load(std::memory_order_relaxed);
     if (!ShouldApplyEncoderBitrate(target_bitrate, applied,
                                    clock_->CurrentTimeMs() -
                                        context->last_bitrate_write_ms,
-                                   limit > 0 && applied > limit))
+                                   active_limit > 0 && applied > active_limit))
       return;
   }
 
   // Codec creation, bitrate writes and frame submissions share this queue.
   // No control-only task can occupy the slot reserved for a captured frame.
+  context->codec->SetMaxBitrate(
+      EffectiveEncoderBitrateCap(std::max(active_limit, target_bitrate)));
   const int result = context->codec->SetTargetBitrate(target_bitrate);
   const int64_t now_ms = clock_->CurrentTimeMs();
   if (result != 0) {

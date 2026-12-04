@@ -974,6 +974,16 @@ int WmfVideoEncoder::SetTargetBitrate(int bitrate) {
   });
 }
 
+void WmfVideoEncoder::SetMaxBitrate(int max_bitrate) {
+  if (max_bitrate <= 0) return;
+  const int clamped = std::clamp(max_bitrate, 1'000'000, kMaxCustomBitrateBps);
+  impl_->worker_.Call([&] {
+    impl_->config_.max_bitrate = clamped;
+    if (impl_->fallback_) impl_->fallback_->SetMaxBitrate(clamped);
+    return 0;
+  });
+}
+
 int WmfVideoEncoder::SetTargetFrameRate(int frame_rate) {
   if (frame_rate <= 0 || frame_rate > 240) return -1;
   return impl_->worker_.Call([&] {

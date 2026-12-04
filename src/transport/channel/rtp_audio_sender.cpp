@@ -14,14 +14,14 @@ constexpr uint32_t kOpusRtpClockRate = 48'000;
 
 }  // namespace
 
-RtpAudioSender::RtpAudioSender() { SetPeriod(std::chrono::milliseconds(5)); }
+RtpAudioSender::RtpAudioSender() { SetPeriod(std::chrono::milliseconds(25)); }
 
 RtpAudioSender::RtpAudioSender(std::shared_ptr<SystemClock> clock,
                                std::shared_ptr<IOStatistics> io_statistics)
     : ssrc_(GenerateUniqueSsrc()),
       clock_(clock),
       io_statistics_(io_statistics) {
-  SetPeriod(std::chrono::milliseconds(5));
+  SetPeriod(std::chrono::milliseconds(25));
   SetThreadName("RtpAudioSender");
 }
 
@@ -30,10 +30,17 @@ RtpAudioSender::~RtpAudioSender() { SSRCManager::Instance().DeleteSsrc(ssrc_); }
 void RtpAudioSender::Enqueue(
     std::vector<std::unique_ptr<RtpPacket>>& rtp_packets,
     int64_t media_time_us) {
-  std::lock_guard lock(send_mutex_);
-  if (paused_) return;
-  for (auto& rtp_packet : rtp_packets) {
-    rtp_packet_queue_.push({std::move(rtp_packet), media_time_us, generation_});
+  bool enqueued = false;
+  {
+    std::lock_guard lock(send_mutex_);
+    if (paused_) return;
+    for (auto& rtp_packet : rtp_packets) {
+      rtp_packet_queue_.push({std::move(rtp_packet), media_time_us, generation_});
+      enqueued = true;
+    }
+  }
+  if (enqueued) {
+    RequestProcess();
   }
 }
 

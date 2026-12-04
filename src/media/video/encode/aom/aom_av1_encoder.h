@@ -47,6 +47,7 @@ class AomAv1Encoder : public MediaCodec {
   int ForceIdr() override;
 
   int SetTargetBitrate(int bitrate) override;
+  void SetMaxBitrate(int max_bitrate) override;
 
   int GetResolution(int* width, int* height) const override {
     if (seq_ == 0) {

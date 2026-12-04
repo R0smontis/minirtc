@@ -56,6 +56,7 @@ class VideoToolboxEncoder::Impl {
     quality_refresh_pending_.store(1, std::memory_order_release);
   }
   int SetTargetBitrate(int bitrate);
+  void SetMaxBitrate(int max_bitrate);
   int SetTargetFrameRate(int frame_rate);
   bool SupportsDynamicEncodingSpeedPriority() const {
     return speed_priority_supported_.load();
@@ -1328,6 +1329,12 @@ int VideoToolboxEncoder::Impl::SetTargetBitrate(int bitrate) {
   return 0;
 }
 
+void VideoToolboxEncoder::Impl::SetMaxBitrate(int max_bitrate) {
+  if (max_bitrate <= 0) return;
+  lock_guard<mutex> guard(lock_);
+  max_bitrate_ = std::clamp(max_bitrate, 1'000'000, kMaxCustomBitrateBps);
+}
+
 int VideoToolboxEncoder::Impl::SetTargetFrameRate(int frame_rate) {
   lock_guard<mutex> guard(lock_);
   if (!session_ || frame_rate < 1 || frame_rate > 144) return -1;
@@ -1701,6 +1708,7 @@ void VideoToolboxEncoder::RequestQualityRefresh() {
 }
 
 int VideoToolboxEncoder::SetTargetBitrate(int bitrate) { return impl_->SetTargetBitrate(bitrate); }
+void VideoToolboxEncoder::SetMaxBitrate(int max_bitrate) { impl_->SetMaxBitrate(max_bitrate); }
 
 int VideoToolboxEncoder::SetTargetFrameRate(int frame_rate) {
   return impl_->SetTargetFrameRate(frame_rate);

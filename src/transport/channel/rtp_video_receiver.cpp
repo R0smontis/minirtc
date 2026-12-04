@@ -1746,8 +1746,7 @@ void RtpVideoReceiver::RtcpThread() {
     const auto next_feedback =
         receive_side_congestion_controller_.MaybeProcess();
     feedback_delay = std::chrono::milliseconds(std::clamp<int64_t>(
-        next_feedback.ms(), 1, rtcp_scheduler_interval_ms_));
-
+        next_feedback.ms(), 5, rtcp_scheduler_interval_ms_));
     auto now = std::chrono::steady_clock::now();
     auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                        now - last_send_rtcp_rr_ts_)

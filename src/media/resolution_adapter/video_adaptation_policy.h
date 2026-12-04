@@ -551,6 +551,26 @@ public:
            !insufficient_capture &&
            probe_frame_rate < minimum_upgrade_frame_rate;
   }
+
+  // First-session hardware encoder/capture spin-up (VideoToolbox/NVENC/SCK) can
+  // briefly exceed the 100 ms queue threshold while the driver warms up. Keep
+  // startup critical backlog armed only after this cold-start window elapses.
+  static constexpr int64_t kEncoderColdStartGraceMs = 2000;
+
+  static bool InEncoderColdStartGrace(int64_t now_ms, int64_t initialized_ms) {
+    return initialized_ms > 0 && now_ms >= initialized_ms &&
+           now_ms - initialized_ms < kEncoderColdStartGraceMs;
+  }
+
+  // Only sustained post-calibration encoder overload proves a hardware ceiling.
+  // Uncalibrated startup spikes (!encoded_frame_rate_ready) must never latch
+  // the 30s->60s->120s re-probe backoff ladder.
+  static bool ShouldLatchEncoderThroughputCeiling(
+      bool sustained_encode_backlog, bool sustained_high_encode_queue_drop,
+      bool encoded_frame_rate_ready, bool capture_limited) {
+    return encoded_frame_rate_ready && !capture_limited &&
+           (sustained_encode_backlog || sustained_high_encode_queue_drop);
+  }
 };
 
 } // namespace minirtc

@@ -3,6 +3,7 @@
 #include <iostream>
 #include <nlohmann/json.hpp>
 
+#include "bitrate_limits.h"
 #include "ice_agent.h"
 #include "log.h"
 #include "media_codec.h"
@@ -285,7 +286,8 @@ int MiniRtcUpdateVideoBitrateLimit(MiniRtcPeerPtr* peer_ptr,
                                    const char* remote_id, size_t remote_id_size,
                                    int max_bitrate_bps) {
   if (!peer_ptr || !peer_ptr->peer_connection || !remote_id ||
-      !remote_id_size || max_bitrate_bps < 0 || max_bitrate_bps > 100'000'000)
+      !remote_id_size || max_bitrate_bps < 0 ||
+      max_bitrate_bps > minirtc::kMaxCustomBitrateBps)
     return -1;
   return peer_ptr->peer_connection->UpdateVideoBitrateLimit(
       std::string(remote_id, remote_id_size), max_bitrate_bps);

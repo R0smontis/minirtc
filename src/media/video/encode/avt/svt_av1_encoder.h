@@ -28,6 +28,7 @@ class SvtAv1Encoder : public MediaCodec {
                  on_encoded_image) override;
   int ForceIdr() override;
   int SetTargetBitrate(int bitrate) override;
+  void SetMaxBitrate(int max_bitrate) override;
   int SetTargetFrameRate(int frame_rate) override;
   int GetResolution(int* width, int* height) const override;
   std::string GetEncoderName() const override;

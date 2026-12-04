@@ -20,7 +20,7 @@ RtpVideoSender::RtpVideoSender(std::shared_ptr<SystemClock> clock,
     : ssrc_(GenerateUniqueSsrc()),
       clock_(clock),
       io_statistics_(io_statistics) {
-  SetPeriod(std::chrono::milliseconds(5));
+  SetPeriod(std::chrono::milliseconds(50));
   SetThreadName("RtpVideoSender");
 #ifdef SAVE_RTP_SENT_STREAM
   file_rtp_sent_ = fopen("rtp_sent_stream.h264", "w+b");

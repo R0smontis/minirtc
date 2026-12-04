@@ -238,7 +238,7 @@ class MediaCodec {
   virtual void RequestQualityRefresh() {}
 
   virtual int SetTargetBitrate(int bitrate) { return 0; }
-
+  virtual void SetMaxBitrate(int max_bitrate) { (void)max_bitrate; }
   // Keep encoder rate control aligned with admission when a transport adapts
   // FPS. Unsupported encoders retain their configured rate.
   virtual int SetTargetFrameRate(int frame_rate) { return -1; }

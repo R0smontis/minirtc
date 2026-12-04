@@ -647,6 +647,15 @@ int NvidiaVideoEncoder::SetTargetBitrate(int bitrate) {
   return 0;
 }
 
+void NvidiaVideoEncoder::SetMaxBitrate(int max_bitrate) {
+  if (max_bitrate <= 0) return;
+  const int clamped = std::clamp(max_bitrate, 1'000'000, kMaxCustomBitrateBps);
+  max_bitrate_ = static_cast<uint32_t>(clamped);
+#ifdef _WIN32
+  if (fallback_) fallback_->SetMaxBitrate(clamped);
+#endif
+}
+
 #ifdef _WIN32
 bool NvidiaVideoEncoder::SupportsInputFrameRateUpdates() const {
   return fallback_ && fallback_->SupportsInputFrameRateUpdates();

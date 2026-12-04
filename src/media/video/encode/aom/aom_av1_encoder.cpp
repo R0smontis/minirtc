@@ -1,5 +1,6 @@
 #include "aom_av1_encoder.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 
@@ -444,6 +445,11 @@ int AomAv1Encoder::SetTargetBitrate(int bitrate) {
   target_bitrate_ = target_bitrate_kbps;
   aom_av1_encoder_config_ = updated_config;
   return 0;
+}
+
+void AomAv1Encoder::SetMaxBitrate(int max_bitrate) {
+  if (max_bitrate <= 0) return;
+  max_bitrate_ = std::clamp(max_bitrate, 1'000'000, kMaxCustomBitrateBps);
 }
 
 int AomAv1Encoder::Release() {

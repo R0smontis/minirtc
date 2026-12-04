@@ -18,8 +18,8 @@ namespace minirtc {
 // constrained links are unaffected.
 inline constexpr int kDefaultMaxNetworkBitrateBps = 80'000'000;
 inline constexpr int kDefaultMaxEncoderBitrateBps = 100'000'000;
+inline constexpr int kMaxCustomBitrateBps = 500'000'000;
 inline constexpr int kMaxEncoderOvershootPercent = 50;
-
 // Runtime cap override so an exact A/B of e.g. 20M vs 80M can run against the
 // same binary: when MINIRTC_MAX_NETWORK_BITRATE_BPS /
 // MINIRTC_MAX_ENCODER_BITRATE_BPS parses as an integer in [1M, 500M] it
@@ -40,6 +40,28 @@ inline int ParseBitrateCapEnv(const char* value, int fallback) {
   return bps;
 }
 
+inline bool HasValidBitrateCapEnv(const char* value) {
+  if (!value || !*value) return false;
+  int bps = 0;
+  const std::string_view view(value);
+  const auto result =
+      std::from_chars(view.data(), view.data() + view.size(), bps);
+  return result.ec == std::errc{} && result.ptr == view.data() + view.size() &&
+         bps >= 1'000'000 && bps <= kMaxCustomBitrateBps;
+}
+
+inline bool HasNetworkBitrateCapEnvOverride() {
+  static const bool overridden =
+      HasValidBitrateCapEnv(std::getenv("MINIRTC_MAX_NETWORK_BITRATE_BPS"));
+  return overridden;
+}
+
+inline bool HasEncoderBitrateCapEnvOverride() {
+  static const bool overridden =
+      HasValidBitrateCapEnv(std::getenv("MINIRTC_MAX_ENCODER_BITRATE_BPS"));
+  return overridden;
+}
+
 inline int MaxNetworkBitrateCap() {
   static const int cap = ParseBitrateCapEnv(
       std::getenv("MINIRTC_MAX_NETWORK_BITRATE_BPS"),
@@ -54,6 +76,27 @@ inline int MaxEncoderBitrateCap() {
   return cap;
 }
 
+// Clamps an application-requested video bitrate ceiling. An explicit process
+// env override keeps precedence for A/B experiments; otherwise custom ceilings
+// up to kMaxCustomBitrateBps (500 Mbps) are honored end-to-end.
+inline int ClampRequestedBitrateLimit(int requested_bps) {
+  if (requested_bps <= 0) return 0;
+  const int hard_cap = HasNetworkBitrateCapEnvOverride()
+                           ? MaxNetworkBitrateCap()
+                           : std::max(MaxNetworkBitrateCap(), kMaxCustomBitrateBps);
+  return std::min(requested_bps, hard_cap);
+}
+
+// Resolves the encoder bitrate cap for the active session limit so custom
+// bitrates above the default 100 Mbps ceiling reach the encoder without
+// silently clamping.
+inline int EffectiveEncoderBitrateCap(int active_limit_bps) {
+  const int base = MaxEncoderBitrateCap();
+  if (active_limit_bps <= base || HasEncoderBitrateCapEnvOverride()) {
+    return base;
+  }
+  return std::min(active_limit_bps, kMaxCustomBitrateBps);
+}
 struct StartingBitrates {
   // 8 Mbps with probing enabled is the measured-safe direct start on the
   // Wave-2+3 stack: on a constrained 4 Mbps / 30 ms / 20 ms-jitter / 1%-loss

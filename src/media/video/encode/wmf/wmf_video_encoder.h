@@ -27,6 +27,7 @@ class WmfVideoEncoder final : public MediaCodec {
   int ForceIdr() override;
   void RequestQualityRefresh() override;
   int SetTargetBitrate(int bitrate) override;
+  void SetMaxBitrate(int max_bitrate) override;
   int SetTargetFrameRate(int frame_rate) override;
   bool SupportsInputFrameRateUpdates() const override { return true; }
   int SetInputFrameRate(int frame_rate) override;

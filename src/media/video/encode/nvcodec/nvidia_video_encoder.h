@@ -39,6 +39,7 @@ class NvidiaVideoEncoder : public MediaCodec {
 #endif
 
   int SetTargetBitrate(int bitrate) override;
+  void SetMaxBitrate(int max_bitrate) override;
 
   bool SupportsNativeFrameInput(
       MiniRtcNativeVideoFrameType frame_type) const override {

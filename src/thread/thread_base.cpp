@@ -139,7 +139,8 @@ void ThreadBase::RequestProcess() {
 void ThreadBase::Run() {
   std::unique_lock<std::mutex> lock(cv_mtx_);
   while (running_) {
-    std::chrono::milliseconds wait = period_;
+    std::chrono::milliseconds wait =
+        period_.count() > 0 ? period_ : std::chrono::milliseconds(1);
     const int64_t hint_ms = ProcessDelayHintMs();
     if (hint_ms >= 0 && hint_ms < wait.count()) {
       wait = std::chrono::milliseconds(hint_ms);
