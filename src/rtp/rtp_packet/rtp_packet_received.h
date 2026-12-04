@@ -31,6 +31,8 @@ class RtpPacketReceived : public RtpPacket {
  public:
   RtpPacketReceived();
   explicit RtpPacketReceived(webrtc::Timestamp arrival_time);
+  explicit RtpPacketReceived(const RtpPacket& packet);
+  explicit RtpPacketReceived(RtpPacket&& packet);
   RtpPacketReceived(const RtpPacketReceived& packet);
   RtpPacketReceived(RtpPacketReceived&& packet);
 

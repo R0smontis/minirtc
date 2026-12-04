@@ -74,6 +74,23 @@ class CopyOnWriteBuffer {
     header_->size = size;
   }
 
+  // Ensures unique writable storage of `size` bytes without preserving
+  // prior contents when reallocating or unsharing.
+  uint8_t* EnsureWritableSize(size_t size) {
+    if (size == 0) {
+      Release();
+      return nullptr;
+    }
+    if (header_ && header_->refs.load(std::memory_order_acquire) == 1 &&
+        header_->capacity >= size) {
+      header_->size = size;
+      return header_->data();
+    }
+    Allocate(size);
+    header_->size = size;
+    return header_->data();
+  }
+
   const uint8_t* data() const { return header_ ? header_->data() : nullptr; }
 
   uint8_t* MutableData() {

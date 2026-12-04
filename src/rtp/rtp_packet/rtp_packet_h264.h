@@ -13,6 +13,12 @@ namespace minirtc {
 class RtpPacketH264 : public RtpPacket {
  public:
   RtpPacketH264();
+  explicit RtpPacketH264(const RtpPacket& packet);
+  explicit RtpPacketH264(RtpPacket&& packet);
+  RtpPacketH264(const RtpPacketH264&) = default;
+  RtpPacketH264(RtpPacketH264&&) = default;
+  RtpPacketH264& operator=(const RtpPacketH264&) = default;
+  RtpPacketH264& operator=(RtpPacketH264&&) = default;
   virtual ~RtpPacketH264();
 
  public:

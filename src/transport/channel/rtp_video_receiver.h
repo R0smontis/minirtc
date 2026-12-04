@@ -124,21 +124,25 @@ class RtpVideoReceiver : public ThreadBase {
   void RequestKeyFrame();
 
  private:
-  void InsertMediaPacket(RtpPacket& packet, bool fec_recovered = false);
-  void ProcessH265RtpPacket(RtpPacket& packet);
-  void ProcessAv1RtpPacket(RtpPacketAv1& rtp_packet_av1);
-  bool CheckIsAv1FrameCompleted(RtpPacketAv1& rtp_packet_av1);
+  void InsertMediaPacket(RtpPacket& packet, bool fec_recovered = false,
+                         int64_t arrival_time_us = -1);
+  void ProcessH265RtpPacket(RtpPacket& packet, int64_t arrival_time_ms);
+  void ProcessAv1RtpPacket(RtpPacketAv1& rtp_packet_av1,
+                           int64_t arrival_time_ms);
+  bool CheckIsAv1FrameCompleted(RtpPacketAv1& rtp_packet_av1,
+                                int64_t arrival_time_ms);
 
  private:
-  void ProcessH264RtpPacket(RtpPacketH264& rtp_packet_h264);
+  void ProcessH264RtpPacket(RtpPacketH264& rtp_packet_h264,
+                            int64_t arrival_time_ms);
   bool CheckIsH264FrameCompleted(RtpPacketH264& rtp_packet_h264, bool is_start,
-                                 bool is_end);
+                                 bool is_end, int64_t arrival_time_ms);
   bool PopCompleteFrame(uint16_t start_seq, uint16_t end_seq,
                         uint32_t packet_count, uint32_t timestamp);
   bool RestoreMediaPacketFromRtx(RtpPacket& rtx_packet,
                                  RtpPacket* media_packet);
   void TrackPendingFramePacket(uint32_t timestamp, uint16_t sequence_number,
-                               bool is_keyframe);
+                               bool is_keyframe, int64_t arrival_time_ms);
   bool GetFrameSequenceRange(uint32_t timestamp, const char* codec_name,
                              uint16_t* start_sequence_number,
                              uint16_t* end_sequence_number,
@@ -202,7 +206,8 @@ class RtpVideoReceiver : public ThreadBase {
   // Reports one physical RTP arrival to the congestion-control feedback
   // generator. Only packets that actually arrived on the wire may be passed:
   // reconstructed media is never an arrival and is never reported.
-  void ReportCongestionControlArrival(const RtpPacket& packet, bool ecn_ect0);
+  void ReportCongestionControlArrival(const RtpPacket& packet, bool ecn_ect0,
+                                      int64_t arrival_time_us = -1);
 
   void SendRR();
 

@@ -1,6 +1,7 @@
 #ifndef _RTP_PACKET_H_
 #define _RTP_PACKET_H_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -254,22 +255,37 @@ class RtpPacket {
   std::vector<uint32_t> Csrcs() const { return csrcs_; };
   uint16_t ExtensionProfile() const { return extension_profile_; }
   uint16_t ExtensionLen() const { return extension_len_; }
-  std::vector<Extension> Extensions() const { return extensions_; }
+  std::vector<Extension> Extensions() const {
+    std::vector<Extension> result;
+    result.reserve(inline_extension_count_ + overflow_extensions_.size());
+    for (uint8_t i = 0; i < inline_extension_count_; ++i) {
+      const InlineExtension& ext = inline_extensions_[i];
+      Extension out;
+      out.id = ext.id;
+      out.len = ext.len;
+      out.data_offset = ext.data_offset;
+      out.data.assign(ext.data, ext.data + ext.len);
+      result.push_back(std::move(out));
+    }
+    result.insert(result.end(), overflow_extensions_.begin(),
+                  overflow_extensions_.end());
+    return result;
+  }
 
   bool GetAbsoluteSendTimestamp(uint32_t *abs_send_time) const;
   bool GetAbsoluteSendTimestamp(uint8_t extension_id,
                                 uint32_t *abs_send_time) const;
 
   // Payload
-  const uint8_t *Payload() { return Buffer().data() + payload_offset_; };
-  size_t PayloadSize() { return payload_size_; }
+  const uint8_t *Payload() const { return buffer_.data() + payload_offset_; };
+  size_t PayloadSize() const { return payload_size_; }
 
   // Entire RTP buffer
-  CopyOnWriteBuffer Buffer() const { return buffer_; }
+  const CopyOnWriteBuffer &Buffer() const { return buffer_; }
   size_t Size() const { return size_; }
 
   // Header
-  const uint8_t *Header() { return Buffer().data(); };
+  const uint8_t *Header() const { return buffer_.data(); };
   size_t HeaderSize() { return payload_offset_; }
 
   // For webrtc module use
@@ -297,9 +313,19 @@ class RtpPacket {
   std::vector<uint32_t> csrcs_;
 
   // Extension header
+  struct InlineExtension {
+    uint8_t id = 0;
+    uint8_t len = 0;
+    uint16_t data_offset = 0;
+    uint8_t data[16]{};
+  };
+  static constexpr size_t kInlineExtensionCapacity = 4;
+
   uint16_t extension_profile_ = 0;
   uint16_t extension_len_ = 0;
-  std::vector<Extension> extensions_;
+  std::array<InlineExtension, kInlineExtensionCapacity> inline_extensions_{};
+  uint8_t inline_extension_count_ = 0;
+  std::vector<Extension> overflow_extensions_;
   std::optional<uint8_t> abs_send_time_ext_id_;
 
   // Payload

@@ -3,6 +3,20 @@
 namespace minirtc {
 RtpPacketH264::RtpPacketH264() {}
 
+RtpPacketH264::RtpPacketH264(const RtpPacket& packet)
+    : RtpPacket(packet),
+      osn_(0),
+      fu_indicator_{},
+      fu_header_{},
+      fu_info_got_(false) {}
+
+RtpPacketH264::RtpPacketH264(RtpPacket&& packet)
+    : RtpPacket(std::move(packet)),
+      osn_(0),
+      fu_indicator_{},
+      fu_header_{},
+      fu_info_got_(false) {}
+
 RtpPacketH264::~RtpPacketH264() {}
 
 bool RtpPacketH264::GetFrameHeaderInfo() {

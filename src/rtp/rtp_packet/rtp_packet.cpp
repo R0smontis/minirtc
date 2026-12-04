@@ -13,11 +13,69 @@ RtpPacket::RtpPacket(const uint8_t* buffer, uint32_t size)
 
 RtpPacket::RtpPacket(const RtpPacket& rtp_packet) = default;
 
-RtpPacket::RtpPacket(RtpPacket&& rtp_packet) = default;
+RtpPacket::RtpPacket(RtpPacket&& rtp_packet)
+    : version_(rtp_packet.version_),
+      has_padding_(rtp_packet.has_padding_),
+      has_extension_(rtp_packet.has_extension_),
+      csrc_count_(rtp_packet.csrc_count_),
+      marker_(rtp_packet.marker_),
+      payload_type_(rtp_packet.payload_type_),
+      sequence_number_(rtp_packet.sequence_number_),
+      timestamp_(rtp_packet.timestamp_),
+      ssrc_(rtp_packet.ssrc_),
+      csrcs_(std::move(rtp_packet.csrcs_)),
+      extension_profile_(rtp_packet.extension_profile_),
+      extension_len_(rtp_packet.extension_len_),
+      inline_extensions_(rtp_packet.inline_extensions_),
+      inline_extension_count_(rtp_packet.inline_extension_count_),
+      overflow_extensions_(std::move(rtp_packet.overflow_extensions_)),
+      abs_send_time_ext_id_(rtp_packet.abs_send_time_ext_id_),
+      payload_offset_(rtp_packet.payload_offset_),
+      payload_size_(rtp_packet.payload_size_),
+      padding_size_(rtp_packet.padding_size_),
+      buffer_(std::move(rtp_packet.buffer_)),
+      size_(rtp_packet.size_) {
+  rtp_packet.inline_extension_count_ = 0;
+  rtp_packet.payload_offset_ = 0;
+  rtp_packet.payload_size_ = 0;
+  rtp_packet.padding_size_ = 0;
+  rtp_packet.size_ = 0;
+}
 
 RtpPacket& RtpPacket::operator=(const RtpPacket& rtp_packet) = default;
 
-RtpPacket& RtpPacket::operator=(RtpPacket&& rtp_packet) = default;
+RtpPacket& RtpPacket::operator=(RtpPacket&& rtp_packet) {
+  if (this == &rtp_packet) {
+    return *this;
+  }
+  version_ = rtp_packet.version_;
+  has_padding_ = rtp_packet.has_padding_;
+  has_extension_ = rtp_packet.has_extension_;
+  csrc_count_ = rtp_packet.csrc_count_;
+  marker_ = rtp_packet.marker_;
+  payload_type_ = rtp_packet.payload_type_;
+  sequence_number_ = rtp_packet.sequence_number_;
+  timestamp_ = rtp_packet.timestamp_;
+  ssrc_ = rtp_packet.ssrc_;
+  csrcs_ = std::move(rtp_packet.csrcs_);
+  extension_profile_ = rtp_packet.extension_profile_;
+  extension_len_ = rtp_packet.extension_len_;
+  inline_extensions_ = rtp_packet.inline_extensions_;
+  inline_extension_count_ = rtp_packet.inline_extension_count_;
+  overflow_extensions_ = std::move(rtp_packet.overflow_extensions_);
+  abs_send_time_ext_id_ = rtp_packet.abs_send_time_ext_id_;
+  payload_offset_ = rtp_packet.payload_offset_;
+  payload_size_ = rtp_packet.payload_size_;
+  padding_size_ = rtp_packet.padding_size_;
+  buffer_ = std::move(rtp_packet.buffer_);
+  size_ = rtp_packet.size_;
+  rtp_packet.inline_extension_count_ = 0;
+  rtp_packet.payload_offset_ = 0;
+  rtp_packet.payload_size_ = 0;
+  rtp_packet.padding_size_ = 0;
+  rtp_packet.size_ = 0;
+  return *this;
+}
 
 RtpPacket::~RtpPacket() = default;
 
@@ -55,8 +113,13 @@ bool RtpPacket::Build(const uint8_t* buffer, uint32_t size) {
 
 bool RtpPacket::Parse(const uint8_t* buffer, uint32_t size) {
   payload_offset_ = 0;
-  csrcs_.clear();
-  extensions_.clear();
+  if (!csrcs_.empty()) {
+    csrcs_.clear();
+  }
+  inline_extension_count_ = 0;
+  if (!overflow_extensions_.empty()) {
+    overflow_extensions_.clear();
+  }
 
   if (size < kFixedHeaderSize) {
     LOG_WARN("RtpPacket::Parse: size is too small");
@@ -156,14 +219,23 @@ bool RtpPacket::Parse(const uint8_t* buffer, uint32_t size) {
           LOG_WARN("RtpPacket::Parse: extension data is too large");
           return false;
         }
-        Extension extension;
-        extension.id = id;
-        extension.len = len;
-        extension.data_offset = offset + 1;
-        extension.data =
-            std::vector<uint8_t>(buffer + extension.data_offset,
-                                 buffer + extension.data_offset + len);
-        extensions_.push_back(std::move(extension));
+        const size_t data_offset = offset + 1;
+        if (inline_extension_count_ < kInlineExtensionCapacity &&
+            data_offset <= 0xFFFF) {
+          InlineExtension& extension =
+              inline_extensions_[inline_extension_count_++];
+          extension.id = id;
+          extension.len = len;
+          extension.data_offset = static_cast<uint16_t>(data_offset);
+          std::memcpy(extension.data, buffer + data_offset, len);
+        } else {
+          Extension extension;
+          extension.id = id;
+          extension.len = len;
+          extension.data_offset = data_offset;
+          extension.data.assign(buffer + data_offset, buffer + data_offset + len);
+          overflow_extensions_.push_back(std::move(extension));
+        }
         offset += 1 + len;
       }
     }
@@ -199,13 +271,26 @@ bool RtpPacket::UpdateAbsoluteSendTimestamp(uint8_t extension_id,
     return false;
   }
 
-  for (auto& extension : extensions_) {
+  abs_send_time &= 0x00FFFFFF;
+  for (uint8_t i = 0; i < inline_extension_count_; ++i) {
+    InlineExtension& extension = inline_extensions_[i];
+    if (extension.id != extension_id || extension.len != 3 ||
+        static_cast<size_t>(extension.data_offset) + 3 > buffer_.size()) {
+      continue;
+    }
+    uint8_t* data = buffer_.MutableData() + extension.data_offset;
+    data[0] = static_cast<uint8_t>(abs_send_time >> 16);
+    data[1] = static_cast<uint8_t>(abs_send_time >> 8);
+    data[2] = static_cast<uint8_t>(abs_send_time);
+    std::memcpy(extension.data, data, 3);
+    return true;
+  }
+
+  for (auto& extension : overflow_extensions_) {
     if (extension.id != extension_id || extension.len != 3 ||
         extension.data_offset + 3 > buffer_.size()) {
       continue;
     }
-
-    abs_send_time &= 0x00FFFFFF;
     uint8_t* data = buffer_.MutableData() + extension.data_offset;
     data[0] = static_cast<uint8_t>(abs_send_time >> 16);
     data[1] = static_cast<uint8_t>(abs_send_time >> 8);
@@ -226,7 +311,16 @@ bool RtpPacket::GetAbsoluteSendTimestamp(uint8_t extension_id,
   if (!abs_send_time) {
     return false;
   }
-  for (const auto& extension : extensions_) {
+  for (uint8_t i = 0; i < inline_extension_count_; ++i) {
+    const InlineExtension& extension = inline_extensions_[i];
+    if (extension.id == extension_id && extension.len == 3) {
+      *abs_send_time = (static_cast<uint32_t>(extension.data[0]) << 16) |
+                       (static_cast<uint32_t>(extension.data[1]) << 8) |
+                       extension.data[2];
+      return true;
+    }
+  }
+  for (const auto& extension : overflow_extensions_) {
     if (extension.id == extension_id && extension.data.size() == 3) {
       *abs_send_time = (static_cast<uint32_t>(extension.data[0]) << 16) |
                        (static_cast<uint32_t>(extension.data[1]) << 8) |

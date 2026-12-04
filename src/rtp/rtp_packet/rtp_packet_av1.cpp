@@ -3,6 +3,11 @@
 namespace minirtc {
 RtpPacketAv1::RtpPacketAv1() {}
 
+RtpPacketAv1::RtpPacketAv1(const RtpPacket& packet) : RtpPacket(packet) {}
+
+RtpPacketAv1::RtpPacketAv1(RtpPacket&& packet)
+    : RtpPacket(std::move(packet)) {}
+
 RtpPacketAv1::~RtpPacketAv1() {}
 
 bool RtpPacketAv1::GetFrameHeaderInfo() {

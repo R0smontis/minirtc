@@ -47,18 +47,15 @@ VideoFrame &VideoFrame::operator=(VideoFrame &&video_frame) = default;
 
 VideoFrame::~VideoFrame() = default;
 
+uint8_t* VideoFrame::EnsureWritableBuffer(size_t size) {
+  return buffer_.EnsureWritableSize(size);
+}
+
 void VideoFrame::UpdateBuffer(const uint8_t* new_buffer, size_t new_size) {
   if (!new_buffer && new_size != 0) {
     return;
   }
-  if (new_size > buffer_.capacity()) {
-    buffer_ = CopyOnWriteBuffer(new_buffer, new_size);
-    size_ = new_size;
-    return;
-  }
-  if (new_size != 0) {
-    std::memcpy(buffer_.MutableData(), new_buffer, new_size);
-  }
+  buffer_.SetData(new_buffer, new_size);
   size_ = new_size;
 }
 }  // namespace minirtc

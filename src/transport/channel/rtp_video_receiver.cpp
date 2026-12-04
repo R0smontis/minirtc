@@ -150,37 +150,42 @@ bool RtpVideoReceiver::RestoreMediaPacketFromRtx(RtpPacket& rtx_packet,
   const size_t header_size = rtx_packet.HeaderSize();
   const size_t padding_size = rtx_packet.padding_size();
 
-  std::vector<uint8_t> media_buffer;
-  media_buffer.reserve(rtx_packet.Size() - 2);
-  media_buffer.insert(media_buffer.end(), rtx_buffer.data(),
-                      rtx_buffer.data() + header_size);
-  media_buffer.insert(media_buffer.end(), rtx_payload + 2,
-                      rtx_payload + rtx_packet.PayloadSize());
+  CopyOnWriteBuffer media_buffer(rtx_packet.Size() - 2);
+  uint8_t* dst = media_buffer.MutableData();
+  if (!dst) {
+    return false;
+  }
+  std::memcpy(dst, rtx_buffer.data(), header_size);
+  const size_t media_payload_size = rtx_packet.PayloadSize() - 2;
+  if (media_payload_size > 0) {
+    std::memcpy(dst + header_size, rtx_payload + 2, media_payload_size);
+  }
   if (padding_size > 0) {
-    media_buffer.insert(media_buffer.end(),
-                        rtx_buffer.data() + rtx_packet.Size() - padding_size,
-                        rtx_buffer.data() + rtx_packet.Size());
+    std::memcpy(dst + header_size + media_payload_size,
+                rtx_buffer.data() + rtx_packet.Size() - padding_size,
+                padding_size);
   }
 
-  media_buffer[1] = static_cast<uint8_t>(
-      (media_buffer[1] & 0x80) | static_cast<uint8_t>(media_payload_type_));
-  media_buffer[2] = static_cast<uint8_t>(original_sequence_number >> 8);
-  media_buffer[3] = static_cast<uint8_t>(original_sequence_number);
-  media_buffer[8] = static_cast<uint8_t>(media_ssrc >> 24);
-  media_buffer[9] = static_cast<uint8_t>(media_ssrc >> 16);
-  media_buffer[10] = static_cast<uint8_t>(media_ssrc >> 8);
-  media_buffer[11] = static_cast<uint8_t>(media_ssrc);
+  dst[1] = static_cast<uint8_t>(
+      (dst[1] & 0x80) | static_cast<uint8_t>(media_payload_type_));
+  dst[2] = static_cast<uint8_t>(original_sequence_number >> 8);
+  dst[3] = static_cast<uint8_t>(original_sequence_number);
+  dst[8] = static_cast<uint8_t>(media_ssrc >> 24);
+  dst[9] = static_cast<uint8_t>(media_ssrc >> 16);
+  dst[10] = static_cast<uint8_t>(media_ssrc >> 8);
+  dst[11] = static_cast<uint8_t>(media_ssrc);
 
-  return media_packet->Build(media_buffer.data(), media_buffer.size());
+  return media_packet->Build(std::move(media_buffer));
 }
 
 void RtpVideoReceiver::TrackPendingFramePacket(uint32_t timestamp,
                                                uint16_t sequence_number,
-                                               bool is_keyframe) {
+                                               bool is_keyframe,
+                                               int64_t arrival_time_ms) {
   std::lock_guard<std::mutex> lock(pending_frames_mtx_);
   PendingFrame& pending_frame = pending_frames_[timestamp];
   if (!pending_frame.last_sequence_number) {
-    pending_frame.arrival_time = clock_->CurrentTime().ms();
+    pending_frame.arrival_time = arrival_time_ms;
     pending_frame.request_generation =
         keyframe_request_generation_.load(std::memory_order_relaxed);
   }
@@ -190,7 +195,7 @@ void RtpVideoReceiver::TrackPendingFramePacket(uint32_t timestamp,
                       *pending_frame.last_sequence_number)) {
     pending_frame.last_sequence_number = sequence_number;
     // Duplicates and late repairs do not extend the receive deadline.
-    pending_frame.last_progress_time = clock_->CurrentTime().ms();
+    pending_frame.last_progress_time = arrival_time_ms;
   }
 }
 
@@ -292,12 +297,12 @@ void RtpVideoReceiver::SetFecEnabled(bool enabled) {
 }
 
 void RtpVideoReceiver::ReportCongestionControlArrival(const RtpPacket& packet,
-                                                      bool ecn_ect0) {
-  webrtc::RtpPacketReceived received;
-  if (!received.Build(packet.Buffer())) {
-    return;
-  }
-  received.set_arrival_time(clock_->CurrentTime());
+                                                      bool ecn_ect0,
+                                                      int64_t arrival_time_us) {
+  webrtc::RtpPacketReceived received(packet);
+  received.set_arrival_time(arrival_time_us >= 0
+                                ? webrtc::Timestamp::Micros(arrival_time_us)
+                                : clock_->CurrentTime());
   if (ecn_ect0) {
     received.set_ecn(EcnMarking::kEct0);
   }
@@ -311,6 +316,9 @@ void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet) {
   // Count actual RTP arrivals once. FEC reconstruction never enters here.
   if (io_statistics_)
     io_statistics_->UpdateVideoInboundBytes(static_cast<uint32_t>(packet.Size()));
+  const webrtc::Timestamp arrival_time = clock_->CurrentTime();
+  const int64_t arrival_time_us = arrival_time.us();
+  const int64_t arrival_time_ms = arrival_time.ms();
   const bool repair = packet.PayloadType() == rtp::PAYLOAD_TYPE::RS_FEC;
   const uint32_t auxiliary_ssrc = rtx_ssrc_.load();
   if (repair && (!auxiliary_ssrc || packet.Ssrc() != auxiliary_ssrc)) return;
@@ -323,7 +331,7 @@ void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet) {
   const bool actual_rtx = packet.PayloadType() == rtp::VideoRtxPayloadType(media_payload_type_) &&
                           auxiliary_ssrc != 0 && packet.Ssrc() == auxiliary_ssrc;
   if (repair || actual_rtx) {
-    ReportCongestionControlArrival(packet, /*ecn_ect0=*/false);
+    ReportCongestionControlArrival(packet, /*ecn_ect0=*/false, arrival_time_us);
   }
   FecSymbols recovered;
   {
@@ -333,19 +341,24 @@ void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet) {
         (repair || (packet.PayloadType() == media_payload_type_ &&
                     packet.Ssrc() == remote_ssrc_.load()))) {
       recovered = fec_receiver_->AddPacket(
-          packet.Buffer().data(), packet.Size(), clock_->CurrentTime().ms());
+          packet.Buffer().data(), packet.Size(), arrival_time_ms);
     }
   }
   for (const auto& bytes : recovered) {
     RtpPacket restored;
     if (restored.Build(bytes.data(), static_cast<uint32_t>(bytes.size())))
-      InsertMediaPacket(restored, true);
+      InsertMediaPacket(restored, true, arrival_time_us);
   }
-  if (!repair) InsertMediaPacket(packet);
+  if (!repair) InsertMediaPacket(packet, false, arrival_time_us);
 }
 
 void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
-                                         bool fec_recovered) {
+                                         bool fec_recovered,
+                                         int64_t arrival_time_us) {
+  const webrtc::Timestamp arrival_time =
+      arrival_time_us >= 0 ? webrtc::Timestamp::Micros(arrival_time_us)
+                           : clock_->CurrentTime();
+  const int64_t arrival_time_ms = arrival_time.ms();
   const bool is_rtx = rtp_packet.PayloadType() == rtp::VideoRtxPayloadType(media_payload_type_);
   const bool is_recovered = fec_recovered || is_rtx;
   using PacketSource = NackRequester::PacketSource;
@@ -379,7 +392,8 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
     // the socket still counts as delivered. RTX was reported on its own SSRC;
     // the reconstructed media packet never crossed the wire.
     if (!is_recovered) {
-      ReportCongestionControlArrival(*media_packet, /*ecn_ect0=*/true);
+      ReportCongestionControlArrival(*media_packet, /*ecn_ect0=*/true,
+                                     arrival_time.us());
       if (io_statistics_) {
         io_statistics_->IncrementVideoInboundRtpPacketCount();
         io_statistics_->UpdateVideoPacketLossCount(media_packet->SequenceNumber());
@@ -400,11 +414,8 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
                                              std::memory_order_relaxed);
   }
 
-  webrtc::RtpPacketReceived rtp_packet_received;
-  if (!rtp_packet_received.Build(media_packet->Buffer())) {
-    return;
-  }
-  rtp_packet_received.set_arrival_time(clock_->CurrentTime());
+  webrtc::RtpPacketReceived rtp_packet_received(*media_packet);
+  rtp_packet_received.set_arrival_time(arrival_time);
   rtp_packet_received.set_ecn(EcnMarking::kEct0);
   rtp_packet_received.set_recovered(is_recovered);
   rtp_packet_received.set_payload_type_frequency(kVideoPayloadTypeFrequency);
@@ -434,7 +445,7 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
 
   if (!is_recovered) {
     std::lock_guard<std::mutex> stats_lock(receiver_stats_mtx_);
-    webrtc::Timestamp now = clock_->CurrentTime();
+    webrtc::Timestamp now = arrival_time;
     uint16_t sequence_number = media_packet->SequenceNumber();
     --cumulative_loss_;
     if (!last_receive_time_.has_value()) {
@@ -525,13 +536,12 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
 
   if (payload_type == rtp::H265) {
     std::lock_guard<std::mutex> lock(frame_assembly_mtx_);
-    ProcessH265RtpPacket(*media_packet);
+    ProcessH265RtpPacket(*media_packet, arrival_time_ms);
   } else if (payload_type == rtp::PAYLOAD_TYPE::AV1) {
-    RtpPacketAv1 rtp_packet_av1;
-    if (!rtp_packet_av1.Build(media_packet->Buffer()) ||
-        !rtp_packet_av1.GetFrameHeaderInfo()) {
+    RtpPacketAv1 rtp_packet_av1(std::move(*media_packet));
+    if (!rtp_packet_av1.GetFrameHeaderInfo()) {
       LOG_WARN("Invalid AV1 RTP payload at sequence {}",
-               media_packet->SequenceNumber());
+               rtp_packet_av1.SequenceNumber());
       RequestKeyFrame();
       return;
     }
@@ -541,14 +551,13 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
 #endif
     {
       std::lock_guard<std::mutex> lock(frame_assembly_mtx_);
-      ProcessAv1RtpPacket(rtp_packet_av1);
+      ProcessAv1RtpPacket(rtp_packet_av1, arrival_time_ms);
     }
   } else if (payload_type == rtp::PAYLOAD_TYPE::H264) {
-    RtpPacketH264 rtp_packet_h264;
-    if (!rtp_packet_h264.Build(media_packet->Buffer()) ||
-        !rtp_packet_h264.GetFrameHeaderInfo()) {
+    RtpPacketH264 rtp_packet_h264(std::move(*media_packet));
+    if (!rtp_packet_h264.GetFrameHeaderInfo()) {
       LOG_WARN("Invalid H264 RTP payload at sequence {}",
-               media_packet->SequenceNumber());
+               rtp_packet_h264.SequenceNumber());
       RequestKeyFrame();
       return;
     }
@@ -558,12 +567,13 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
 #endif
     {
       std::lock_guard<std::mutex> lock(frame_assembly_mtx_);
-      ProcessH264RtpPacket(rtp_packet_h264);
+      ProcessH264RtpPacket(rtp_packet_h264, arrival_time_ms);
     }
   }
 }
 
-void RtpVideoReceiver::ProcessH265RtpPacket(RtpPacket& packet) {
+void RtpVideoReceiver::ProcessH265RtpPacket(RtpPacket& packet,
+                                            int64_t arrival_time_ms) {
   const uint8_t* payload = packet.Payload();
   const size_t size = packet.PayloadSize();
   if (size < 3 || (payload[0] & 0x80) || !(payload[1] & 7)) return;
@@ -575,11 +585,13 @@ void RtpVideoReceiver::ProcessH265RtpPacket(RtpPacket& packet) {
     return;
   const uint32_t ts = packet.Timestamp();
   const uint16_t seq = packet.SequenceNumber();
+  const bool marker = packet.Marker();
   const uint8_t nal_type = fu ? payload[2] & 63 : type;
-  TrackPendingFramePacket(ts, seq, nal_type >= 16 && nal_type <= 21);
-  incomplete_h265_packets_[seq] = packet;
+  TrackPendingFramePacket(ts, seq, nal_type >= 16 && nal_type <= 21,
+                          arrival_time_ms);
+  incomplete_h265_packets_.insert_or_assign(seq, std::move(packet));
   if (type == 35) fua_start_sequence_numbers_[ts] = seq;
-  if (packet.Marker()) fua_end_sequence_numbers_[ts] = seq;
+  if (marker) fua_end_sequence_numbers_[ts] = seq;
 
   uint16_t start, end;
   uint32_t count;
@@ -639,7 +651,8 @@ void RtpVideoReceiver::ProcessH265RtpPacket(RtpPacket& packet) {
   CommitPendingFrame(ts, std::move(frame), keyframe, end, true);
 }
 
-void RtpVideoReceiver::ProcessH264RtpPacket(RtpPacketH264& rtp_packet_h264) {
+void RtpVideoReceiver::ProcessH264RtpPacket(RtpPacketH264& rtp_packet_h264,
+                                            int64_t arrival_time_ms) {
   rtp::NAL_UNIT_TYPE nalu_type = rtp_packet_h264.NalUnitType();
   if (rtp::NAL_UNIT_TYPE::NALU == nalu_type) {
     // Byte shape is exactly the legacy output: one synthetic header byte
@@ -663,24 +676,26 @@ void RtpVideoReceiver::ProcessH264RtpPacket(RtpPacketH264& rtp_packet_h264) {
                        std::move(received_frame), is_keyframe,
                        rtp_packet_h264.SequenceNumber(), false);
   } else if (rtp::NAL_UNIT_TYPE::FU_A == nalu_type) {
-    incomplete_h264_frame_list_[rtp_packet_h264.SequenceNumber()] =
-        rtp_packet_h264;
-    CheckIsH264FrameCompleted(rtp_packet_h264,
-                              rtp_packet_h264.FuAStart(),
-                              rtp_packet_h264.FuAEnd());
+    const uint16_t seq = rtp_packet_h264.SequenceNumber();
+    const bool is_start = rtp_packet_h264.FuAStart();
+    const bool is_end = rtp_packet_h264.FuAEnd();
+    auto [it, _] = incomplete_h264_frame_list_.insert_or_assign(
+        seq, std::move(rtp_packet_h264));
+    CheckIsH264FrameCompleted(it->second, is_start, is_end, arrival_time_ms);
   }
 }
 
-void RtpVideoReceiver::ProcessAv1RtpPacket(RtpPacketAv1& rtp_packet_av1) {
-  {
-    incomplete_av1_frame_list_[rtp_packet_av1.SequenceNumber()] =
-        rtp_packet_av1;
-    CheckIsAv1FrameCompleted(rtp_packet_av1);
-  }
+void RtpVideoReceiver::ProcessAv1RtpPacket(RtpPacketAv1& rtp_packet_av1,
+                                           int64_t arrival_time_ms) {
+  const uint16_t seq = rtp_packet_av1.SequenceNumber();
+  auto [it, _] = incomplete_av1_frame_list_.insert_or_assign(
+      seq, std::move(rtp_packet_av1));
+  CheckIsAv1FrameCompleted(it->second, arrival_time_ms);
 }
 
 bool RtpVideoReceiver::CheckIsH264FrameCompleted(RtpPacketH264& rtp_packet_h264,
-                                                 bool is_start, bool is_end) {
+                                                 bool is_start, bool is_end,
+                                                 int64_t arrival_time_ms) {
   uint32_t timestamp = rtp_packet_h264.Timestamp();
   uint16_t seq = rtp_packet_h264.SequenceNumber();
   uint16_t start_seq, end_seq;
@@ -689,7 +704,8 @@ bool RtpVideoReceiver::CheckIsH264FrameCompleted(RtpPacketH264& rtp_packet_h264,
   TrackPendingFramePacket(
       timestamp, seq,
       is_start && IsH264KeyFrame(rtp_packet_h264.Payload(),
-                                 rtp_packet_h264.PayloadSize()));
+                                 rtp_packet_h264.PayloadSize()),
+      arrival_time_ms);
 
   if (is_start) {
     fua_start_sequence_numbers_[timestamp] = seq;
@@ -783,13 +799,15 @@ bool RtpVideoReceiver::PopCompleteFrame(uint16_t start_seq, uint16_t end_seq,
   return true;
 }
 
-bool RtpVideoReceiver::CheckIsAv1FrameCompleted(RtpPacketAv1& rtp_packet_av1) {
+bool RtpVideoReceiver::CheckIsAv1FrameCompleted(RtpPacketAv1& rtp_packet_av1,
+                                                int64_t arrival_time_ms) {
   uint32_t timestamp = rtp_packet_av1.Timestamp();
   uint16_t seq = rtp_packet_av1.SequenceNumber();
   uint16_t start_seq, end_seq;
   uint32_t packet_count;
 
-  TrackPendingFramePacket(timestamp, seq, rtp_packet_av1.IsKeyFrame());
+  TrackPendingFramePacket(timestamp, seq, rtp_packet_av1.IsKeyFrame(),
+                          arrival_time_ms);
 
   if (rtp_packet_av1.Av1FrameStart()) {
     fua_start_sequence_numbers_[timestamp] = seq;

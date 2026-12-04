@@ -13,6 +13,12 @@ namespace minirtc {
 class RtpPacketAv1 : public RtpPacket {
  public:
   RtpPacketAv1();
+  explicit RtpPacketAv1(const RtpPacket& packet);
+  explicit RtpPacketAv1(RtpPacket&& packet);
+  RtpPacketAv1(const RtpPacketAv1&) = default;
+  RtpPacketAv1(RtpPacketAv1&&) = default;
+  RtpPacketAv1& operator=(const RtpPacketAv1&) = default;
+  RtpPacketAv1& operator=(RtpPacketAv1&&) = default;
   virtual ~RtpPacketAv1();
 
  public:
