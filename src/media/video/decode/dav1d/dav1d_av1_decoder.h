@@ -40,6 +40,7 @@ class Dav1dAv1Decoder : public MediaCodec {
     uint32_t width = 0;
     uint32_t height = 0;
     int64_t received_ts = 0;
+    int64_t decode_start_ts = 0;
     int64_t captured_ts = 0;
   };
 

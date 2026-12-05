@@ -95,6 +95,7 @@ class NvDecoder {
   struct FrameTiming {
     int64_t captured_us = 0;
     int64_t received_us = 0;
+    int64_t decode_start_us = 0;
   };
 
   /**

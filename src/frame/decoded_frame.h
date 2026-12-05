@@ -29,6 +29,12 @@ class DecodedFrame : public VideoFrame {
     received_timestamp_us_ = received_timestamp_us;
   }
 
+  int64_t DecodeStartTimestamp() const { return decode_start_timestamp_us_; }
+
+  void SetDecodeStartTimestamp(int64_t decode_start_timestamp_us) {
+    decode_start_timestamp_us_ = decode_start_timestamp_us;
+  }
+
   int64_t CapturedTimestamp() const { return captured_timestamp_us_; }
 
   void SetCapturedTimestamp(int64_t captured_timestamp_us) {
@@ -61,6 +67,7 @@ class DecodedFrame : public VideoFrame {
 
  private:
   int64_t received_timestamp_us_ = 0;
+  int64_t decode_start_timestamp_us_ = 0;
   int64_t captured_timestamp_us_ = 0;
   int64_t decoded_timestamp_us_ = 0;
   uint32_t decoded_width_ = 0;

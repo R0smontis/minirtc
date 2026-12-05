@@ -134,7 +134,7 @@ int HarmonyVideoDecoder::Decode(std::unique_ptr<ReceivedFrame> frame, std::funct
       const auto pts = next_pts_ = std::max(next_pts_ + 1, clock_->CurrentTimeUs());
       OH_AVCodecBufferAttr attr{}; attr.pts = pts; attr.size = static_cast<int32_t>(frame->Size());
       // Register metadata before handing the buffer to an asynchronous output thread.
-      { std::lock_guard lock(pending_mutex_); pending_.emplace(pts, Pending{frame->CapturedTimestamp(), frame->ReceivedTimestamp(), clock_->CurrentTimeUs(), callback}); }
+      { std::lock_guard lock(pending_mutex_); pending_.emplace(pts, Pending{frame->CapturedTimestamp(), frame->ReceivedTimestamp(), frame->DecodeStartTimestamp(), clock_->CurrentTimeUs(), callback}); }
       if (OH_AVBuffer_SetBufferAttr(buffer, &attr) == AV_ERR_OK && OH_VideoDecoder_PushInputBuffer(codec_, index) == AV_ERR_OK) return 0;
     }
   }
@@ -194,7 +194,7 @@ bool HarmonyVideoDecoder::Output(uint32_t index) {
   // conversion succeeded, since a partially converted frame must stay invalid.
   output.SetSize(size_t(w)*h*3/2);
   output.SetDecodedWidth(w); output.SetDecodedHeight(h); output.SetCapturedTimestamp(pending.captured);
-  output.SetReceivedTimestamp(pending.received); output.SetDecodedTimestamp(clock_->CurrentTimeUs());
+  output.SetReceivedTimestamp(pending.received); output.SetDecodeStartTimestamp(pending.decode_start); output.SetDecodedTimestamp(clock_->CurrentTimeUs());
   width_ = w; height_ = h;
   if (++hardware_frames_ == 1) {
     OH_LOG_Print(LOG_APP, LOG_INFO, 0, kLogTag,

@@ -194,6 +194,8 @@ int OpenH264Decoder::Decode(
         native_decoded_frame.SetDecodedHeight(frame_height_);
         native_decoded_frame.SetReceivedTimestamp(
             received_frame->ReceivedTimestamp());
+        native_decoded_frame.SetDecodeStartTimestamp(
+            received_frame->DecodeStartTimestamp());
         native_decoded_frame.SetCapturedTimestamp(
             received_frame->CapturedTimestamp());
         native_decoded_frame.SetDecodedTimestamp(clock_->CurrentTime());
@@ -236,6 +238,8 @@ int OpenH264Decoder::Decode(
       decoded_frame_->SetDecodedWidth(frame_width_);
       decoded_frame_->SetDecodedHeight(frame_height_);
       decoded_frame_->SetReceivedTimestamp(received_frame->ReceivedTimestamp());
+      decoded_frame_->SetDecodeStartTimestamp(
+          received_frame->DecodeStartTimestamp());
       decoded_frame_->SetCapturedTimestamp(received_frame->CapturedTimestamp());
       decoded_frame_->SetDecodedTimestamp(clock_->CurrentTime());
 

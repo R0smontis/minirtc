@@ -617,6 +617,7 @@ void WmfH264SoftwareDecoder::DrainOutput(
     decoded_frame_->SetDecodedWidth(decoded_w);
     decoded_frame_->SetDecodedHeight(decoded_h);
     decoded_frame_->SetReceivedTimestamp(received_frame->ReceivedTimestamp());
+    decoded_frame_->SetDecodeStartTimestamp(received_frame->DecodeStartTimestamp());
     decoded_frame_->SetCapturedTimestamp(received_frame->CapturedTimestamp());
     decoded_frame_->SetDecodedTimestamp(clock_->CurrentTime());
 

@@ -3965,6 +3965,7 @@ void IceTransportController::OnReceiveCompleteFrame(
           minirtc_video_frame.size = decoded_frame->Size();
           minirtc_video_frame.captured_timestamp = decoded_frame->CapturedTimestamp();
           minirtc_video_frame.received_timestamp = decoded_frame->ReceivedTimestamp();
+          minirtc_video_frame.decode_start_timestamp = decoded_frame->DecodeStartTimestamp();
           minirtc_video_frame.decoded_timestamp = decoded_frame->DecodedTimestamp();
           minirtc_video_frame.native_frame = decoded_frame->NativeFrame();
           on_receive_video(&minirtc_video_frame, remote_user_id.data(),

@@ -355,6 +355,7 @@ class D3D11VideoDecoder::Impl {
     if (match == timestamp_count_) return MF_E_INVALID_TIMESTAMP;
     const int64_t captured_us = timestamps_[match].captured_us;
     const int64_t received_us = timestamps_[match].received_us;
+    const int64_t decode_start_us = timestamps_[match].decode_start_us;
     for (size_t i = match + 1; i < timestamp_count_; ++i) {
       timestamps_[i - 1] = timestamps_[i];
     }
@@ -365,6 +366,7 @@ class D3D11VideoDecoder::Impl {
     output.frame.SetDecodedHeight(height_);
     output.frame.SetCapturedTimestamp(captured_us);
     output.frame.SetReceivedTimestamp(received_us);
+    output.frame.SetDecodeStartTimestamp(decode_start_us);
     output.frame.SetDecodedTimestamp(clock_->CurrentTime());
     return S_OK;
   }
@@ -465,7 +467,8 @@ class D3D11VideoDecoder::Impl {
     if (FAILED(hr)) return hr;
     if (timestamp_count_ >= timestamps_.size()) return MF_E_NOTACCEPTING;
     timestamps_[timestamp_count_++] = {time, frame.CapturedTimestamp(),
-                                        frame.ReceivedTimestamp()};
+                                        frame.ReceivedTimestamp(),
+                                        frame.DecodeStartTimestamp()};
     if (timestamp_count_ > 64) return MF_E_NOTACCEPTING;
     return ReadFrames(output);
   }
@@ -487,6 +490,7 @@ class D3D11VideoDecoder::Impl {
     LONGLONG sample_time = 0;
     int64_t captured_us = 0;
     int64_t received_us = 0;
+    int64_t decode_start_us = 0;
   };
 
   wmf::CodecThread worker_;

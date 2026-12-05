@@ -156,6 +156,8 @@ int AomAv1Decoder::Decode(
     decoded_frame_->SetDecodedWidth(img_->d_w);
     decoded_frame_->SetDecodedHeight(img_->d_h);
     decoded_frame_->SetReceivedTimestamp(received_frame->ReceivedTimestamp());
+    decoded_frame_->SetDecodeStartTimestamp(
+        received_frame->DecodeStartTimestamp());
     decoded_frame_->SetCapturedTimestamp(received_frame->CapturedTimestamp());
     decoded_frame_->SetDecodedTimestamp(clock_->CurrentTime());
 

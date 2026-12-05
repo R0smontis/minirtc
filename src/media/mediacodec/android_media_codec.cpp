@@ -58,7 +58,7 @@ std::vector<uint8_t> Av1Config(const uint8_t* p, size_t n) {
   return {p, p + n};
 }
 struct Pending {
-  int64_t captured = 0, received = 0, submitted = 0;
+  int64_t captured = 0, received = 0, decode_start = 0, submitted = 0;
   std::function<int(const EncodedFrame&)> encoded;
   std::function<void(const DecodedFrame*)> decoded;
 };
@@ -311,6 +311,7 @@ std::function<void()> DrainOne(const std::shared_ptr<AndroidCodecState>& state,
   frame.SetDecodedHeight(h);
   frame.SetCapturedTimestamp(metadata.captured);
   frame.SetReceivedTimestamp(metadata.received);
+  frame.SetDecodeStartTimestamp(metadata.decode_start);
   frame.SetDecodedTimestamp(clock->CurrentTimeUs());
   frame.SetSize(size_t(w) * h * 3 / 2);
   if (s.surface_output) {
@@ -585,6 +586,7 @@ AndroidMediaCodec::Result AndroidMediaCodec::Encode(
           if (success)
             s.pending.emplace(pts, Pending{frame.CapturedTimestamp(),
                                            0,
+                                           0,
                                            clock_->CurrentTimeUs(),
                                            callback,
                                            {}});
@@ -640,6 +642,7 @@ AndroidMediaCodec::Result AndroidMediaCodec::Decode(
           if (success)
             s.pending.emplace(pts, Pending{frame.CapturedTimestamp(),
                                            frame.ReceivedTimestamp(),
+                                           frame.DecodeStartTimestamp(),
                                            clock_->CurrentTimeUs(),
                                            {},
                                            callback});

@@ -202,6 +202,7 @@ class RtpVideoReceiver : public ThreadBase {
   bool Process() override;
   bool AdmitPlayoutFrame(const ReceivedFrame& frame);
   void DeliverPlayoutFrame(std::unique_ptr<ReceivedFrame> frame);
+  void DispatchCompleteFrame(std::unique_ptr<ReceivedFrame> frame);
   void RtcpThread();
 
  private:

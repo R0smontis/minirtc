@@ -184,6 +184,7 @@ int Dav1dAv1Decoder::EmitPicture(
     native_decoded_frame.SetDecodedWidth(frame_width_);
     native_decoded_frame.SetDecodedHeight(frame_height_);
     native_decoded_frame.SetReceivedTimestamp(meta->received_ts);
+    native_decoded_frame.SetDecodeStartTimestamp(meta->decode_start_ts);
     native_decoded_frame.SetCapturedTimestamp(meta->captured_ts);
     native_decoded_frame.SetDecodedTimestamp(clock_->CurrentTime());
     native_decoded_frame.SetNativeFrame(native_frame->Descriptor());
@@ -233,6 +234,7 @@ int Dav1dAv1Decoder::EmitPicture(
   decoded_frame_->SetDecodedWidth(frame_width_);
   decoded_frame_->SetDecodedHeight(frame_height_);
   decoded_frame_->SetReceivedTimestamp(meta->received_ts);
+  decoded_frame_->SetDecodeStartTimestamp(meta->decode_start_ts);
   decoded_frame_->SetCapturedTimestamp(meta->captured_ts);
   decoded_frame_->SetDecodedTimestamp(clock_->CurrentTime());
 #ifdef SAVE_DECODED_NV12_STREAM
@@ -256,6 +258,7 @@ int Dav1dAv1Decoder::Decode(
   const FrameMeta current_meta{meta_id, received_frame->Width(),
                                received_frame->Height(),
                                received_frame->ReceivedTimestamp(),
+                               received_frame->DecodeStartTimestamp(),
                                received_frame->CapturedTimestamp()};
   meta_ring_[static_cast<size_t>(meta_id) & (kMetaRingSize - 1)] = current_meta;
 

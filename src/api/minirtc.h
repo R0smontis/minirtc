@@ -328,6 +328,10 @@ typedef struct {
   /// is valid only for the duration of the API call or receive callback; follow
   /// the descriptor's retain/release contract before keeping a copy.
   const MiniRtcNativeVideoFrame* native_frame;
+  /// Local time when the reassembled frame left the playout/admission queue
+  /// and entered the decoder, in the same monotonic microsecond clock as
+  /// received_timestamp and decoded_timestamp. Zero when unavailable.
+  uint64_t decode_start_timestamp;
 } MiniRtcVideoFrame;
 
 /// 10 ms of 48 kHz signed 16-bit interleaved PCM. Stereo sessions (both peers

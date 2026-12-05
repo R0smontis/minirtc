@@ -221,6 +221,7 @@ class VideoToolboxDecoder::Impl {
   struct FrameTimestamps {
     int64_t captured_us;
     int64_t received_us;
+    int64_t decode_start_us;
     std::function<void(const DecodedFrame*)> on_decoded;
   };
   static constexpr size_t kTimestampSlotCount = 64;
@@ -477,6 +478,7 @@ std::optional<int> VideoToolboxDecoder::Impl::DecodeLocked(
         timestamp_slots_[idx].in_use = true;
         timestamp_slots_[idx].value = {frame.CapturedTimestamp(),
                                        frame.ReceivedTimestamp(),
+                                       frame.DecodeStartTimestamp(),
                                        std::move(on_decoded)};
         next_timestamp_slot_ = (idx + 1) & kTimestampSlotMask;
         inserted = true;
@@ -494,6 +496,7 @@ std::optional<int> VideoToolboxDecoder::Impl::DecodeLocked(
       pending_timestamps_overflow_.emplace(
           frame_id, FrameTimestamps{frame.CapturedTimestamp(),
                                     frame.ReceivedTimestamp(),
+                                    frame.DecodeStartTimestamp(),
                                     std::move(on_decoded)});
     }
   }
@@ -788,6 +791,7 @@ void VideoToolboxDecoder::Impl::DecodeCallback(void* decompression_output_ref_co
   decoded_frame.SetDecodedHeight(height);
   decoded_frame.SetCapturedTimestamp(timestamps.captured_us);
   decoded_frame.SetReceivedTimestamp(timestamps.received_us);
+  decoded_frame.SetDecodeStartTimestamp(timestamps.decode_start_us);
   decoded_frame.SetDecodedTimestamp(impl->clock_->CurrentTimeUs());
 
   const uint64_t frame_count = ++impl->decoded_frame_count_;

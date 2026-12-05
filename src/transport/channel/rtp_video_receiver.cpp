@@ -1338,10 +1338,23 @@ void RtpVideoReceiver::DeliverPlayoutFrame(std::unique_ptr<ReceivedFrame> frame)
       deferred_playout_.pop_front();
   }
   if (deferred_playout_.empty() && AdmitPlayoutFrame(*frame)) {
-    on_receive_complete_frame_(std::move(frame));
+    DispatchCompleteFrame(std::move(frame));
   } else {
     deferred_playout_.push_back(std::move(frame));
   }
+}
+
+void RtpVideoReceiver::DispatchCompleteFrame(
+    std::unique_ptr<ReceivedFrame> frame) {
+  if (!on_receive_complete_frame_ || !frame) return;
+  const int64_t now_us = system_clock_ ? system_clock_->CurrentTimeUs() : 0;
+  if (now_us > 0) {
+    frame->SetDecodeStartTimestamp(
+        std::max(frame->ReceivedTimestamp(), now_us));
+  } else {
+    frame->SetDecodeStartTimestamp(frame->ReceivedTimestamp());
+  }
+  on_receive_complete_frame_(std::move(frame));
 }
 
 bool RtpVideoReceiver::Process() {
@@ -1384,7 +1397,7 @@ bool RtpVideoReceiver::Process() {
   while (!deferred_playout_.empty() && AdmitPlayoutFrame(*deferred_playout_.front())) {
     auto frame = std::move(deferred_playout_.front());
     deferred_playout_.pop_front();
-    on_receive_complete_frame_(std::move(frame));
+    DispatchCompleteFrame(std::move(frame));
   }
 
   const FrameRecoveryTiming recovery_timing = GetFrameRecoveryTiming();
@@ -1608,7 +1621,7 @@ bool RtpVideoReceiver::Process() {
         if (!deferred_playout_.empty()) {
           DeliverPlayoutFrame(std::move(completed_frame));
         } else if (on_receive_complete_frame_) {
-          on_receive_complete_frame_(std::move(completed_frame));
+          DispatchCompleteFrame(std::move(completed_frame));
         }
       } else {
         // Assembly and decoder admission can be separated by a repair or a

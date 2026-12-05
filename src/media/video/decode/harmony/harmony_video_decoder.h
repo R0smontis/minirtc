@@ -27,7 +27,7 @@ class HarmonyVideoDecoder final : public MediaCodec {
   std::string GetDecoderName() const override;
   static bool Supported(VideoCodecType type);
  private:
-  struct Pending { int64_t captured, received, submitted; std::function<void(const DecodedFrame*)> callback; };
+  struct Pending { int64_t captured, received, decode_start, submitted; std::function<void(const DecodedFrame*)> callback; };
   bool Configure(int width, int height);
   void StopHardware();
   int Fallback(const char* reason);
