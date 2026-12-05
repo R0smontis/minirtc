@@ -60,6 +60,8 @@ class VideoChannelReceive : public MediaChannel {
   /// channel. Settable before or after Initialize(); forwards live when the
   /// receiver already exists. Unset leaves the Config/env default in place.
   void SetVideoGapCompensation(bool enabled) override;
+  /// Notify playout policy whether the active path is relayed (TURN) or direct.
+  void SetRelayPath(bool relay_path) override;
 
   /// Current playout target delay in ms, or -1 when disabled/no receiver.
   int VideoPlayoutTargetDelayMs() const override;
@@ -87,6 +89,8 @@ class VideoChannelReceive : public MediaChannel {
       on_receive_complete_frame_ = nullptr;
   // -1 follows the receiver's Config/env default; 0/1 is an explicit request.
   std::atomic<int> video_gap_compensation_mode_{-1};
+  // -1 unknown until ICE nominates; 0 direct P2P/LAN, 1 TURN relay.
+  std::atomic<int> relay_path_state_{-1};
 
  private:
   std::shared_ptr<SystemClock> clock_;

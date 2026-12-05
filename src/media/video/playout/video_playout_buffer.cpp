@@ -17,20 +17,16 @@ namespace minirtc {
 
 namespace {
 
-// Same-binary A/B switch for the jitter estimator. The wave-4D harness A/B
-// measured end-to-end PARITY — not a net win — for the windowed estimator
-// on the real codec path (wan/D4_V2_WINDOW_AB.md), so the default remains
-// the legacy RFC 3550 EWMA target exactly as shipped in wave-4 D4, and the
-// sliding-window percentile estimator is strictly opt-in:
-// MINIRTC_PLAYOUT_ESTIMATOR=window selects it, any other value (or unset)
-// keeps the legacy default. Explicitly-constructed Configs bypass this
-// entirely — the unit tests pin their estimator explicitly either way.
+// Same-binary A/B switch for the jitter estimator. Interactive remote desktop
+// defaults to the frame arrival-offset sliding-window percentile estimator
+// (kWindow); MINIRTC_PLAYOUT_ESTIMATOR=ewma restores the legacy RFC 3550 EWMA
+// path for A/B comparison. Explicitly-constructed Configs bypass this.
 VideoPlayoutBuffer::Estimator EstimatorFromEnv() {
   const char* v = std::getenv("MINIRTC_PLAYOUT_ESTIMATOR");
-  if (v && std::strcmp(v, "window") == 0) {
-    return VideoPlayoutBuffer::Estimator::kWindow;
+  if (v && std::strcmp(v, "ewma") == 0) {
+    return VideoPlayoutBuffer::Estimator::kEwma;
   }
-  return VideoPlayoutBuffer::Estimator::kEwma;
+  return VideoPlayoutBuffer::Estimator::kWindow;
 }
 
 }  // namespace
@@ -48,9 +44,13 @@ VideoPlayoutBuffer::VideoPlayoutBuffer()
           if (end != v && *end == '\0' && parsed >= 0 && parsed <= 32)
             c.gap_slack_ms = static_cast<int>(parsed);
         }
-        // Tuning overrides for same-binary harness sweeps. These exist so the
-        // wave-4D estimator constants can be measured against reality without
-        // a rebuild per data point; production runs leave them unset.
+        if (const char* v = std::getenv("MINIRTC_PLAYOUT_MAX_TARGET_MS")) {
+          char* end = nullptr;
+          const long parsed = std::strtol(v, &end, 10);
+          if (end != v && *end == '\0' && parsed >= 0 && parsed <= 250)
+            c.max_target_ms = static_cast<int>(parsed);
+        }
+        // Tuning overrides for same-binary harness sweeps.
         if (const char* v = std::getenv("MINIRTC_PLAYOUT_WINDOW_K")) {
           c.jitter_k = std::atof(v);
         }
@@ -119,6 +119,26 @@ void VideoPlayoutBuffer::SetGapCompensationEnabled(bool enabled) {
   // component remains, and Pump still drains strictly in decode order because
   // it only ever examines the head. Idempotent when already disabled.
   ResetGapReserve(true);
+}
+
+void VideoPlayoutBuffer::SetMaxTargetDelayMs(int max_target_ms) {
+  const int clamped = std::clamp(max_target_ms, 0, 250);
+  if (clamped == config_.max_target_ms) return;
+  config_.max_target_ms = clamped;
+  if (target_delay_ms_ > clamped) {
+    target_delay_ms_ = clamped;
+  }
+  if (gap_reserve_.delay_ms > clamped) {
+    const int reduction = gap_reserve_.delay_ms - clamped;
+    gap_reserve_.delay_ms = clamped;
+    for (auto& entry : queue_) {
+      const int delta = std::min(entry.gap_extra_ms, reduction);
+      if (delta > 0) {
+        entry.playout_time_ms -= delta;
+        entry.gap_extra_ms -= delta;
+      }
+    }
+  }
 }
 
 void VideoPlayoutBuffer::ResetGapReserve(bool adjust_queued) {

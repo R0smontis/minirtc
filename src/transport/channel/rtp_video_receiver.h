@@ -88,7 +88,7 @@ class RtpVideoReceiver : public ThreadBase {
   // disabled restores the legacy deliver-on-completion behaviour. Atomic
   // because it may be set after the process thread has started.
   void SetVideoJitterBufferDisabled(bool disabled) {
-    video_jitter_buffer_disabled_.store(disabled);
+    video_jitter_buffer_disabled_.store(disabled || env_disable_video_jitter_buffer_);
   }
   // Runtime switch for the EXTRA recurring-gap reserve on this receiver.
   // Atomic request; the Process thread applies it to the playout buffer in
@@ -99,6 +99,11 @@ class RtpVideoReceiver : public ThreadBase {
                                           std::memory_order_relaxed);
     // Apply promptly (and drain a disabled reserve) without waiting for the
     // next scheduled process pass. Cheap: only on an actual toggle.
+    RequestProcess();
+  }
+  // Notify playout target cap whether the active route is TURN relay or direct.
+  void SetRelayPath(bool relay_path) {
+    relay_path_request_.store(relay_path ? 1 : 0, std::memory_order_relaxed);
     RequestProcess();
   }
   // Current playout target delay in milliseconds, or -1 when the buffer is
@@ -277,6 +282,10 @@ class RtpVideoReceiver : public ThreadBase {
   std::atomic<int> video_gap_compensation_request_{-1};
   int applied_video_gap_compensation_ = -1;  // Process() thread only
   std::atomic<int> playout_target_delay_ms_{0};
+  bool env_disable_video_jitter_buffer_ = false;
+  bool env_pin_playout_max_target_ = false;
+  std::atomic<int> relay_path_request_{-1};
+  int applied_relay_path_ = -1;  // Process() thread only
 
  private:
   std::shared_ptr<IOStatistics> io_statistics_ = nullptr;

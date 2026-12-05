@@ -49,6 +49,11 @@ void VideoChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
     rtp_video_receiver_->SetVideoGapCompensationEnabled(
         gap_compensation_mode != 0);
   }
+  const int relay_path_state =
+      relay_path_state_.load(std::memory_order_relaxed);
+  if (relay_path_state >= 0) {
+    rtp_video_receiver_->SetRelayPath(relay_path_state != 0);
+  }
 
   rtp_video_receiver_->SetSendDataFunc([this](const char* data,
                                               size_t size) -> int {
@@ -104,6 +109,13 @@ void VideoChannelReceive::SetVideoGapCompensation(bool enabled) {
                                      std::memory_order_relaxed);
   if (rtp_video_receiver_) {
     rtp_video_receiver_->SetVideoGapCompensationEnabled(enabled);
+  }
+}
+
+void VideoChannelReceive::SetRelayPath(bool relay_path) {
+  relay_path_state_.store(relay_path ? 1 : 0, std::memory_order_relaxed);
+  if (rtp_video_receiver_) {
+    rtp_video_receiver_->SetRelayPath(relay_path);
   }
 }
 

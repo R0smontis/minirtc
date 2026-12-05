@@ -35,8 +35,20 @@
 namespace minirtc {
 namespace {
 
-constexpr int64_t kDesktopPacerQueueLimitMs = 100;
-constexpr int64_t kDesktopFrameAdmissionQueueMs = 80;
+constexpr int64_t kDesktopDirectPacerQueueLimitMs = 40;
+constexpr int64_t kDesktopDirectFrameAdmissionQueueMs = 30;
+constexpr int64_t kDesktopRelayPacerQueueLimitMs = 80;
+constexpr int64_t kDesktopRelayFrameAdmissionQueueMs = 60;
+
+int64_t DesktopPacerQueueLimitMs(bool relay_path) {
+  return relay_path ? kDesktopRelayPacerQueueLimitMs
+                    : kDesktopDirectPacerQueueLimitMs;
+}
+
+int64_t DesktopFrameAdmissionQueueMs(bool relay_path) {
+  return relay_path ? kDesktopRelayFrameAdmissionQueueMs
+                    : kDesktopDirectFrameAdmissionQueueMs;
+}
 // Rolling window shared by the encode queue delay and the encode stage timings
 // below. File scope so the capture-side copy, which is measured before the
 // frame reaches the encode queue, can use the same window.
@@ -275,7 +287,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
                             : DirectPacerBurstIntervalMs(media_config_.max_frame_rate)));
   paced_sender_->SetQueueTimeLimit(TimeDelta::Millis(
       media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent
-          ? kDesktopPacerQueueLimitMs
+          ? DesktopPacerQueueLimitMs(relay_path_state == 1)
           : 2000));
   paced_sender_->SetAllowProbeWithoutMediaPacket(false);
   std::weak_ptr<IceTransportController> weak_this = shared_from_this();
@@ -909,6 +921,11 @@ uint32_t IceTransportController::AddVideoReceiveChannel(
     if (gap_compensation_mode >= 0) {
       video_channel->SetVideoGapCompensation(gap_compensation_mode != 0);
     }
+    const int relay_path_state =
+        relay_path_state_.load(std::memory_order_acquire);
+    if (relay_path_state >= 0) {
+      video_channel->SetRelayPath(relay_path_state == 1);
+    }
     context->transceiver = std::move(video_channel);
   }
 
@@ -1181,10 +1198,13 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         paced_sender_) {
       const auto expected_queue = paced_sender_->ExpectedQueueTime();
       const auto oldest_wait = paced_sender_->OldestPacketWaitTime();
+      const bool is_relay =
+          relay_path_state_.load(std::memory_order_relaxed) == 1;
       const bool expected_queue_full =
-          expected_queue >= TimeDelta::Millis(kDesktopFrameAdmissionQueueMs);
+          expected_queue >=
+          TimeDelta::Millis(DesktopFrameAdmissionQueueMs(is_relay));
       const bool oldest_packet_expired =
-          oldest_wait >= TimeDelta::Millis(kDesktopPacerQueueLimitMs);
+          oldest_wait >= TimeDelta::Millis(DesktopPacerQueueLimitMs(is_relay));
       context->video_send_diagnostics.OnAdmission(
           clock_->CurrentTimeMs(), expected_queue_full || oldest_packet_expired,
           expected_queue.ms(), oldest_wait.ms());
@@ -3509,6 +3529,14 @@ void IceTransportController::SetVideoGapCompensation(bool enabled) {
 
 void IceTransportController::SetRelayPath(bool relay_path) {
   relay_path_state_.store(relay_path ? 1 : 0);
+  {
+    std::shared_lock recv_lock(stream_receivers_mutex_);
+    for (auto& [_, context] : stream_receivers_) {
+      if (context && context->type == StreamType::kVideo && context->transceiver) {
+        context->transceiver->SetRelayPath(relay_path);
+      }
+    }
+  }
   if (!task_queue_cc_ || !controller_) return;
 
   // Queue the reset while holding the adapter lock, before any packet on the
@@ -3528,6 +3556,11 @@ void IceTransportController::SetRelayPath(bool relay_path) {
       paced_sender_->SetSendBurstInterval(TimeDelta::Millis(
           relay_path ? kRelayPacerBurstIntervalMs
                      : DirectPacerBurstIntervalMs(media_config_.max_frame_rate)));
+      if (media_config_.video_content_type ==
+          MiniRtcVideoContentType::ScreenContent) {
+        paced_sender_->SetQueueTimeLimit(
+            TimeDelta::Millis(DesktopPacerQueueLimitMs(relay_path)));
+      }
     }
     PostUpdates(controller_->SetRelayPath(relay_path, now, true));
   });

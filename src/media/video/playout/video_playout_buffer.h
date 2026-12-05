@@ -126,22 +126,15 @@ class ReceivedFrame;
 // owned by the caller's unique_ptr and moved straight through.
 class VideoPlayoutBuffer {
  public:
-  // Jitter estimator the target delay derives from. kEwma is the legacy
-  // RFC 3550 EWMA path — the shipping default, because the wave-4D harness
-  // A/B measured parity rather than a net win for the windowed estimator.
-  // kWindow is the frame arrival-offset sliding-window percentile estimator
-  // described at the top of this file, opt-in via
-  // MINIRTC_PLAYOUT_ESTIMATOR=window (see the .cpp).
+  // Jitter estimator the target delay derives from. kWindow is the frame
+  // arrival-offset sliding-window percentile estimator described at the top
+  // of this file — immune to multi-packet pacing spread and the default for
+  // interactive remote desktop. kEwma is the legacy RFC 3550 EWMA path,
+  // selectable via MINIRTC_PLAYOUT_ESTIMATOR=ewma for A/B comparison.
   enum class Estimator { kWindow, kEwma };
 
   struct Config {
-    // Which jitter estimator drives the target delay. The DEFAULT is the
-    // legacy EWMA: the wave-4D harness A/B (wan/D4_V2_WINDOW_AB.md) measured
-    // end-to-end parity, not a net win, for the windowed estimator on the
-    // real codec path — so the window estimator ships opt-in via
-    // MINIRTC_PLAYOUT_ESTIMATOR=window rather than as a silent behaviour
-    // change. Explicitly-constructed Configs still choose freely.
-    Estimator estimator = Estimator::kEwma;
+    Estimator estimator = Estimator::kWindow;
     bool absorb_recurring_gaps = true;
     // Amount of a recurring interruption which may remain visible instead
     // of delaying every input response by the full outage duration.
@@ -253,6 +246,12 @@ class VideoPlayoutBuffer {
                ? config_.absorb_recurring_gaps
                : gap_compensation_override_ != 0;
   }
+
+  // Tighten or relax the upper bound on target playout delay at runtime
+  // (e.g. tight cap on direct P2P/LAN vs full headroom on TURN relay).
+  // Called on the same thread as Insert/Pump.
+  void SetMaxTargetDelayMs(int max_target_ms);
+  int MaxTargetDelayMs() const { return config_.max_target_ms; }
 
   // Emit every frame whose playout instant has passed (plus whatever the
   // backlog-acceleration policy releases), in RTP order. on_frame receives

@@ -97,6 +97,14 @@ RtpVideoReceiver::RtpVideoReceiver(std::shared_ptr<SystemClock> clock,
   SetThreadName("RtpVideoReceiver");
   const char* trace = std::getenv("MINIRTC_TRACE_VIDEO_GAPS");
   trace_frame_gaps_ = trace && std::strcmp(trace, "1") == 0;
+  const char* disable_jb = std::getenv("MINIRTC_DISABLE_VIDEO_JITTER_BUFFER");
+  env_disable_video_jitter_buffer_ =
+      disable_jb && disable_jb[0] != '\0' && std::strcmp(disable_jb, "0") != 0;
+  if (env_disable_video_jitter_buffer_) {
+    video_jitter_buffer_disabled_.store(true);
+  }
+  const char* max_target_env = std::getenv("MINIRTC_PLAYOUT_MAX_TARGET_MS");
+  env_pin_playout_max_target_ = max_target_env && max_target_env[0] != '\0';
   last_recovery_stats_log_ms_ = clock_->CurrentTime().ms();
   rtcp_thread_ = std::thread(&RtpVideoReceiver::RtcpThread, this);
 
@@ -449,43 +457,56 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
     std::lock_guard<std::mutex> stats_lock(receiver_stats_mtx_);
     webrtc::Timestamp now = arrival_time;
     uint16_t sequence_number = media_packet->SequenceNumber();
+    const uint32_t packet_timestamp = rtp_packet_received.Timestamp();
     --cumulative_loss_;
     if (!last_receive_time_.has_value()) {
       last_extended_high_seq_num_ = sequence_number - 1;
       extended_high_seq_num_ = sequence_number - 1;
       last_receive_time_ = now;
+      last_received_timestamp_ = packet_timestamp;
     }
 
     cumulative_loss_ += sequence_number - extended_high_seq_num_;
     extended_high_seq_num_ = sequence_number;
 
-    if (rtp_packet_received.Timestamp() != last_received_timestamp_) {
-      webrtc::TimeDelta receive_diff = now - *last_receive_time_;
-      uint32_t receive_diff_rtp =
-          (receive_diff * rtp_packet_received.payload_type_frequency())
-              .seconds<uint32_t>();
-      int32_t time_diff_samples =
-          receive_diff_rtp -
-          (rtp_packet_received.Timestamp() - last_received_timestamp_);
+    // RFC 3550 interarrival jitter for multi-packet video frames: compare the
+    // first packet of each strictly newer frame against the first packet of the
+    // previous frame. Updating last_receive_time_ on every intra-frame packet
+    // causes the next frame's first packet to measure pacing spread as fake
+    // jitter, and checking `!=` instead of AheadOf double-counts reordered
+    // packets from older frames.
+    if (has_received_media_packet_.load(std::memory_order_relaxed)) {
+      const webrtc::TimeDelta receive_diff = now - *last_receive_time_;
+      if (receive_diff >= webrtc::TimeDelta::Seconds(5)) {
+        // Discontinuity / long silence: re-anchor without polluting jitter.
+        last_received_timestamp_ = packet_timestamp;
+        last_receive_time_ = now;
+      } else if (webrtc::AheadOf(packet_timestamp, last_received_timestamp_)) {
+        uint32_t receive_diff_rtp =
+            (receive_diff * rtp_packet_received.payload_type_frequency())
+                .seconds<uint32_t>();
+        int32_t time_diff_samples =
+            receive_diff_rtp - (packet_timestamp - last_received_timestamp_);
 
-      ReviseFrequencyAndJitter(rtp_packet_received.payload_type_frequency());
+        ReviseFrequencyAndJitter(rtp_packet_received.payload_type_frequency());
 
-      // lib_jingle sometimes deliver crazy jumps in TS for the same stream.
-      // If this happens, don't update jitter value. Use 5 secs video frequency
-      // as the threshold.
-      if (time_diff_samples < 5 * kVideoPayloadTypeFrequency &&
-          time_diff_samples > -5 * kVideoPayloadTypeFrequency) {
-        // Note we calculate in Q4 to avoid using float.
-        int32_t jitter_diff_q4 =
-            (std::abs(time_diff_samples) << 4) - jitter_q4_;
-        jitter_q4_ += ((jitter_diff_q4 + 8) >> 4);
+        // lib_jingle sometimes deliver crazy jumps in TS for the same stream.
+        // If this happens, don't update jitter value. Use 5 secs video frequency
+        // as the threshold.
+        if (time_diff_samples < 5 * kVideoPayloadTypeFrequency &&
+            time_diff_samples > -5 * kVideoPayloadTypeFrequency) {
+          // Note we calculate in Q4 to avoid using float.
+          int32_t jitter_diff_q4 =
+              (std::abs(time_diff_samples) << 4) - jitter_q4_;
+          jitter_q4_ += ((jitter_diff_q4 + 8) >> 4);
+        }
+
+        jitter_ = jitter_q4_ >> 4;
+        last_received_timestamp_ = packet_timestamp;
+        last_receive_time_ = now;
       }
-
-      jitter_ = jitter_q4_ >> 4;
     }
 
-    last_received_timestamp_ = rtp_packet_received.Timestamp();
-    last_receive_time_ = now;
     has_received_media_packet_.store(true);
   }
 
@@ -1340,6 +1361,20 @@ bool RtpVideoReceiver::Process() {
   if (gap_compensation_request != applied_video_gap_compensation_) {
     applied_video_gap_compensation_ = gap_compensation_request;
     playout_buffer_.SetGapCompensationEnabled(gap_compensation_request != 0);
+  }
+  const int relay_path_request =
+      relay_path_request_.load(std::memory_order_relaxed);
+  if (relay_path_request >= 0 && relay_path_request != applied_relay_path_) {
+    applied_relay_path_ = relay_path_request;
+    if (!env_pin_playout_max_target_) {
+      // Interactive direct P2P/LAN caps playout delay to one 60 fps frame
+      // (16 ms) while TURN relay retains full 120 ms jitter headroom.
+      constexpr int kDirectPlayoutMaxTargetMs = 16;
+      constexpr int kRelayPlayoutMaxTargetMs = 120;
+      playout_buffer_.SetMaxTargetDelayMs(
+          relay_path_request == 0 ? kDirectPlayoutMaxTargetMs
+                                  : kRelayPlayoutMaxTargetMs);
+    }
   }
 
   ProcessPendingNacks();

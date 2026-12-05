@@ -743,6 +743,31 @@ void TestRecurringDeliveryGaps() {
   CHECK(released * 16 == next_capture);
 }
 
+void TestDefaultWindowEstimatorAndDirectPathCap() {
+  // Production default estimator is now kWindow (frame arrival-offset percentile).
+  VideoPlayoutBuffer::Config default_cfg;
+  CHECK(default_cfg.estimator == VideoPlayoutBuffer::Estimator::kWindow);
+
+  // Direct P2P cap (16 ms) bounds active target delay even under heavy jitter,
+  // and lowering the cap at runtime clamps active target delay immediately.
+  VideoPlayoutBuffer buf(WindowConfig());
+  const int heavy_jitter[] = {0, 5, 40, 80, 10, 60, 20, 90};
+  buf.SetSmoothedJitterMs(35.0);
+  FeedJitteredStream(buf, 0, 24, heavy_jitter, 8);
+  CHECK(buf.TargetDelayMs() > 16);
+
+  buf.SetMaxTargetDelayMs(16);
+  CHECK(buf.MaxTargetDelayMs() == 16);
+  CHECK(buf.TargetDelayMs() <= 16);
+  FeedJitteredStream(buf, 500, 16, heavy_jitter, 8);
+  CHECK(buf.TargetDelayMs() <= 16);
+
+  // Restoring relay cap allows headroom again when jitter persists.
+  buf.SetMaxTargetDelayMs(120);
+  FeedJitteredStream(buf, 1000, 16, heavy_jitter, 8);
+  CHECK(buf.TargetDelayMs() > 16);
+}
+
 }  // namespace
 
 int main() {
@@ -775,6 +800,7 @@ int main() {
   TestWindowWarmupIsSilent();
   TestWindowIdleReset();
   TestWindowSchedulingIntegration();
+  TestDefaultWindowEstimatorAndDirectPathCap();
 
   if (g_failures == 0) {
     std::printf("video_playout_buffer_test: all passed\n");

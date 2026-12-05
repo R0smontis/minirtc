@@ -49,6 +49,9 @@ class MediaChannel {
   // Receive-side EXTRA recurring-gap reserve switch. No-op on channels that
   // have no video playout buffer.
   virtual void SetVideoGapCompensation(bool enabled) {}
+  // Notify receive-side video playout policy whether the active ICE route is
+  // relayed (TURN) or direct P2P/LAN. No-op on channels without playout buffer.
+  virtual void SetRelayPath(bool relay_path) {}
   // Current video playout target delay in ms, or -1 when unsupported/disabled.
   virtual int VideoPlayoutTargetDelayMs() const { return -1; }
   // Current audio playout (jitter buffer) target delay in ms, or -1 when the
