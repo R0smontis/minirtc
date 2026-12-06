@@ -17,6 +17,12 @@ constexpr int64_t kLossUpdateInterval = 1000;
 // Increasing this factor will result in lower delays in cases of bitrate
 // overshoots from the encoder.
 constexpr float kDefaultPaceMultiplier = 2.5f;
+// Higher pacing headroom on clean low-RTT direct links (LAN / local P2P) so
+// large 4K interactive desktop frames drain without multi-millisecond pacer
+// serialization. Automatically reverts to kDefaultPaceMultiplier on relay,
+// higher RTT, any loss, or delay-based overuse.
+constexpr float kDirectLowRttPaceMultiplier = 4.0f;
+constexpr TimeDelta kDirectLowRttPacingMaxRtt = TimeDelta::Millis(15);
 
 }  // namespace
 
@@ -119,6 +125,7 @@ NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
   lost_packets_since_last_loss_update_ = 0;
   expected_packets_since_last_loss_update_ = 0;
   previously_in_alr_ = false;
+  last_low_rtt_direct_pacing_ = false;
   first_feedback_received_ = false;
   last_diagnostic_time_ = Timestamp::MinusInfinity();
   outstanding_data_ = DataSize::Zero();
@@ -541,16 +548,20 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
                                 ? pushback_target_rate : DataRate::Zero();
   const auto old_padding_rate = last_loss_base_state_ == LossBasedState::kIncreaseUsingPadding
                                     ? last_pushback_target_rate_ : DataRate::Zero();
-  const bool pacing_changed = loss_based_target_rate != last_loss_based_target_rate_ ||
-                              padding_rate != old_padding_rate;
-
+  const bool low_rtt_direct_pacing =
+      UseLowRttDirectPacing(round_trip_time, fraction_loss);
+  const bool pacing_changed =
+      loss_based_target_rate != last_loss_based_target_rate_ ||
+      padding_rate != old_padding_rate ||
+      low_rtt_direct_pacing != last_low_rtt_direct_pacing_;
   if ((loss_based_target_rate != last_loss_based_target_rate_) ||
       cause_changed || in_alr != last_reported_in_alr_ ||
       (loss_based_state != last_loss_base_state_) ||
       (fraction_loss != last_estimated_fraction_loss_) ||
       (round_trip_time != last_estimated_round_trip_time_) ||
       (pushback_target_rate != last_pushback_target_rate_) ||
-      (stable_target_rate != last_stable_target_rate_)) {
+      (stable_target_rate != last_stable_target_rate_) ||
+      (low_rtt_direct_pacing != last_low_rtt_direct_pacing_)) {
     last_loss_based_target_rate_ = loss_based_target_rate;
     last_pushback_target_rate_ = pushback_target_rate;
     last_estimated_fraction_loss_ = fraction_loss;
@@ -558,6 +569,7 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
     last_stable_target_rate_ = stable_target_rate;
     last_loss_base_state_ = loss_based_state;
     last_reported_in_alr_ = in_alr;
+    last_low_rtt_direct_pacing_ = low_rtt_direct_pacing;
 
     alr_detector_->SetEstimatedBitrate(loss_based_target_rate.bps());
 
@@ -590,6 +602,16 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
   }
 }
 
+bool CongestionControl::UseLowRttDirectPacing(TimeDelta rtt,
+                                              uint8_t fraction_loss) const {
+  return !relay_path_ &&
+         rtt.IsFinite() &&
+         rtt > TimeDelta::Zero() &&
+         rtt <= kDirectLowRttPacingMaxRtt &&
+         fraction_loss == 0 &&
+         delay_based_bwe_->last_state() != BandwidthUsage::kBwOverusing;
+}
+
 PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
   // Screen content arrives as large per-frame bursts: one delta frame can be
   // several times the average frame, and a key frame can exceed a full second
@@ -597,11 +619,13 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
   // frame's transmission time approaches the frame interval and the pacer
   // queue holds a standing delay until desktop frame admission (80 ms
   // expected / 100 ms oldest packet) starts dropping frames.
-  // Keep the WebRTC default multiplier for the whole session. The delay-based
-  // estimator still reacts to the larger bursts, and the admission guard above
-  // still bounds the queue when the path is genuinely saturated.
-  const DataRate pacing_rate =
-      last_loss_based_target_rate_ * kDefaultPaceMultiplier;
+  // Keep the WebRTC default multiplier for relay, higher-RTT, lossy, or
+  // overusing paths; allow extra burst headroom on clean low-RTT direct paths.
+  const bool low_rtt_direct = UseLowRttDirectPacing(
+      last_estimated_round_trip_time_, last_estimated_fraction_loss_);
+  const float multiplier =
+      low_rtt_direct ? kDirectLowRttPaceMultiplier : kDefaultPaceMultiplier;
+  const DataRate pacing_rate = last_loss_based_target_rate_ * multiplier;
   const DataRate padding_rate =
       last_loss_base_state_ == LossBasedState::kIncreaseUsingPadding
           ? last_pushback_target_rate_
@@ -611,6 +635,7 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
   msg.time_window = TimeDelta::Seconds(1);
   msg.data_window = pacing_rate * msg.time_window;
   msg.pad_window = padding_rate * msg.time_window;
+  msg.low_rtt_direct = low_rtt_direct;
   return msg;
 }
 }  // namespace minirtc

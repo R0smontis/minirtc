@@ -10,6 +10,9 @@
 #include "minirtc.h"
 #include "native_video_frame.h"
 #include "ws_client.h"
+#ifdef _WIN32
+#include "d3d11_video_decoder.h"
+#endif
 
 using nlohmann::json;
 
@@ -464,6 +467,14 @@ int64_t MiniRtcGetSystemTimeMicros(MiniRtcPeerPtr* peer_ptr) {
     return -1;
   }
   return peer_ptr->peer_connection->GetSystemTimeMicros();
+}
+
+void MiniRtcSetPreferDirectD3D11Nv12Decode(bool enabled) {
+#ifdef _WIN32
+  minirtc::D3D11VideoDecoder::SetPreferDirectNv12Output(enabled);
+#else
+  (void)enabled;
+#endif
 }
 
 int MiniRtcSendSignalMessage(MiniRtcPeerPtr* peer_ptr, const char* message,

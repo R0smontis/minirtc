@@ -29,6 +29,9 @@
 #elif USE_CUDA && !defined(__aarch64__) && !defined(__arm__)
 #include "nvcodec_api.h"
 #endif
+#ifdef _WIN32
+#include <timeapi.h>
+#endif
 
 #include "api/transport/network_types.h"
 
@@ -81,6 +84,18 @@ inline int64_t DirectPacerBurstIntervalMs(int max_frame_rate) {
   const int64_t half_frame_ms = 1000 / std::max(1, max_frame_rate) / 2;
   return std::clamp<int64_t>(half_frame_ms, 5, 10);
 }
+inline int64_t LowRttDirectPacerBurstIntervalMs(int max_frame_rate) {
+  if (const char* override_ms = std::getenv("MINIRTC_DIRECT_BURST_MS")) {
+    const long parsed = std::strtol(override_ms, nullptr, 10);
+    if (parsed > 0) return static_cast<int64_t>(parsed);
+  }
+  // On clean low-RTT direct paths (enlarged UDP buffers, 0% loss, RTT <= 15 ms),
+  // allow one full frame interval of burst credit (bounded by kLowRttDirectMaxBurstSize
+  // and congestion control) so a 4K frame emits in one continuous burst instead of
+  // splitting across multi-millisecond pacer wakeups.
+  const int64_t frame_ms = 1000 / std::max(1, max_frame_rate);
+  return std::clamp<int64_t>(frame_ms, 8, 16);
+}
 // Limit regular keyframe bytes independently of the pacer's queue draining.
 constexpr int64_t kDesktopKeyFrameBudgetMs = 180;
 // Only the initial keyframe may borrow extra queue time. Admission pauses
@@ -100,6 +115,29 @@ bool UsesKeyframeSizeBudget(const MediaCodecConfig& config) {
              MiniRtcVideoDegradationPreference::MaintainResolution;
 }
 
+#ifdef _WIN32
+std::mutex g_win_timer_period_mutex;
+int g_win_timer_period_refs = 0;
+
+void AcquireWindowsTimerPeriod(bool& acquired) {
+  if (acquired) return;
+  std::lock_guard<std::mutex> lock(g_win_timer_period_mutex);
+  if (g_win_timer_period_refs == 0) {
+    if (timeBeginPeriod(1) != TIMERR_NOERROR) return;
+  }
+  ++g_win_timer_period_refs;
+  acquired = true;
+}
+
+void ReleaseWindowsTimerPeriod(bool& acquired) {
+  if (!acquired) return;
+  acquired = false;
+  std::lock_guard<std::mutex> lock(g_win_timer_period_mutex);
+  if (g_win_timer_period_refs > 0 && --g_win_timer_period_refs == 0) {
+    timeEndPeriod(1);
+  }
+}
+#endif
 }  // namespace
 
 IceTransportController::IceTransportController(
@@ -128,6 +166,8 @@ IceTransportController::IceTransportController(
   disable_receiver_padding_probing_ = disable_receiver_padding_probing;
   media_config_.desktop_realtime_rate_control = desktop_realtime_rate_control;
   media_config_.max_frame_rate = NormalizeVideoFrameRateTier(video_frame_rate);
+  pacing_max_frame_rate_.store(media_config_.max_frame_rate,
+                               std::memory_order_relaxed);
   media_config_.video_content_type = video_content_type;
   media_config_.video_degradation_preference =
       video_degradation_preference;
@@ -166,6 +206,9 @@ IceTransportController::~IceTransportController() {
   user_data_ = nullptr;
   video_codec_configured_ = false;
   audio_codec_inited_ = false;
+#ifdef _WIN32
+  ReleaseWindowsTimerPeriod(win_timer_period_acquired_);
+#endif
 }
 
 void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
@@ -200,6 +243,9 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   user_data_ = user_data;
   native_video_output_ = native_video_output;
 
+#ifdef _WIN32
+  AcquireWindowsTimerPeriod(win_timer_period_acquired_);
+#endif
   if (video_fec_enabled_ && !video_codec_configured_) {
     target_bitrate_ = media_config_.init_bitrate;
     FecProtectionConfig initial;
@@ -216,8 +262,9 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   }
 
   task_queue_cc_ = std::make_shared<TaskQueue>("congest control");
-  task_queue_pacer_ = std::make_shared<TaskQueue>("pacer");
-  task_queue_encode_ = std::make_shared<TaskQueueLockFree>("encode");
+  task_queue_pacer_ = std::make_shared<TaskQueue>("pacer", false, 1, true);
+  task_queue_encode_ =
+      std::make_shared<TaskQueueLockFree>("encode", false, 1, true);
 #if defined(__APPLE__) && TARGET_OS_OSX
   // Create before encode tasks start: encode workers are concurrent, so lazy
   // creation inside the encode lambda would race on this shared_ptr. The
@@ -255,7 +302,8 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
     });
   }
 #endif
-  task_queue_decode_ = std::make_shared<TaskQueueLockFree>("decode");
+  task_queue_decode_ =
+      std::make_shared<TaskQueueLockFree>("decode", false, 1, true);
   task_queue_trans_fb_ =
       std::make_shared<TaskQueueLockFree>("transport feedback adapter");
 
@@ -704,6 +752,9 @@ void IceTransportController::Destroy() {
     task_queue_trans_fb_->Stop();
   }
   since_start("task_queues");
+#ifdef _WIN32
+  ReleaseWindowsTimerPeriod(win_timer_period_acquired_);
+#endif
 
   std::map<std::string, std::shared_ptr<StreamContext>> senders;
   std::map<std::string, std::shared_ptr<StreamContext>> receivers;
@@ -3555,7 +3606,11 @@ void IceTransportController::SetRelayPath(bool relay_path) {
       paced_sender_->PauseProbingUntil(now);
       paced_sender_->SetSendBurstInterval(TimeDelta::Millis(
           relay_path ? kRelayPacerBurstIntervalMs
-                     : DirectPacerBurstIntervalMs(media_config_.max_frame_rate)));
+                     : DirectPacerBurstIntervalMs(
+                           pacing_max_frame_rate_.load(
+                               std::memory_order_relaxed))));
+      paced_sender_->SetMaxBurstSize(webrtc::PacingController::kMaxBurstSize);
+      paced_sender_->SetMaxHoldBackWindow(TimeDelta::Micros(500));
       if (media_config_.video_content_type ==
           MiniRtcVideoContentType::ScreenContent) {
         paced_sender_->SetQueueTimeLimit(
@@ -4443,6 +4498,7 @@ int IceTransportController::UpdateVideoSettings(
       }
     }
     self->media_config_.max_frame_rate = frame_rate;
+    self->pacing_max_frame_rate_.store(frame_rate, std::memory_order_relaxed);
     self->media_config_.video_degradation_preference = preference;
     self->video_quality_ = quality;
     self->resolution_adapter_->SetPreferences(quality, frame_rate, preference);
@@ -5022,7 +5078,24 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
   if (update.pacer_config && task_queue_pacer_ && paced_sender_) {
     const DataRate data_rate = update.pacer_config->data_rate();
     const DataRate pad_rate = update.pacer_config->pad_rate();
-    task_queue_pacer_->PostTask([this, data_rate, pad_rate]() {
+    const bool low_rtt_direct =
+        update.pacer_config->low_rtt_direct && relay_path_state_.load() != 1;
+    const int pacing_fps =
+        pacing_max_frame_rate_.load(std::memory_order_relaxed);
+    const int64_t burst_ms =
+        low_rtt_direct
+            ? LowRttDirectPacerBurstIntervalMs(pacing_fps)
+            : (relay_path_state_.load() == 1
+                   ? kRelayPacerBurstIntervalMs
+                   : DirectPacerBurstIntervalMs(pacing_fps));
+    task_queue_pacer_->PostTask([this, data_rate, pad_rate, low_rtt_direct,
+                                 burst_ms]() {
+      paced_sender_->SetMaxBurstSize(
+          low_rtt_direct ? webrtc::PacingController::kLowRttDirectMaxBurstSize
+                         : webrtc::PacingController::kMaxBurstSize);
+      paced_sender_->SetMaxHoldBackWindow(
+          low_rtt_direct ? TimeDelta::Zero() : TimeDelta::Micros(500));
+      paced_sender_->SetSendBurstInterval(TimeDelta::Millis(burst_ms));
       paced_sender_->SetPacingRates(data_rate, pad_rate);
     });
   }

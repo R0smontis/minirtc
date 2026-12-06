@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "rtp_video_receiver.h"
@@ -16,7 +18,25 @@ int main() {
   RtpVideoReceiver receiver(std::make_shared<SystemClock>());
   receiver.SetMediaConfig(1, 2, rtp::H265);
   receiver.SetVideoJitterBufferDisabled(true);
-  receiver.SetSendDataFunc([](const char*, size_t) { return 0; });
+  std::atomic<int> fir_packets{0};
+  receiver.SetSendDataFunc([&](const char* raw, size_t size) {
+    const auto* p = reinterpret_cast<const uint8_t*>(raw);
+    size_t off = 0;
+    while (off + 4 <= size) {
+      const uint8_t version = (p[off] >> 6) & 0x03;
+      const uint8_t fmt = p[off] & 0x1F;
+      const uint8_t pt = p[off + 1];
+      const size_t len_bytes =
+          (static_cast<size_t>((p[off + 2] << 8) | p[off + 3]) + 1u) * 4u;
+      if (version != 2 || off + len_bytes > size) break;
+      if (pt == 206 && fmt == 4) {
+        fir_packets.fetch_add(1, std::memory_order_relaxed);
+        break;
+      }
+      off += len_bytes;
+    }
+    return 0;
+  });
   receiver.SetOnReceiveCompleteFrame([&](std::unique_ptr<ReceivedFrame> frame) {
     std::lock_guard lock(mutex);
     delivered.push_back(frame->Buffer()[frame->Size() - 1]);
@@ -81,6 +101,45 @@ int main() {
   receiver.Stop();
   if (!held || !resumed || delivered != std::vector<uint8_t>{1, 3, 4, 7, 8, 9}) {
     std::fputs("decoder slot release failed to resume ordered delivery\n", stderr);
+    return 1;
+  }
+  // Sustained decoder admission backpressure with a growing delta queue must
+  // drop the stale backlog and request a fresh IDR instead of accumulating
+  // up to kMaxFrameAssemblyMs (1500 ms) of latency.
+  has_capacity = false;
+  fir_packets.store(0, std::memory_order_relaxed);
+  receiver.SetPeriod(std::chrono::milliseconds(10));
+  if (!frame(118, 15000, 1, 10) || !frame(120, 16500, 1, 11) ||
+      !frame(122, 18000, 1, 12) || !frame(124, 19500, 1, 13))
+    return 1;
+  receiver.Start();
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(700);
+  while (fir_packets.load(std::memory_order_relaxed) == 0 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  const bool backlog_requested_idr =
+      fir_packets.load(std::memory_order_relaxed) > 0;
+  if (!frame(126, 21000, 19, 14) || !frame(128, 22500, 1, 15)) return 1;
+  {
+    std::lock_guard guard(mutex);
+    has_capacity = true;
+  }
+  receiver.NotifyDecodeSlotAvailable();
+  lock.lock();
+  const bool recovered = available.wait_for(lock, std::chrono::seconds(2), [&] {
+    return !delivered.empty() && delivered.back() == 15;
+  });
+  const auto expected_after_recovery =
+      std::vector<uint8_t>{1, 3, 4, 7, 8, 9, 14, 15};
+  const bool backlog_correct =
+      backlog_requested_idr && recovered && delivered == expected_after_recovery;
+  lock.unlock();
+  receiver.Stop();
+  if (!backlog_correct) {
+    std::fputs("admission-stalled delta backlog failed to drop and recover on IDR\n",
+               stderr);
     return 1;
   }
   std::puts("video_keyframe_recovery_test: passed");

@@ -49,9 +49,10 @@ namespace minirtc {
 class TaskQueue {
  public:
   TaskQueue(std::string task_name, bool log_enabled = false,
-            size_t numThreads = 1)
+            size_t numThreads = 1, bool high_priority = false)
       : task_name_(std::move(task_name)),
         log_enabled_(log_enabled),
+        high_priority_(high_priority),
         stop_(false) {
     workers_.reserve(numThreads);
     for (size_t i = 0; i < numThreads; ++i) {
@@ -272,6 +273,11 @@ class TaskQueue {
       ~CurrentQueueGuard() { current_queue_ = previous; }
     } queue_guard(this);
 
+#ifdef _WIN32
+    if (high_priority_) {
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+#endif
 #ifdef _WIN32
     WorkerWaitState wait_state{};
     wait_state.wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -505,6 +511,7 @@ class TaskQueue {
 
   std::string task_name_;
   bool log_enabled_ = false;
+  bool high_priority_ = false;
   std::vector<std::thread> workers_;
   std::deque<AnyInvocable<void()>> immediateQueue_;
   std::priority_queue<TaskItem, std::vector<TaskItem>, std::greater<>>

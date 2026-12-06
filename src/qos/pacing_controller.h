@@ -89,6 +89,11 @@ class PacingController {
   // the send burst interval.
   // Ex: max send burst interval = 63Kb / 10Mbit/s = 50ms.
   static constexpr DataSize kMaxBurstSize = DataSize::Bytes(63 * 1000);
+  // Expanded burst ceiling for clean low-RTT direct paths once UDP socket
+  // buffers are enlarged (>= 2 MB), so a full 4K frame emits in one burst
+  // without splitting across multi-millisecond pacer sleeps.
+  static constexpr DataSize kLowRttDirectMaxBurstSize =
+      DataSize::Bytes(256 * 1000);
 
   // Configuration default values.
   static constexpr TimeDelta kDefaultBurstInterval = TimeDelta::Millis(40);
@@ -158,6 +163,8 @@ class PacingController {
   // packet "debt" that correspond to approximately the send rate during
   // 'burst_interval'.
   void SetSendBurstInterval(TimeDelta burst_interval);
+  void SetMaxBurstSize(DataSize max_burst_size);
+  DataSize max_burst_size() const { return max_burst_size_; }
 
   // A probe may be sent without first waing for a media packet.
   void SetAllowProbeWithoutMediaPacket(bool allow);
@@ -251,6 +258,7 @@ class PacingController {
   DataRate max_rate = DataRate::BitsPerSec(100'000'000);
   DataSize transport_overhead_per_packet_;
   TimeDelta send_burst_interval_;
+  DataSize max_burst_size_;
 
   // TODO(webrtc:9716): Remove this when we are certain clocks are monotonic.
   // The last millisecond timestamp returned by `clock_`.

@@ -215,6 +215,10 @@ struct PacerConfig {
   TimeDelta time_window = TimeDelta::PlusInfinity();
   // Pacer should send at least pad_window data over time_window duration.
   DataSize pad_window = DataSize::Zero();
+  // True when congestion control detects a clean, low-RTT direct path
+  // (no relay, no packet loss, not overusing). Allows the pacer to emit full
+  // desktop video frames in a single uninterrupted burst without holdback.
+  bool low_rtt_direct = false;
   DataRate data_rate() const { return data_window / time_window; }
   DataRate pad_rate() const { return pad_window / time_window; }
 };

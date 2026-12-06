@@ -49,6 +49,8 @@ class Replay {
   }
 
   int64_t target_bps = 0;
+  int64_t pacing_bps = 0;
+  bool low_rtt_direct = false;
   float settled_loss = 0.0f;
   int corrected = 0;
 
@@ -113,6 +115,10 @@ class Replay {
     if (update.target_rate) {
       target_bps = update.target_rate->target_rate.bps();
       settled_loss = update.target_rate->network_estimate.loss_rate_ratio;
+    }
+    if (update.pacer_config) {
+      pacing_bps = update.pacer_config->data_rate().bps();
+      low_rtt_direct = update.pacer_config->low_rtt_direct;
     }
   }
 
@@ -179,6 +185,53 @@ bool StartupCap() {
   return held && lifted;
 }
 
+bool LowRttDirectPacing() {
+  Replay direct_lan(10, false);
+  direct_lan.Start();
+  direct_lan.SetCap(8'000'000);
+  direct_lan.AdvanceTo(1250, Traffic::kClean);
+  const bool lan_boosted =
+      Check(direct_lan.target_bps > 0 && direct_lan.low_rtt_direct &&
+                direct_lan.pacing_bps >= direct_lan.target_bps * 38 / 10 &&
+                direct_lan.pacing_bps <= direct_lan.target_bps * 42 / 10,
+            "direct low-RTT uses 4.0x pacing + low_rtt_direct",
+            direct_lan.target_bps, direct_lan.pacing_bps);
+  direct_lan.AdvanceTo(3000, Traffic::kDrop);
+  const bool loss_reverts =
+      Check(direct_lan.target_bps > 0 && !direct_lan.low_rtt_direct &&
+                direct_lan.pacing_bps <= direct_lan.target_bps * 27 / 10,
+            "loss reverts pacing to 2.5x and clears low_rtt_direct",
+            direct_lan.target_bps, direct_lan.pacing_bps);
+
+  Replay wan(110, false);
+  wan.Start();
+  const bool unmeasured_default =
+      Check(!wan.low_rtt_direct,
+            "unmeasured initial RTT keeps default pacing without low_rtt_direct",
+            wan.target_bps, wan.pacing_bps);
+  wan.SetCap(8'000'000);
+  wan.AdvanceTo(1250, Traffic::kClean);
+  const bool wan_default =
+      unmeasured_default &&
+      Check(wan.target_bps > 0 && !wan.low_rtt_direct &&
+                wan.pacing_bps >= wan.target_bps * 23 / 10 &&
+                wan.pacing_bps <= wan.target_bps * 27 / 10,
+            "WAN keeps 2.5x pacing without low_rtt_direct", wan.target_bps,
+            wan.pacing_bps);
+
+  Replay relay_lan(10, true);
+  relay_lan.Start();
+  relay_lan.SetCap(8'000'000);
+  relay_lan.AdvanceTo(1250, Traffic::kClean);
+  const bool relay_default =
+      Check(relay_lan.target_bps > 0 && !relay_lan.low_rtt_direct &&
+                relay_lan.pacing_bps >= relay_lan.target_bps * 23 / 10 &&
+                relay_lan.pacing_bps <= relay_lan.target_bps * 27 / 10,
+            "relay low-RTT keeps 2.5x pacing without low_rtt_direct",
+            relay_lan.target_bps, relay_lan.pacing_bps);
+  return lan_boosted && loss_reverts && wan_default && relay_default;
+}
+
 }  // namespace
 
 int main() {
@@ -187,5 +240,6 @@ int main() {
   const bool relay = Reordering(110, true, "relay reordered receipts");
   const bool recovery = RecoverFromLoss();
   const bool cap = StartupCap();
-  return lan && wan && relay && recovery && cap ? 0 : 1;
+  const bool pacing = LowRttDirectPacing();
+  return lan && wan && relay && recovery && cap && pacing ? 0 : 1;
 }

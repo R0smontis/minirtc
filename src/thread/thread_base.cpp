@@ -112,6 +112,11 @@ void ThreadBase::SetThreadName(const std::string& name) {
   thread_name_ = name;
 }
 
+void ThreadBase::SetHighPriority(bool enabled) {
+  std::lock_guard<std::mutex> lock(cv_mtx_);
+  high_priority_ = enabled;
+}
+
 std::string ThreadBase::GetThreadName() {
   std::lock_guard<std::mutex> lock(cv_mtx_);
   return thread_name_;
@@ -138,6 +143,11 @@ void ThreadBase::RequestProcess() {
 
 void ThreadBase::Run() {
   std::unique_lock<std::mutex> lock(cv_mtx_);
+#ifdef _WIN32
+  if (high_priority_) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+  }
+#endif
   while (running_) {
     std::chrono::milliseconds wait =
         period_.count() > 0 ? period_ : std::chrono::milliseconds(1);

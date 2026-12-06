@@ -351,6 +351,23 @@ void PacedSender::SetSendBurstInterval(webrtc::TimeDelta burst_interval) {
   });
 }
 
+void PacedSender::SetMaxBurstSize(webrtc::DataSize max_burst_size) {
+  RunOrPost([this, max_burst_size] {
+    pacing_controller_.SetMaxBurstSize(max_burst_size);
+    MaybeScheduleProcessPackets();
+  });
+}
+
+void PacedSender::SetMaxHoldBackWindow(webrtc::TimeDelta hold_back_window) {
+  RunOrPost([this, hold_back_window] {
+    max_hold_back_window_ =
+        hold_back_window >= webrtc::TimeDelta::Zero()
+            ? hold_back_window
+            : webrtc::TimeDelta::Zero();
+    MaybeScheduleProcessPackets();
+  });
+}
+
 void PacedSender::SetAllowProbeWithoutMediaPacket(bool allow) {
   RunOrPost([this, allow] {
     allow_probe_without_media_packet_ = allow;

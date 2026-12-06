@@ -768,6 +768,22 @@ void TestDefaultWindowEstimatorAndDirectPathCap() {
   CHECK(buf.TargetDelayMs() > 16);
 }
 
+void TestWindowSubThresholdLanSpreadStaysZero() {
+  // Direct LAN/tunnel capture+encode micro-jitter (0-9 ms arrival spread ->
+  // desired 4-5 ms < 6 ms deadzone) must snap to 0 ms instead of taxing every
+  // interactive frame, while genuine >= 14 ms spread still engages protection.
+  VideoPlayoutBuffer buf(WindowConfig());
+  buf.SetSmoothedJitterMs(2.5);
+  const int lan_spread[] = {0, 3, 6, 9, 2, 5, 8, 4};
+  FeedJitteredStream(buf, 0, 120, lan_spread, 8);
+  CHECK(buf.TargetDelayMs() == 0);
+
+  buf.SetSmoothedJitterMs(6.0);
+  const int wifi_spread[] = {0, 14, 2, 16, 4, 14, 0, 16};
+  FeedJitteredStream(buf, 120 * 16 + 16, 120, wifi_spread, 8);
+  CHECK(buf.TargetDelayMs() >= 6);
+}
+
 }  // namespace
 
 int main() {
@@ -801,6 +817,7 @@ int main() {
   TestWindowIdleReset();
   TestWindowSchedulingIntegration();
   TestDefaultWindowEstimatorAndDirectPathCap();
+  TestWindowSubThresholdLanSpreadStaysZero();
 
   if (g_failures == 0) {
     std::printf("video_playout_buffer_test: all passed\n");

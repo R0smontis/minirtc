@@ -18,6 +18,25 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#define MINIRTC_TQLF_CLEANED_WIN32_LEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#define MINIRTC_TQLF_CLEANED_NOMINMAX
+#endif
+#include <windows.h>
+#ifdef MINIRTC_TQLF_CLEANED_NOMINMAX
+#undef NOMINMAX
+#undef MINIRTC_TQLF_CLEANED_NOMINMAX
+#endif
+#ifdef MINIRTC_TQLF_CLEANED_WIN32_LEAN
+#undef WIN32_LEAN_AND_MEAN
+#undef MINIRTC_TQLF_CLEANED_WIN32_LEAN
+#endif
+#endif
 
 #include "any_invocable.h"
 #include "concurrentqueue.h"  // MoodyCamel's lock-free queue
@@ -28,9 +47,10 @@ namespace minirtc {
 class TaskQueueLockFree {
  public:
   TaskQueueLockFree(std::string task_name, bool log_enabled = false,
-                    size_t numThreads = 1)
+                    size_t numThreads = 1, bool high_priority = false)
       : task_name_(std::move(task_name)),
-        log_enabled_(log_enabled) {
+        log_enabled_(log_enabled),
+        high_priority_(high_priority) {
     workers_.reserve(numThreads);
     for (size_t i = 0; i < numThreads; ++i) {
       workers_.emplace_back([this]() { this->WorkerThread(); });
@@ -132,6 +152,11 @@ class TaskQueueLockFree {
   };
 
   void WorkerThread() {
+#ifdef _WIN32
+    if (high_priority_) {
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+#endif
     TaskItem item;
     while (true) {
       while (task_queue_.try_dequeue(item)) {
@@ -213,6 +238,7 @@ class TaskQueueLockFree {
  private:
   std::string task_name_;
   bool log_enabled_;
+  bool high_priority_ = false;
 
   std::atomic<uint64_t> state_{0};
   std::atomic<int> pending_tasks_{0};

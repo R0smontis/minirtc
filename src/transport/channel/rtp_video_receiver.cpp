@@ -36,6 +36,11 @@ uint16_t SequenceNumberAt(uint16_t start_sequence_number, uint32_t offset) {
 }
 
 constexpr int64_t kMaxFrameAssemblyMs = 1500;
+// Cap how long complete delta frames may accumulate behind decoder admission
+// backpressure before discarding stale backlog and requesting a fresh IDR.
+// Measured from frame completion so NACK repair on high-RTT links keeps the
+// full kMaxFrameAssemblyMs window.
+constexpr int64_t kMaxCompleteDeltaBacklogMs = 200;
 
 bool IsH264KeyFrame(const uint8_t* data, size_t size) {
   if (!data || size < 4) {
@@ -95,6 +100,7 @@ RtpVideoReceiver::RtpVideoReceiver(std::shared_ptr<SystemClock> clock,
       nack_(std::make_unique<NackRequester>(clock_)) {
   SetPeriod(std::chrono::milliseconds(5));
   SetThreadName("RtpVideoReceiver");
+  SetHighPriority(true);
   const char* trace = std::getenv("MINIRTC_TRACE_VIDEO_GAPS");
   trace_frame_gaps_ = trace && std::strcmp(trace, "1") == 0;
   const char* disable_jb = std::getenv("MINIRTC_DISABLE_VIDEO_JITTER_BUFFER");
@@ -1399,6 +1405,36 @@ bool RtpVideoReceiver::Process() {
     deferred_playout_.pop_front();
     DispatchCompleteFrame(std::move(frame));
   }
+  if (deferred_playout_.size() > 2 && !deferred_playout_.front()->IsKeyFrame()) {
+    const int64_t now_us = system_clock_ ? system_clock_->CurrentTimeUs() : 0;
+    const int64_t oldest_us = deferred_playout_.front()->ReceivedTimestamp();
+    const int64_t max_backlog_ms =
+        kMaxCompleteDeltaBacklogMs + std::max(0, playout_buffer_.TargetDelayMs());
+    if (now_us > 0 && oldest_us > 0 &&
+        (now_us - oldest_us) > max_backlog_ms * 1000) {
+      size_t dropped = 0;
+      while (!deferred_playout_.empty() &&
+             !deferred_playout_.front()->IsKeyFrame()) {
+        deferred_playout_.pop_front();
+        ++dropped;
+      }
+      if (dropped > 0) {
+        if (deferred_playout_.empty()) {
+          dropped += playout_buffer_.DiscardLeadingDeltas();
+        }
+        recovery_discarded_frames_.fetch_add(dropped, std::memory_order_relaxed);
+        const bool need_keyframe =
+            deferred_playout_.empty() && playout_buffer_.BufferedCount() == 0;
+        if (need_keyframe) {
+          {
+            std::lock_guard<std::mutex> pending_lock(pending_frames_mtx_);
+            awaiting_keyframe_ = true;
+          }
+          SendKeyFrameRequest(false);
+        }
+      }
+    }
+  }
 
   const FrameRecoveryTiming recovery_timing = GetFrameRecoveryTiming();
   while (true) {
@@ -1443,8 +1479,23 @@ bool RtpVideoReceiver::Process() {
       const bool is_older_than_decoded_frame =
           last_complete_frame_ts_.has_value() &&
           !webrtc::AheadOf(it->first, *last_complete_frame_ts_);
+      const int64_t now_us = system_clock_ ? system_clock_->CurrentTimeUs() : 0;
+      const int64_t completed_us =
+          (it->second.is_complete && it->second.frame)
+              ? it->second.frame->ReceivedTimestamp()
+              : 0;
+      const int64_t completed_age_ms =
+          (now_us > 0 && completed_us > 0 && now_us > completed_us)
+              ? (now_us - completed_us) / 1000
+              : 0;
+      const bool complete_delta_backlog_exceeded =
+          it->second.is_complete && !it->second.is_keyframe &&
+          !has_blocking_nacks && pending_frames_.size() > 2 &&
+          completed_age_ms > kMaxCompleteDeltaBacklogMs;
       bool newer_complete_keyframe_available = false;
-      if ((!it->second.is_complete || has_blocking_nacks || awaiting_keyframe_) &&
+      if ((!it->second.is_complete || has_blocking_nacks || awaiting_keyframe_ ||
+           it->second.admission_blocked_since_ms.has_value() ||
+           complete_delta_backlog_exceeded) &&
           !(it->second.is_complete && it->second.is_keyframe)) {
         for (auto keyframe_it = std::next(it);
              keyframe_it != pending_frames_.end(); ++keyframe_it) {
@@ -1462,7 +1513,7 @@ bool RtpVideoReceiver::Process() {
         pending_frames_.erase(it);
       } else if (newer_complete_keyframe_available) {
         // A complete synchronization point is already available. Do not let
-        // an older incomplete delta frame hold it behind another timeout.
+        // an older incomplete or admission-stalled delta frame hold it back.
         awaiting_keyframe_ = true;
         dropped_timestamp = it->first;
         dropped_frame = true;
@@ -1480,14 +1531,16 @@ bool RtpVideoReceiver::Process() {
         pending_frames_.erase(it);
       } else if (it->second.is_complete &&
                  (!has_blocking_nacks || it->second.is_keyframe) &&
-                 (it->second.is_keyframe || frame_age_ms <= kMaxFrameAssemblyMs)) {
+                 (it->second.is_keyframe ||
+                  (frame_age_ms <= kMaxFrameAssemblyMs &&
+                   !complete_delta_backlog_exceeded))) {
         if (frame_admission_ && !frame_admission_(it->second.is_keyframe)) {
           recovery_admission_stalls_.fetch_add(1, std::memory_order_relaxed);
+          auto& since = it->second.admission_blocked_since_ms;
+          if (!since) since = now_ms;
           if (!it->second.is_keyframe) break;
           // A complete IDR can recover a stalled decoder when its output
           // timeout expires. Start its wait at the first admission refusal.
-          auto& since = it->second.admission_blocked_since_ms;
-          if (!since) since = now_ms;
           if (now_ms - *since < video_recovery::kDecodeOutputTimeoutMs) break;
           recovery_timed_out = true;
         } else {
@@ -1504,7 +1557,8 @@ bool RtpVideoReceiver::Process() {
           completed_frame = std::move(it->second.frame);
           pending_frames_.erase(it);
         }
-      } else if (frame_age_ms > kMaxFrameAssemblyMs ||
+      } else if (complete_delta_backlog_exceeded ||
+                 frame_age_ms > kMaxFrameAssemblyMs ||
                  recovery_age_ms > recovery_timing.hard_deadline_ms) {
         recovery_timed_out = true;
       } else if (!it->second.recovery_escalated &&

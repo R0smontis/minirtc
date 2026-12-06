@@ -47,6 +47,48 @@ void PreferUnscopedLocalAddresses(NiceAgent* agent) {
            link_local_count, addresses.size());
 }
 
+// Enlarge UDP send/receive buffers (2 MiB) so low-RTT high-bitrate 4K desktop
+// frame bursts do not overflow the OS default 64 KiB Windows socket buffer.
+constexpr gint kUdpSocketBufferBytes = 2 * 1024 * 1024;
+
+void ConfigureSingleSocketBuffers(GSocket* sock) {
+  if (!sock) return;
+#if defined(SOL_SOCKET) && defined(SO_SNDBUF)
+  gint current_snd = 0;
+  if (!g_socket_get_option(sock, SOL_SOCKET, SO_SNDBUF, &current_snd, nullptr) ||
+      current_snd < kUdpSocketBufferBytes) {
+    g_socket_set_option(sock, SOL_SOCKET, SO_SNDBUF, kUdpSocketBufferBytes,
+                        nullptr);
+  }
+#endif
+#if defined(SOL_SOCKET) && defined(SO_RCVBUF)
+  gint current_rcv = 0;
+  if (!g_socket_get_option(sock, SOL_SOCKET, SO_RCVBUF, &current_rcv, nullptr) ||
+      current_rcv < kUdpSocketBufferBytes) {
+    g_socket_set_option(sock, SOL_SOCKET, SO_RCVBUF, kUdpSocketBufferBytes,
+                        nullptr);
+  }
+#endif
+}
+
+void ConfigureStreamSocketBuffers(NiceAgent* agent, guint stream_id,
+                                  guint component_id) {
+  if (!agent || stream_id == 0 || component_id == 0) return;
+  if (GSocket* selected =
+          nice_agent_get_selected_socket(agent, stream_id, component_id)) {
+    ConfigureSingleSocketBuffers(selected);
+    g_object_unref(selected);
+  }
+  if (GPtrArray* sockets =
+          nice_agent_get_sockets(agent, stream_id, component_id)) {
+    for (guint i = 0; i < sockets->len; ++i) {
+      ConfigureSingleSocketBuffers(
+          static_cast<GSocket*>(g_ptr_array_index(sockets, i)));
+    }
+    g_ptr_array_unref(sockets);
+  }
+}
+
 bool AddTurnRelay(NiceAgent* agent, guint stream_id, const std::string& address,
                   guint port, const std::string& username,
                   const std::string& password, NiceRelayType type) {
@@ -1014,6 +1056,7 @@ int IceAgent::GatherCandidates() {
     LOG_ERROR("Failed to start candidate gathering");
     return -1;
   }
+  ConfigureStreamSocketBuffers(agent_, stream_id_, NICE_COMPONENT_TYPE_RTP);
 
   return 0;
 }
@@ -1592,6 +1635,10 @@ void IceAgent::OnNiceStateChanged(guint stream_id, guint component_id,
       punch_original_deadline_ms_ =
           nice_agent_punch_get_deadline(agent_, stream_id_, 1) / 1000;
   }
+  if (state == NICE_COMPONENT_STATE_CONNECTED ||
+      state == NICE_COMPONENT_STATE_READY) {
+    ConfigureStreamSocketBuffers(agent_, stream_id_, component_id);
+  }
   MaybeStartDtls();
   // Late ICE state changes must not revive a failed DTLS connection.
   if (dtls_failed_) return;
@@ -1652,6 +1699,7 @@ void IceAgent::OnNiceSelectedPairStatic(NiceAgent* agent, guint stream,
             self->relay_selected_ms_ = g_get_monotonic_time() / 1000;
           }
           self->MaybeStartDtls();
+          ConfigureStreamSocketBuffers(agent, stream, component);
         }
         if (self->on_new_selected_pair_)
           self->on_new_selected_pair_(agent, stream, component, local.c_str(),

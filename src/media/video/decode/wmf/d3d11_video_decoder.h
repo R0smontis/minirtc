@@ -22,7 +22,13 @@ class D3D11VideoDecoder final : public MediaCodec {
   int Init() override;
   int Decode(std::unique_ptr<ReceivedFrame> frame,
              std::function<void(const DecodedFrame*)> callback) override;
+  bool CanDecodeInline(const ReceivedFrame& frame) const override;
+  std::optional<int> TryDecodeInline(
+      const ReceivedFrame& frame,
+      std::function<void(const DecodedFrame*)>& callback) override;
   std::string GetDecoderName() const override;
+  static void SetPreferDirectNv12Output(bool enabled);
+  static bool PreferDirectNv12Output();
 
  private:
   class Impl;

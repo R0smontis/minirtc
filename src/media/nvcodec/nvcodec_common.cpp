@@ -127,7 +127,17 @@ bool CheckIsCudaEncodeSupported() {
     return false;
   }
 
-  NV_ENCODE_API_FUNCTION_LIST functionList = {NV_ENCODE_API_FUNCTION_LIST_VER};
+  uint32_t max_version = 0;
+  if (NvEncodeAPIGetMaxSupportedVersion_ld(&max_version) != NV_ENC_SUCCESS ||
+      max_version < ((11u << 4) | 1u)) {
+    is_hardware_acceleration_supported = false;
+    return false;
+  }
+  const uint32_t api_version =
+      max_version >= ((13u << 4) | 1u) ? (13u | (1u << 24))
+                                       : (11u | (1u << 24));
+  NV_ENCODE_API_FUNCTION_LIST functionList = {};
+  functionList.version = api_version | (2u << 16) | (0x7u << 28);
   NVENCSTATUS nvEncStatus = NvEncodeAPICreateInstance_ld(&functionList);
   if (nvEncStatus != NV_ENC_SUCCESS) {
     is_hardware_acceleration_supported = false;

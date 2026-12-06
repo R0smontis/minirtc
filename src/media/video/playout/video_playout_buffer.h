@@ -289,6 +289,9 @@ class VideoPlayoutBuffer {
   const Stats& GetStats() const { return stats_; }
 
   void Reset();
+  // Discard leading delta frames up to the first queued keyframe (used when a
+  // downstream backlog purge broke the delta reference chain).
+  size_t DiscardLeadingDeltas();
 
  private:
   struct QueuedFrame {

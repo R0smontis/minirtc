@@ -24,8 +24,8 @@ class ThreadBase {
 
   void SetPeriod(std::chrono::milliseconds period);
   void SetThreadName(const std::string& name);
+  void SetHighPriority(bool enabled);
   std::string GetThreadName();
-
   virtual bool Process() = 0;
 
   // Optional deadline hint as a RELATIVE delay: milliseconds from now until
@@ -54,6 +54,7 @@ class ThreadBase {
   std::condition_variable cv_;
   std::mutex cv_mtx_;
   bool process_requested_ = false;
+  bool high_priority_ = false;
 
   std::atomic<bool> running_;
   std::atomic<bool> pause_;

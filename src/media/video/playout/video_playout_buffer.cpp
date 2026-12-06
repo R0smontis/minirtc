@@ -304,13 +304,13 @@ void VideoPlayoutBuffer::UpdateTargetWindow(int64_t now_ms) {
                           window_min_offset_ms_;
     desired = std::min(config_.max_target_ms,
                        static_cast<int>(config_.jitter_k * spread_ms + 0.5));
-    // Minimum useful protection: a target below 4 ms cannot smooth anything
-    // at video frame cadences (a quarter of a 60 fps frame period) yet costs
-    // its full value in added latency on every frame. Sub-threshold jitter
-    // is presentation-invisible, so the honest target is exactly zero —
-    // this is what keeps marginal Wi-Fi noise from silently taxing a
-    // LAN-quality path the zero-jitter gate was designed to protect.
-    if (desired < 4) {
+    // Minimum useful protection: a target below 6 ms (~1/3 of a 60 fps frame)
+    // cannot smooth presentation cadence yet costs its full value in added
+    // latency on every frame, and on high-resolution hardware-encoded direct
+    // LAN/tunnel paths normal capture+encode+transport spread alone reaches
+    // 7-10 ms (desired 4-5 ms). Snap sub-threshold targets to zero while
+    // keeping WAN/Wi-Fi protection (>= 12 ms spread) untouched.
+    if (desired < 6) {
       desired = 0;
     }
   }
@@ -561,6 +561,16 @@ void VideoPlayoutBuffer::DiscardSupersededDeltas() {
       break;
     }
   }
+}
+
+size_t VideoPlayoutBuffer::DiscardLeadingDeltas() {
+  size_t dropped = 0;
+  while (!queue_.empty() && !queue_.front().is_keyframe) {
+    ++stats_.dropped_superseded_delta;
+    queue_.pop_front();
+    ++dropped;
+  }
+  return dropped;
 }
 
 int64_t VideoPlayoutBuffer::MsUntilNextPlayout(int64_t now_ms) const {

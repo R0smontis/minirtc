@@ -283,6 +283,42 @@ class NvEncoder {
    */
   uint32_t GetEncoderBufferCount() const { return m_nEncoderBuffer; }
 
+  bool SupportsSplitEncode() const { return m_useApi13; }
+  uint32_t MakeStructVersion(uint32_t struct_ver, bool extended = false) const {
+    return m_apiVersion | (struct_ver << 16) | (0x7u << 28) |
+           (extended ? (1u << 31) : 0u);
+  }
+  uint32_t ConfigStructVersion() const {
+    return MakeStructVersion(m_useApi13 ? 9u : 7u, true);
+  }
+  uint32_t InitializeParamsStructVersion() const {
+    return MakeStructVersion(m_useApi13 ? 7u : 5u, true);
+  }
+  uint32_t ReconfigureParamsStructVersion() const {
+    return MakeStructVersion(m_useApi13 ? 2u : 1u, true);
+  }
+  uint32_t PresetConfigStructVersion() const {
+    return MakeStructVersion(m_useApi13 ? 5u : 4u, true);
+  }
+  uint32_t PicParamsStructVersion() const {
+    return MakeStructVersion(m_useApi13 ? 7u : 4u, true);
+  }
+  uint32_t LockBitstreamStructVersion() const {
+    return MakeStructVersion(m_useApi13 ? 2u : 1u, m_useApi13);
+  }
+  uint32_t RegisterResourceStructVersion() const {
+    return MakeStructVersion(m_useApi13 ? 5u : 3u, false);
+  }
+  uint32_t EventParamsStructVersion() const {
+    return MakeStructVersion(m_useApi13 ? 2u : 1u, false);
+  }
+  uint32_t CreateMvBufferStructVersion() const {
+    return MakeStructVersion(m_useApi13 ? 2u : 1u, false);
+  }
+  uint32_t MeOnlyParamsStructVersion() const {
+    return MakeStructVersion(m_useApi13 ? 4u : 3u, false);
+  }
+
  protected:
   /**
    *  @brief  NvEncoder class constructor.
@@ -468,6 +504,8 @@ class NvEncoder {
   bool m_bOutputInVideoMemory = false;
   bool m_bIsDX12Encode = false;
   void* m_hEncoder = nullptr;
+  bool m_useApi13 = false;
+  uint32_t m_apiVersion = 0;
   NV_ENCODE_API_FUNCTION_LIST m_nvenc;
   std::vector<NvEncInputFrame> m_vInputFrames;
   std::vector<NV_ENC_REGISTERED_PTR> m_vRegisteredResources;
@@ -489,6 +527,7 @@ class NvEncoder {
   void* m_pDevice;
   NV_ENC_DEVICE_TYPE m_eDeviceType;
   NV_ENC_INITIALIZE_PARAMS m_initializeParams = {};
+  uint64_t m_initializeParamsV11Pad = 0;
   NV_ENC_CONFIG m_encodeConfig = {};
   bool m_bEncoderInitialized = false;
   uint32_t m_nExtraOutputDelay =

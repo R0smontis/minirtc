@@ -173,6 +173,8 @@ class PacedSender : public webrtc::RtpPacketPacer,
 
  public:
   void SetSendBurstInterval(webrtc::TimeDelta burst_interval);
+  void SetMaxBurstSize(webrtc::DataSize max_burst_size);
+  void SetMaxHoldBackWindow(webrtc::TimeDelta hold_back_window);
 
   // A probe may be sent without first waing for a media packet.
   void SetAllowProbeWithoutMediaPacket(bool allow);
@@ -308,7 +310,7 @@ class PacedSender : public webrtc::RtpPacketPacer,
   std::shared_ptr<webrtc::Clock> clock_ = nullptr;
 
  private:
-  const webrtc::TimeDelta max_hold_back_window_;
+  webrtc::TimeDelta max_hold_back_window_;
   const int max_hold_back_window_in_packets_;
   // We want only one (valid) delayed process task in flight at a time.
   // If the value of `next_process_time_` is finite, it is an id for a

@@ -51,11 +51,11 @@ NvEncoder::NvEncoder(NV_ENC_DEVICE_TYPE eDeviceType, void *pDevice,
     NVENC_THROW_ERROR("EncodeAPI not found", NV_ENC_ERR_NO_ENCODE_DEVICE);
   }
 
-  NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS encodeSessionExParams = {0};
-  encodeSessionExParams.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+  NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS encodeSessionExParams = {};
+  encodeSessionExParams.version = MakeStructVersion(1u, false);
   encodeSessionExParams.device = m_pDevice;
   encodeSessionExParams.deviceType = m_eDeviceType;
-  encodeSessionExParams.apiVersion = NVENCAPI_VERSION;
+  encodeSessionExParams.apiVersion = m_apiVersion;
   void *hEncoder = NULL;
   NVENC_API_CALL(
       m_nvenc.nvEncOpenEncodeSessionEx(&encodeSessionExParams, &hEncoder));
@@ -63,18 +63,25 @@ NvEncoder::NvEncoder(NV_ENC_DEVICE_TYPE eDeviceType, void *pDevice,
 }
 
 void NvEncoder::LoadNvEncApi() {
-  uint32_t version = 0;
-  uint32_t currentVersion =
-      (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION;
-  NVENC_API_CALL(NvEncodeAPIGetMaxSupportedVersion_ld(&version));
-  if (currentVersion > version) {
+  uint32_t max_version = 0;
+  NVENC_API_CALL(NvEncodeAPIGetMaxSupportedVersion_ld(&max_version));
+  constexpr uint32_t kApi13_1 = (13u << 4) | 1u;
+  constexpr uint32_t kApi11_1 = (11u << 4) | 1u;
+  if (max_version >= kApi13_1) {
+    m_useApi13 = true;
+    m_apiVersion = 13u | (1u << 24);
+  } else if (max_version >= kApi11_1) {
+    m_useApi13 = false;
+    m_apiVersion = 11u | (1u << 24);
+  } else {
     NVENC_THROW_ERROR(
         "Current Driver Version does not support this NvEncodeAPI version, "
         "please upgrade driver",
         NV_ENC_ERR_INVALID_VERSION);
   }
 
-  m_nvenc = {NV_ENCODE_API_FUNCTION_LIST_VER};
+  m_nvenc = {};
+  m_nvenc.version = MakeStructVersion(2u, false);
   NVENC_API_CALL(NvEncodeAPICreateInstance_ld(&m_nvenc));
 }
 
@@ -101,8 +108,8 @@ void NvEncoder::CreateDefaultEncoderParams(
   memset(pIntializeParams, 0, sizeof(NV_ENC_INITIALIZE_PARAMS));
   pIntializeParams->encodeConfig = pEncodeConfig;
 
-  pIntializeParams->encodeConfig->version = NV_ENC_CONFIG_VER;
-  pIntializeParams->version = NV_ENC_INITIALIZE_PARAMS_VER;
+  pIntializeParams->encodeConfig->version = ConfigStructVersion();
+  pIntializeParams->version = InitializeParamsStructVersion();
 
   pIntializeParams->encodeGUID = codecGuid;
   pIntializeParams->presetGUID = presetGuid;
@@ -126,8 +133,9 @@ void NvEncoder::CreateDefaultEncoderParams(
   }
 #endif
 
-  NV_ENC_PRESET_CONFIG presetConfig = {NV_ENC_PRESET_CONFIG_VER,
-                                       {NV_ENC_CONFIG_VER}};
+  NV_ENC_PRESET_CONFIG presetConfig = {};
+  presetConfig.version = PresetConfigStructVersion();
+  presetConfig.presetCfg.version = ConfigStructVersion();
   m_nvenc.nvEncGetEncodePresetConfig(m_hEncoder, codecGuid, presetGuid,
                                      &presetConfig);
   memcpy(pIntializeParams->encodeConfig, &presetConfig.presetCfg,
@@ -140,14 +148,15 @@ void NvEncoder::CreateDefaultEncoderParams(
 
   if (!m_bMotionEstimationOnly) {
     pIntializeParams->tuningInfo = tuningInfo;
-    NV_ENC_PRESET_CONFIG presetConfig = {NV_ENC_PRESET_CONFIG_VER,
-                                         {NV_ENC_CONFIG_VER}};
+    NV_ENC_PRESET_CONFIG presetConfigEx = {};
+    presetConfigEx.version = PresetConfigStructVersion();
+    presetConfigEx.presetCfg.version = ConfigStructVersion();
     m_nvenc.nvEncGetEncodePresetConfigEx(m_hEncoder, codecGuid, presetGuid,
-                                         tuningInfo, &presetConfig);
-    memcpy(pIntializeParams->encodeConfig, &presetConfig.presetCfg,
+                                         tuningInfo, &presetConfigEx);
+    memcpy(pIntializeParams->encodeConfig, &presetConfigEx.presetCfg,
            sizeof(NV_ENC_CONFIG));
   } else {
-    m_encodeConfig.version = NV_ENC_CONFIG_VER;
+    m_encodeConfig.version = ConfigStructVersion();
     m_encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
     m_encodeConfig.rcParams.constQP = {28, 31, 25};
   }
@@ -161,12 +170,21 @@ void NvEncoder::CreateDefaultEncoderParams(
     pIntializeParams->encodeConfig->encodeCodecConfig.h264Config.idrPeriod =
         pIntializeParams->encodeConfig->gopLength;
   } else if (pIntializeParams->encodeGUID == NV_ENC_CODEC_HEVC_GUID) {
-    pIntializeParams->encodeConfig->encodeCodecConfig.hevcConfig
-        .pixelBitDepthMinus8 =
+    const bool is10Bit =
         (m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV420_10BIT ||
-         m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444_10BIT)
-            ? 2
-            : 0;
+         m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444_10BIT);
+    auto &hevc = pIntializeParams->encodeConfig->encodeCodecConfig.hevcConfig;
+    if (m_useApi13) {
+      hevc.reserved3 = 0;
+      hevc.inputBitDepth =
+          is10Bit ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
+      hevc.outputBitDepth =
+          is10Bit ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
+    } else {
+      hevc.reserved3 = is10Bit ? 2u : 0u;
+      hevc.inputBitDepth = NV_ENC_BIT_DEPTH_INVALID;
+      hevc.outputBitDepth = NV_ENC_BIT_DEPTH_INVALID;
+    }
     if (m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444 ||
         m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444_10BIT) {
       pIntializeParams->encodeConfig->encodeCodecConfig.hevcConfig
@@ -227,8 +245,12 @@ void NvEncoder::CreateEncoder(const NV_ENC_INITIALIZE_PARAMS *pEncoderParams) {
          m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444_10BIT)
             ? true
             : false;
-    if (yuv10BitFormat && pEncoderParams->encodeConfig->encodeCodecConfig
-                                  .hevcConfig.pixelBitDepthMinus8 != 2) {
+    const auto &hevc =
+        pEncoderParams->encodeConfig->encodeCodecConfig.hevcConfig;
+    const bool configIs10Bit =
+        m_useApi13 ? (hevc.outputBitDepth == NV_ENC_BIT_DEPTH_10)
+                   : (hevc.reserved3 == 2u);
+    if (yuv10BitFormat && !configIs10Bit) {
       NVENC_THROW_ERROR("Invalid PixelBitdepth", NV_ENC_ERR_INVALID_PARAM);
     }
 
@@ -241,22 +263,27 @@ void NvEncoder::CreateEncoder(const NV_ENC_INITIALIZE_PARAMS *pEncoderParams) {
   }
 
   memcpy(&m_initializeParams, pEncoderParams, sizeof(m_initializeParams));
-  m_initializeParams.version = NV_ENC_INITIALIZE_PARAMS_VER;
+  m_initializeParamsV11Pad = 0;
+  m_initializeParams.version = InitializeParamsStructVersion();
+  if (!m_useApi13) {
+    m_initializeParams.splitEncodeMode = 0;
+  }
 
   if (pEncoderParams->encodeConfig) {
     memcpy(&m_encodeConfig, pEncoderParams->encodeConfig,
            sizeof(m_encodeConfig));
-    m_encodeConfig.version = NV_ENC_CONFIG_VER;
+    m_encodeConfig.version = ConfigStructVersion();
   } else {
-    NV_ENC_PRESET_CONFIG presetConfig = {NV_ENC_PRESET_CONFIG_VER,
-                                         {NV_ENC_CONFIG_VER}};
+    NV_ENC_PRESET_CONFIG presetConfig = {};
+    presetConfig.version = PresetConfigStructVersion();
+    presetConfig.presetCfg.version = ConfigStructVersion();
     if (!m_bMotionEstimationOnly) {
       m_nvenc.nvEncGetEncodePresetConfigEx(
           m_hEncoder, pEncoderParams->encodeGUID, pEncoderParams->presetGUID,
           pEncoderParams->tuningInfo, &presetConfig);
       memcpy(&m_encodeConfig, &presetConfig.presetCfg, sizeof(NV_ENC_CONFIG));
     } else {
-      m_encodeConfig.version = NV_ENC_CONFIG_VER;
+      m_encodeConfig.version = ConfigStructVersion();
       m_encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
       m_encodeConfig.rcParams.constQP = {28, 31, 25};
     }
@@ -285,7 +312,7 @@ void NvEncoder::CreateEncoder(const NV_ENC_INITIALIZE_PARAMS *pEncoderParams) {
   for (uint32_t i = 0; i < m_vpCompletionEvent.size(); i++) {
     m_vpCompletionEvent[i] = CreateEvent(NULL, FALSE, FALSE, NULL);
     if (!m_bIsDX12Encode) {
-      NV_ENC_EVENT_PARAMS eventParams = {NV_ENC_EVENT_PARAMS_VER};
+      NV_ENC_EVENT_PARAMS eventParams = {EventParamsStructVersion()};
       eventParams.completionEvent = m_vpCompletionEvent[i];
       m_nvenc.nvEncRegisterAsyncEvent(m_hEncoder, &eventParams);
     }
@@ -331,7 +358,7 @@ void NvEncoder::DestroyHWEncoder() {
   for (uint32_t i = 0; i < m_vpCompletionEvent.size(); i++) {
     if (m_vpCompletionEvent[i]) {
       if (!m_bIsDX12Encode) {
-        NV_ENC_EVENT_PARAMS eventParams = {NV_ENC_EVENT_PARAMS_VER};
+        NV_ENC_EVENT_PARAMS eventParams = {EventParamsStructVersion()};
         eventParams.completionEvent = m_vpCompletionEvent[i];
         m_nvenc.nvEncUnregisterAsyncEvent(m_hEncoder, &eventParams);
       }
@@ -365,7 +392,7 @@ const NvEncInputFrame *NvEncoder::GetNextReferenceFrame() {
 }
 
 void NvEncoder::MapResources(uint32_t bfrIdx) {
-  NV_ENC_MAP_INPUT_RESOURCE mapInputResource = {NV_ENC_MAP_INPUT_RESOURCE_VER};
+  NV_ENC_MAP_INPUT_RESOURCE mapInputResource = {MakeStructVersion(4u, false)};
 
   mapInputResource.registeredResource = m_vRegisteredResources[bfrIdx];
   NVENC_API_CALL(m_nvenc.nvEncMapInputResource(m_hEncoder, &mapInputResource));
@@ -460,7 +487,7 @@ void NvEncoder::RunMotionEstimation(std::vector<uint8_t> &mvData) {
 void NvEncoder::GetSequenceParams(std::vector<uint8_t> &seqParams) {
   uint8_t spsppsData[1024];  // Assume maximum spspps data is 1KB or less
   memset(spsppsData, 0, sizeof(spsppsData));
-  NV_ENC_SEQUENCE_PARAM_PAYLOAD payload = {NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER};
+  NV_ENC_SEQUENCE_PARAM_PAYLOAD payload = {MakeStructVersion(1u, false)};
   uint32_t spsppsSize = 0;
 
   payload.spsppsBuffer = spsppsData;
@@ -478,7 +505,7 @@ NVENCSTATUS NvEncoder::DoEncode(NV_ENC_INPUT_PTR inputBuffer,
   if (pPicParams) {
     picParams = *pPicParams;
   }
-  picParams.version = NV_ENC_PIC_PARAMS_VER;
+  picParams.version = PicParamsStructVersion();
   picParams.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
   picParams.inputBuffer = inputBuffer;
   picParams.bufferFmt = GetPixelFormat();
@@ -492,7 +519,7 @@ NVENCSTATUS NvEncoder::DoEncode(NV_ENC_INPUT_PTR inputBuffer,
 }
 
 void NvEncoder::SendEOS() {
-  NV_ENC_PIC_PARAMS picParams = {NV_ENC_PIC_PARAMS_VER};
+  NV_ENC_PIC_PARAMS picParams = {PicParamsStructVersion()};
   picParams.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
   picParams.completionEvent = GetCompletionEvent(m_iToSend % m_nEncoderBuffer);
   NVENC_API_CALL(m_nvenc.nvEncEncodePicture(m_hEncoder, &picParams));
@@ -521,7 +548,7 @@ void NvEncoder::GetEncodedPacket(std::vector<NV_ENC_OUTPUT_PTR> &vOutputBuffer,
     const auto outputBitstream = vOutputBuffer[m_iGot % m_nEncoderBuffer];
     NV_ENC_LOCK_BITSTREAM lockBitstreamData;
     const auto lockBitstream = [&](bool doNotWait) {
-      lockBitstreamData = {NV_ENC_LOCK_BITSTREAM_VER};
+      lockBitstreamData = {LockBitstreamStructVersion()};
       lockBitstreamData.outputBitstream = outputBitstream;
       lockBitstreamData.doNotWait = doNotWait;
       lockBitstreamData.getRCStats = 1;
@@ -585,7 +612,7 @@ void NvEncoder::GetEncodedPacketCallback(
     const auto outputBitstream = vOutputBuffer[m_iGot % m_nEncoderBuffer];
     NV_ENC_LOCK_BITSTREAM lockBitstreamData;
     const auto lockBitstream = [&](bool doNotWait) {
-      lockBitstreamData = {NV_ENC_LOCK_BITSTREAM_VER};
+      lockBitstreamData = {LockBitstreamStructVersion()};
       lockBitstreamData.outputBitstream = outputBitstream;
       lockBitstreamData.doNotWait = doNotWait;
       lockBitstreamData.getRCStats = 1;
@@ -632,14 +659,48 @@ void NvEncoder::GetEncodedPacketCallback(
 
 bool NvEncoder::Reconfigure(
     const NV_ENC_RECONFIGURE_PARAMS *pReconfigureParams) {
-  NVENC_API_CALL(m_nvenc.nvEncReconfigureEncoder(
-      m_hEncoder, const_cast<NV_ENC_RECONFIGURE_PARAMS *>(pReconfigureParams)));
+  NV_ENC_RECONFIGURE_PARAMS params = *pReconfigureParams;
+  params.version = ReconfigureParamsStructVersion();
+  params.reInitEncodeParams.version = InitializeParamsStructVersion();
+  if (!m_useApi13) {
+    params.reInitEncodeParams.splitEncodeMode = 0;
+  }
+  NV_ENC_CONFIG encodeConfigCopy = {};
+  if (params.reInitEncodeParams.encodeConfig) {
+    encodeConfigCopy = *params.reInitEncodeParams.encodeConfig;
+    encodeConfigCopy.version = ConfigStructVersion();
+    params.reInitEncodeParams.encodeConfig = &encodeConfigCopy;
+  }
 
-  memcpy(&m_initializeParams, &(pReconfigureParams->reInitEncodeParams),
+  if (m_useApi13) {
+    NVENC_API_CALL(m_nvenc.nvEncReconfigureEncoder(m_hEncoder, &params));
+  } else {
+    // NVENC API 11.1 NV_ENC_INITIALIZE_PARAMS is 1808 bytes (8 bytes larger
+    // than v13.1), so resetEncoder/forceIDR sit 8 bytes later in v11.1.
+    struct ReconfigureParamsV11 {
+      uint32_t version;
+      uint32_t pad0;
+      NV_ENC_INITIALIZE_PARAMS reInitEncodeParams;
+      uint64_t v11_init_tail_pad;
+      uint32_t flags;
+      uint32_t pad1;
+    };
+    ReconfigureParamsV11 v11 = {};
+    v11.version = params.version;
+    v11.reInitEncodeParams = params.reInitEncodeParams;
+    v11.flags = (params.resetEncoder ? 1u : 0u) |
+                (params.forceIDR ? 2u : 0u);
+    NVENC_API_CALL(m_nvenc.nvEncReconfigureEncoder(
+        m_hEncoder, reinterpret_cast<NV_ENC_RECONFIGURE_PARAMS *>(&v11)));
+  }
+
+  memcpy(&m_initializeParams, &(params.reInitEncodeParams),
          sizeof(m_initializeParams));
-  if (pReconfigureParams->reInitEncodeParams.encodeConfig) {
-    memcpy(&m_encodeConfig, pReconfigureParams->reInitEncodeParams.encodeConfig,
+  m_initializeParamsV11Pad = 0;
+  if (params.reInitEncodeParams.encodeConfig) {
+    memcpy(&m_encodeConfig, params.reInitEncodeParams.encodeConfig,
            sizeof(m_encodeConfig));
+    m_initializeParams.encodeConfig = &m_encodeConfig;
   }
 
   m_nWidth = m_initializeParams.encodeWidth;
@@ -655,7 +716,7 @@ NV_ENC_REGISTERED_PTR NvEncoder::RegisterResource(
     int height, int pitch, NV_ENC_BUFFER_FORMAT bufferFormat,
     NV_ENC_BUFFER_USAGE bufferUsage, NV_ENC_FENCE_POINT_D3D12 *pInputFencePoint,
     NV_ENC_FENCE_POINT_D3D12 *pOutputFencePoint) {
-  NV_ENC_REGISTER_RESOURCE registerResource = {NV_ENC_REGISTER_RESOURCE_VER};
+  NV_ENC_REGISTER_RESOURCE registerResource = {RegisterResourceStructVersion()};
   registerResource.resourceType = eResourceType;
   registerResource.resourceToRegister = pBuffer;
   registerResource.width = width;
@@ -664,7 +725,7 @@ NV_ENC_REGISTERED_PTR NvEncoder::RegisterResource(
   registerResource.bufferFormat = bufferFormat;
   registerResource.bufferUsage = bufferUsage;
   registerResource.pInputFencePoint = pInputFencePoint;
-  registerResource.pOutputFencePoint = pOutputFencePoint;
+  (void)pOutputFencePoint;
   NVENC_API_CALL(m_nvenc.nvEncRegisterResource(m_hEncoder, &registerResource));
 
   return registerResource.registeredResource;
@@ -756,19 +817,15 @@ void NvEncoder::UnregisterInputResources() {
 
 void NvEncoder::WaitForCompletionEvent(int iEvent) {
 #if defined(_WIN32)
-  // Check if we are in async mode. If not, don't wait for event;
-  NV_ENC_CONFIG sEncodeConfig = {0};
-  NV_ENC_INITIALIZE_PARAMS sInitializeParams = {0};
-  sInitializeParams.encodeConfig = &sEncodeConfig;
-  GetInitializeParams(&sInitializeParams);
-
-  if (0U == sInitializeParams.enableEncodeAsync) {
+  if (0U == m_initializeParams.enableEncodeAsync) {
     return;
   }
   // Do not enter blocking nvEncLockBitstream after a timeout/device reset.
   if (WaitForSingleObject(m_vpCompletionEvent[iEvent], 20000) != WAIT_OBJECT_0) {
     NVENC_THROW_ERROR("NVENC completion event did not signal", NV_ENC_ERR_GENERIC);
   }
+#else
+  (void)iEvent;
 #endif
 }
 
@@ -927,7 +984,7 @@ int NvEncoder::GetCapabilityValue(GUID guidCodec, NV_ENC_CAPS capsToQuery) {
   if (!m_hEncoder) {
     return 0;
   }
-  NV_ENC_CAPS_PARAM capsParam = {NV_ENC_CAPS_PARAM_VER};
+  NV_ENC_CAPS_PARAM capsParam = {MakeStructVersion(1u, false)};
   capsParam.capsToQuery = capsToQuery;
   int value = 0;
   NVENCSTATUS status = m_nvenc.nvEncGetEncodeCaps(m_hEncoder, guidCodec,
@@ -978,7 +1035,7 @@ void NvEncoder::GetInitializeParams(
 void NvEncoder::InitializeBitstreamBuffer() {
   for (int i = 0; i < m_nEncoderBuffer; i++) {
     NV_ENC_CREATE_BITSTREAM_BUFFER createBitstreamBuffer = {
-        NV_ENC_CREATE_BITSTREAM_BUFFER_VER};
+        MakeStructVersion(1u, false)};
     NVENC_API_CALL(
         m_nvenc.nvEncCreateBitstreamBuffer(m_hEncoder, &createBitstreamBuffer));
     m_vBitstreamOutputBuffer[i] = createBitstreamBuffer.bitstreamBuffer;
@@ -998,7 +1055,7 @@ void NvEncoder::DestroyBitstreamBuffer() {
 
 void NvEncoder::InitializeMVOutputBuffer() {
   for (int i = 0; i < m_nEncoderBuffer; i++) {
-    NV_ENC_CREATE_MV_BUFFER createMVBuffer = {NV_ENC_CREATE_MV_BUFFER_VER};
+    NV_ENC_CREATE_MV_BUFFER createMVBuffer = {CreateMvBufferStructVersion()};
     NVENC_API_CALL(m_nvenc.nvEncCreateMVBuffer(m_hEncoder, &createMVBuffer));
     m_vMVDataOutputBuffer.push_back(createMVBuffer.mvBuffer);
   }
@@ -1017,7 +1074,7 @@ void NvEncoder::DestroyMVOutputBuffer() {
 NVENCSTATUS NvEncoder::DoMotionEstimation(
     NV_ENC_INPUT_PTR inputBuffer, NV_ENC_INPUT_PTR inputBufferForReference,
     NV_ENC_OUTPUT_PTR outputBuffer) {
-  NV_ENC_MEONLY_PARAMS meParams = {NV_ENC_MEONLY_PARAMS_VER};
+  NV_ENC_MEONLY_PARAMS meParams = {MeOnlyParamsStructVersion()};
   meParams.inputBuffer = inputBuffer;
   meParams.referenceFrame = inputBufferForReference;
   meParams.inputWidth = GetEncodeWidth();

@@ -816,6 +816,7 @@ class IceTransportController
   static std::string FormatVideoSendStageFields(const StreamContext& context);
   // -1 means ICE has not selected a pair yet, 0 direct, 1 relay.
   std::atomic<int> relay_path_state_{-1};
+  std::atomic<int> pacing_max_frame_rate_{60};
   uint64_t cc_route_id_ = 0;      // Accessed only on task_queue_cc_.
   double cwnd_reduce_ratio_ = 0;  // Protected by stream_senders_mutex_.
   std::atomic<int64_t> video_transport_bitrate_bps_{MINIRTC_INIT_BITRATE};
@@ -889,6 +890,9 @@ class IceTransportController
   bool fps_cap_ladder_enabled_ = true;
   int64_t target_bitrate_ = 0;
   int64_t available_transport_bitrate_ = 0;
+#ifdef _WIN32
+  bool win_timer_period_acquired_ = false;
+#endif
 
 };
 }  // namespace minirtc

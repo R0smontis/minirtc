@@ -206,6 +206,10 @@ enum MiniRtcNativeVideoFrameType : uint32_t {
   MiniRtcNativeVideoFrameAndroidMediaCodec = 4,
   /// Immutable D3D11 NV12 texture with a DXGI shared handle (Windows input).
   MiniRtcNativeVideoFrameD3D11Nv12 = 5,
+  /// Immutable D3D11 BGRA8 texture on an ID3D11Device (Windows decoder output).
+  MiniRtcNativeVideoFrameD3D11Bgra = 6,
+  /// Immutable D3D11 NV12 SRV-capable texture on an ID3D11Device (Windows decoder output).
+  MiniRtcNativeVideoFrameD3D11Nv12Texture = 7,
 };
 
 /// NV12 planes in CPU memory. Strides are bytes per row, including padding.
@@ -257,6 +261,23 @@ typedef union {
     /// Release it through the returned descriptor, including on validation failure.
     const MiniRtcNativeVideoFrame* (*scale)(void* owner, uint32_t width, uint32_t height);
   } d3d11_nv12;
+  /// ID3D11Texture2D (DXGI_FORMAT_B8G8R8A8_UNORM) and its owning ID3D11Device.
+  /// Both pointers are borrowed for the lifetime of the retained frame; the
+  /// device has ID3D10Multithread protection enabled and flushes GPU writes
+  /// before publication.
+  struct {
+    void* texture;
+    void* device;
+  } d3d11_bgra;
+  /// ID3D11Texture2D (DXGI_FORMAT_NV12, D3D11_BIND_SHADER_RESOURCE) and its
+  /// owning ID3D11Device. Both pointers are borrowed for the lifetime of the
+  /// retained frame; the device has ID3D10Multithread protection enabled.
+  struct {
+    void* texture;
+    void* device;
+    uint8_t full_range;
+    uint8_t bt709;
+  } d3d11_nv12_texture;
   /// NV12 CVPixelBufferRef; use Apple APIs for plane access.
   void* cv_pixel_buffer;
 } MiniRtcNativeVideoFramePayload;
@@ -1149,6 +1170,12 @@ MINIRTC_API MiniRtcJoinFailure MiniRtcParseJoinFailure(const char* message, size
  * invalid peer. Call after MiniRtcInit; this is not a Unix/wall-clock timestamp.
  */
 MINIRTC_API int64_t MiniRtcGetSystemTimeMicros(MiniRtcPeerPtr* peer_ptr);
+
+/// Enable or disable direct D3D11 NV12 SRV texture output from Windows hardware
+/// video decoders (skipping VideoProcessorBlt NV12->BGRA conversion). Enabled
+/// when a native D3D11 renderer consumes NV12 textures directly; no-op on other
+/// platforms.
+MINIRTC_API void MiniRtcSetPreferDirectD3D11Nv12Decode(bool enabled);
 
 // -----------------------------------------------------------------------------
 // Legacy connection settings

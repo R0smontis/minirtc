@@ -136,6 +136,12 @@ class NvidiaVideoEncoder : public MediaCodec {
   std::shared_ptr<MediaCodec> fallback_;  // Published to the stats thread.
   int64_t retry_backend_at_ms_ = 0;
   NvEncoderD3D11* directx_ = nullptr;  // Owned by encoder_.
+  bool diag_enabled_ = false;
+  uint64_t diag_frames_ = 0;
+  int64_t diag_upload_us_sum_ = 0;
+  int64_t diag_encode_us_sum_ = 0;
+  int64_t diag_bytes_sum_ = 0;
+  int64_t diag_last_log_ms_ = 0;
 #endif
   unsigned char* encoded_image_ = nullptr;
   FILE* file_nv12_ = nullptr;

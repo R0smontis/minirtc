@@ -289,7 +289,7 @@ target("media")
         "src/media/video/encode/avt",
         "src/media/video/decode/dav1d", {public = true})
         add_syslinks("d3d11", "dxgi", "dxguid", "mfplat", "mf", "mfuuid",
-            "wmcodecdspuuid", "ole32", "oleaut32", "strmiids", {public = true})
+            "wmcodecdspuuid", "ole32", "oleaut32", "strmiids", "winmm", {public = true})
         if is_arch("x64", "x86_64") or is_config("USE_CUDA", true) then
             add_files("src/media/video/encode/nvcodec/*.cpp",
                 "src/media/nvcodec/NvEncoder.cpp",
@@ -828,7 +828,7 @@ if is_os("windows") then
         add_packages("spdlog", "openh264", "libyuv", "svt-av1", "dav1d",
             "libopus")
         add_syslinks("d3d11", "dxgi", "mfplat", "mf", "mfuuid", "ole32",
-            "oleaut32", "strmiids")
+            "oleaut32", "strmiids", "opengl32", "user32", "gdi32")
     target_end()
 end
 

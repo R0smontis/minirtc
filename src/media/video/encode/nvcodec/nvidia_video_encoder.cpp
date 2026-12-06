@@ -210,8 +210,10 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
 #endif
     }
 
-    NV_ENC_INITIALIZE_PARAMS init_params = {NV_ENC_INITIALIZE_PARAMS_VER};
-    NV_ENC_CONFIG encodeConfig = {NV_ENC_CONFIG_VER};
+    NV_ENC_INITIALIZE_PARAMS init_params = {};
+    NV_ENC_CONFIG encodeConfig = {};
+    init_params.version = encoder_->InitializeParamsStructVersion();
+    encodeConfig.version = encoder_->ConfigStructVersion();
     init_params.encodeConfig = &encodeConfig;
     encoder_->CreateDefaultEncoderParams(&init_params, codec_guid_,
                                          preset_guid_, tuning_info_);
@@ -248,6 +250,18 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       init_params.maxEncodeWidth = frame_width_;
       init_params.maxEncodeHeight = frame_height_;
     }
+      // Keep NVIDIA's native Windows D3D11 async completion event enabled by
+      // default (RTX 5080 benchmark measured lower avg/p95 vs sync lock).
+      // MINIRTC_NVENC_ASYNC=0 forces synchronous nvEncLockBitstream for A/B.
+      if (EnvUintOrDefault("MINIRTC_NVENC_ASYNC", 1) == 0) {
+        init_params.enableEncodeAsync = 0;
+      }
+      diag_enabled_ = EnvUintOrDefault("FARLINK_FRAME_DIAGNOSTICS", 0) != 0;
+      diag_frames_ = 0;
+      diag_upload_us_sum_ = 0;
+      diag_encode_us_sum_ = 0;
+      diag_bytes_sum_ = 0;
+      diag_last_log_ms_ = clock_ ? clock_->CurrentTimeMs() : 0;
 #endif
     // init_params.darWidth = init_params.encodeWidth;
     // init_params.darHeight = init_params.encodeHeight;
@@ -286,19 +300,56 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       auto& hevc = encodeConfig.encodeCodecConfig.hevcConfig;
       encodeConfig.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
       hevc.chromaFormatIDC = 1;
-      hevc.pixelBitDepthMinus8 = 0;
+      if (encoder_->SupportsSplitEncode()) {
+        hevc.reserved3 = 0;
+        hevc.inputBitDepth = NV_ENC_BIT_DEPTH_8;
+        hevc.outputBitDepth = NV_ENC_BIT_DEPTH_8;
+        const int num_engines = encoder_->GetCapabilityValue(
+            codec_guid_, NV_ENC_CAPS_NUM_ENCODER_ENGINES);
+        if (num_engines >= 2 &&
+            EnvUintOrDefault("MINIRTC_NVENC_SPLIT_ENCODE", 1) != 0) {
+          init_params.splitEncodeMode = NV_ENC_SPLIT_AUTO_FORCED_MODE;
+          LOG_INFO(
+              "{}: multi-NVENC split-frame enabled (engines={}, mode=AUTO_FORCED)",
+              GetEncoderName(), num_engines);
+        }
+      } else {
+        hevc.reserved3 = 0;
+        hevc.inputBitDepth = NV_ENC_BIT_DEPTH_INVALID;
+        hevc.outputBitDepth = NV_ENC_BIT_DEPTH_INVALID;
+      }
       hevc.idrPeriod = encodeConfig.gopLength;
       hevc.disableSPSPPS = 0;
       hevc.repeatSPSPPS = 1;
       hevc.outputAUD = 1;
+      // limited-range NV12. Tag VUI explicitly so decoders (especially
+      // Windows Media Foundation MFT on >=720p) do not default to BT.709 and
+      // trigger a costly per-frame CPU color-matrix conversion.
+      auto& vui = hevc.hevcVUIParameters;
+      vui.videoSignalTypePresentFlag = 1;
+      vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+      vui.videoFullRangeFlag = 0;
+      vui.colourDescriptionPresentFlag = 1;
+      vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+      vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+      vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_SMPTE170M;
     } else {
       auto& h264 = encodeConfig.encodeCodecConfig.h264Config;
       h264.idrPeriod = encodeConfig.gopLength;
       h264.level = NV_ENC_LEVEL_AUTOSELECT;
       h264.disableSPSPPS = 0;
       h264.repeatSPSPPS = 1;
+      h264.outputAUD = 1;
+      auto& vui = h264.h264VUIParameters;
+      vui.videoSignalTypePresentFlag = 1;
+      vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+      vui.videoFullRangeFlag = 0;
+      vui.colourDescriptionPresentFlag = 1;
+      vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+      vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+      vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_SMPTE170M;
+      vui.bitstreamRestrictionFlag = 1;
     }
-
     encoder_->CreateEncoder(&init_params);
   } catch (const NVENCException& exception) {
     LOG_ERROR("NVENC encoder init failed, status=[{}]: {}",
@@ -433,11 +484,18 @@ int NvidiaVideoEncoder::EncodeHardware(
   auto start = std::chrono::steady_clock::now();
 #endif
 
-#if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
   using StageClock = std::chrono::steady_clock;
+#if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
   const bool sample_timings = get_logger()->should_log(spdlog::level::debug);
-  const auto upload_start = sample_timings ? StageClock::now() : StageClock::time_point{};
+#else
+  const bool sample_timings = false;
 #endif
+#ifdef _WIN32
+  const bool measure_stages = sample_timings || diag_enabled_;
+#else
+  const bool measure_stages = sample_timings;
+#endif
+  const auto upload_start = measure_stages ? StageClock::now() : StageClock::time_point{};
 #ifdef _WIN32
   if (directx_) {
     // An unreadable capture surface is a dropped input, not a failed encoder.
@@ -470,14 +528,13 @@ int NvidiaVideoEncoder::EncodeHardware(
     return -1;
 #endif
   }
-#if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
-  const auto submit_start = sample_timings ? StageClock::now() : StageClock::time_point{};
-#endif
+  const auto submit_start = measure_stages ? StageClock::now() : StageClock::time_point{};
   const auto apply_rate_control = [&](bool crisp_refresh) {
     NV_ENC_RECONFIGURE_PARAMS reconfig_params{};
-    reconfig_params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+    reconfig_params.version = encoder_->ReconfigureParamsStructVersion();
     NV_ENC_INITIALIZE_PARAMS init_params{};
-    NV_ENC_CONFIG encode_config = {NV_ENC_CONFIG_VER};
+    NV_ENC_CONFIG encode_config{};
+    encode_config.version = encoder_->ConfigStructVersion();
     init_params.encodeConfig = &encode_config;
     encoder_->GetInitializeParams(&init_params);
     init_params.frameRateDen = 1;
@@ -543,17 +600,49 @@ int NvidiaVideoEncoder::EncodeHardware(
 #ifdef _WIN32
   if (directx_) directx_->Finish();
 #endif
-#if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
-  if (sample_timings) {
+  if (measure_stages) {
     const auto submit_end = StageClock::now();
-    last_upload_us_.store(std::chrono::duration_cast<std::chrono::microseconds>(
-                              submit_start - upload_start).count(), std::memory_order_relaxed);
-    last_submit_us_.store(std::chrono::duration_cast<std::chrono::microseconds>(
-                              submit_end - submit_start).count(), std::memory_order_relaxed);
-  } else {
-    last_upload_us_.store(-1, std::memory_order_relaxed);
-  }
+    const int64_t up_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                              submit_start - upload_start).count();
+    const int64_t enc_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                               submit_end - submit_start).count();
+#if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
+    if (sample_timings) {
+      last_upload_us_.store(up_us, std::memory_order_relaxed);
+      last_submit_us_.store(enc_us, std::memory_order_relaxed);
+    } else {
+      last_upload_us_.store(-1, std::memory_order_relaxed);
+    }
 #endif
+#ifdef _WIN32
+    if (diag_enabled_ && !encoded_frames.empty()) {
+      ++diag_frames_;
+      diag_upload_us_sum_ += up_us;
+      diag_encode_us_sum_ += enc_us;
+      diag_bytes_sum_ += static_cast<int64_t>(encoded_frames[0].Size());
+      const int64_t now_ms = clock_ ? clock_->CurrentTimeMs() : 0;
+      if (now_ms - diag_last_log_ms_ >= 5000 && diag_frames_ > 0) {
+        LOG_INFO(
+            "NVENC stage diag: frames={} upload_mean={:.2f}ms encode_mean={:.2f}ms "
+            "bytes_mean={} ({}x{})",
+            diag_frames_,
+            static_cast<double>(diag_upload_us_sum_) / diag_frames_ / 1000.0,
+            static_cast<double>(diag_encode_us_sum_) / diag_frames_ / 1000.0,
+            diag_bytes_sum_ / static_cast<int64_t>(diag_frames_),
+            encode_w, encode_h);
+        diag_frames_ = 0;
+        diag_upload_us_sum_ = 0;
+        diag_encode_us_sum_ = 0;
+        diag_bytes_sum_ = 0;
+        diag_last_log_ms_ = now_ms;
+      }
+    }
+#endif
+  } else {
+#if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
+    last_upload_us_.store(-1, std::memory_order_relaxed);
+#endif
+  }
 
   if (encoded_frames.empty()) {
     return -1;
@@ -617,9 +706,10 @@ int NvidiaVideoEncoder::SetTargetBitrate(int bitrate) {
 
   NV_ENC_RECONFIGURE_PARAMS reconfig_params;
   memset(&reconfig_params, 0, sizeof(reconfig_params));
-  reconfig_params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
-  NV_ENC_INITIALIZE_PARAMS init_params;
-  NV_ENC_CONFIG encode_config = {NV_ENC_CONFIG_VER};
+  reconfig_params.version = encoder_->ReconfigureParamsStructVersion();
+  NV_ENC_INITIALIZE_PARAMS init_params{};
+  NV_ENC_CONFIG encode_config{};
+  encode_config.version = encoder_->ConfigStructVersion();
   init_params.encodeConfig = &encode_config;
   encoder_->GetInitializeParams(&init_params);
   // The driver's frame-rate fields must match the latest effective target:
@@ -675,9 +765,10 @@ int NvidiaVideoEncoder::SetTargetFrameRate(int fps) {
 
   NV_ENC_RECONFIGURE_PARAMS reconfig_params;
   memset(&reconfig_params, 0, sizeof(reconfig_params));
-  reconfig_params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
-  NV_ENC_INITIALIZE_PARAMS init_params;
-  NV_ENC_CONFIG encode_config = {NV_ENC_CONFIG_VER};
+  reconfig_params.version = encoder_->ReconfigureParamsStructVersion();
+  NV_ENC_INITIALIZE_PARAMS init_params{};
+  NV_ENC_CONFIG encode_config{};
+  encode_config.version = encoder_->ConfigStructVersion();
   init_params.encodeConfig = &encode_config;
   encoder_->GetInitializeParams(&init_params);
   init_params.frameRateDen = 1;
@@ -746,9 +837,11 @@ int NvidiaVideoEncoder::ResetEncodeResolution(unsigned int width,
     NVENC_THROW_ERROR("NVENC does not support dynamic resolution", NV_ENC_ERR_UNSUPPORTED_PARAM);
   NV_ENC_RECONFIGURE_PARAMS reconfig_params;
   memset(&reconfig_params, 0, sizeof(reconfig_params));
-  reconfig_params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
-  NV_ENC_INITIALIZE_PARAMS init_params = {NV_ENC_INITIALIZE_PARAMS_VER};
-  NV_ENC_CONFIG encode_config = {NV_ENC_CONFIG_VER};
+  reconfig_params.version = encoder_->ReconfigureParamsStructVersion();
+  NV_ENC_INITIALIZE_PARAMS init_params{};
+  init_params.version = encoder_->InitializeParamsStructVersion();
+  NV_ENC_CONFIG encode_config{};
+  encode_config.version = encoder_->ConfigStructVersion();
   init_params.encodeConfig = &encode_config;
   encoder_->GetInitializeParams(&init_params);
 

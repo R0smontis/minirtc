@@ -63,6 +63,7 @@ class CongestionControl {
   std::vector<ProbeClusterConfig> ResetConstraints(
       TargetRateConstraints new_constraints);
   PacerConfig GetPacingRates(Timestamp at_time) const;
+  bool UseLowRttDirectPacing(TimeDelta rtt, uint8_t fraction_loss) const;
   PacketLossTracker::SettledSample UpdatePacketLoss(Timestamp at_time);
 
  private:
@@ -108,6 +109,7 @@ class CongestionControl {
   bool previously_in_alr_ = false;
   bool last_reported_in_alr_ = false;
   bool relay_path_ = false;
+  bool last_low_rtt_direct_pacing_ = false;
   std::optional<BandwidthLimitedCause> last_probe_limited_cause_;
   bool first_feedback_received_ = false;
   Timestamp last_diagnostic_time_ = Timestamp::MinusInfinity();

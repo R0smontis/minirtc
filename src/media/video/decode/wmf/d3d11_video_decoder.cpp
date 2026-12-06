@@ -1,6 +1,6 @@
 #include "d3d11_video_decoder.h"
+#include "d3d11_hevc_decoder.h"
 #include "sdr_color.h"
-
 #include <codecapi.h>
 #include <d3d10_1.h>
 #include <d3d11.h>
@@ -11,6 +11,10 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <atomic>
+#include <cstdlib>
+#include <mutex>
+#include <vector>
 
 #include "libyuv.h"
 #include "native_nv12_frame.h"
@@ -92,6 +96,262 @@ bool HasKeySlice(const ReceivedFrame& frame, bool hevc) {
     return nalu.IsKeySlice(hevc);
   });
 }
+
+constexpr size_t kD3D11BgraPoolSize = 6;
+
+bool EnvFlagEnabled(const char* name) {
+  const char* value = std::getenv(name);
+  return value && value[0] != '\0' && std::strcmp(value, "0") != 0;
+}
+
+bool EnvFlagDisabled(const char* name) {
+  const char* value = std::getenv(name);
+  return value && value[0] == '0' && value[1] == '\0';
+}
+
+std::atomic<bool> g_prefer_direct_nv12_output{false};
+
+// Pooled GPU NV12 surface (pure 3D SRV texture) owned by D3D11VideoDecoder's
+// ID3D11Device. Native D3D11 renderers sample Y (R8_UNORM) and UV (R8G8_UNORM)
+// directly in an HLSL pixel shader, skipping VideoProcessorBlt and halving
+// decode VRAM bandwidth (~12.4 MB vs 33.2 MB at 4K). CPU consumers lazily read
+// back normalized BT.601 limited-range NV12 via copy_to_nv12.
+class D3D11Nv12TextureFrame {
+ public:
+  static D3D11Nv12TextureFrame* Create(ID3D11Device* device,
+                                       ID3D11DeviceContext* context, UINT width,
+                                       UINT height) {
+    if (!device || !context || !width || !height) {
+      return nullptr;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_NV12;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) {
+      return nullptr;
+    }
+    return new D3D11Nv12TextureFrame(device, context, std::move(texture), width,
+                                     height);
+  }
+
+  void SetColor(SdrColor color) {
+    color_ = color;
+    descriptor_.payload.d3d11_nv12_texture.full_range =
+        color.full_range ? 1 : 0;
+    descriptor_.payload.d3d11_nv12_texture.bt709 = color.bt709 ? 1 : 0;
+  }
+
+  const MiniRtcNativeVideoFrame* Descriptor() const { return &descriptor_; }
+  ID3D11Texture2D* Texture() const { return texture_.Get(); }
+  UINT Width() const { return descriptor_.width; }
+  UINT Height() const { return descriptor_.height; }
+  bool IsFree() const { return refs_.load(std::memory_order_acquire) == 1; }
+  void Retain() { refs_.fetch_add(1, std::memory_order_relaxed); }
+  void Release() {
+    if (refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      delete this;
+    }
+  }
+
+ private:
+  D3D11Nv12TextureFrame(ID3D11Device* device, ID3D11DeviceContext* context,
+                        ComPtr<ID3D11Texture2D> texture, UINT width,
+                        UINT height)
+      : device_(device),
+        context_(context),
+        texture_(std::move(texture)) {
+    descriptor_.struct_size = sizeof(descriptor_);
+    descriptor_.type = MiniRtcNativeVideoFrameD3D11Nv12Texture;
+    descriptor_.width = width;
+    descriptor_.height = height;
+    descriptor_.payload.d3d11_nv12_texture = {texture_.Get(), device_.Get(), 0,
+                                              0};
+    descriptor_.owner = this;
+    descriptor_.retain = [](void* owner) {
+      static_cast<D3D11Nv12TextureFrame*>(owner)->Retain();
+    };
+    descriptor_.release = [](void* owner) {
+      static_cast<D3D11Nv12TextureFrame*>(owner)->Release();
+    };
+    descriptor_.copy_to_nv12 = &ReadbackToNv12;
+  }
+
+  static int ReadbackToNv12(void* owner, uint8_t* destination,
+                            size_t destination_size) {
+    auto& slot = *static_cast<D3D11Nv12TextureFrame*>(owner);
+    const UINT w = slot.descriptor_.width;
+    const UINT h = slot.descriptor_.height;
+    size_t required = 0;
+    if (!destination || !GetNv12FrameSize(w, h, &required) ||
+        destination_size < required) {
+      return -1;
+    }
+    std::lock_guard lock(slot.readback_mutex_);
+    if (!slot.staging_) {
+      D3D11_TEXTURE2D_DESC desc{};
+      slot.texture_->GetDesc(&desc);
+      desc.Usage = D3D11_USAGE_STAGING;
+      desc.BindFlags = 0;
+      desc.MiscFlags = 0;
+      desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      if (FAILED(slot.device_->CreateTexture2D(&desc, nullptr, &slot.staging_))) {
+        return -1;
+      }
+    }
+    slot.context_->CopyResource(slot.staging_.Get(), slot.texture_.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(slot.context_->Map(slot.staging_.Get(), 0, D3D11_MAP_READ, 0,
+                                  &mapped))) {
+      return -1;
+    }
+    const auto* src = static_cast<const uint8_t*>(mapped.pData);
+    const size_t pitch = mapped.RowPitch;
+    const size_t pixels = static_cast<size_t>(w) * h;
+    if (pitch == w) {
+      std::memcpy(destination, src, pixels);
+      std::memcpy(destination + pixels, src + pixels, pixels / 2);
+    } else {
+      libyuv::NV12Copy(src, static_cast<int>(pitch),
+                       src + static_cast<size_t>(h) * pitch,
+                       static_cast<int>(pitch), destination, static_cast<int>(w),
+                       destination + pixels, static_cast<int>(w),
+                       static_cast<int>(w), static_cast<int>(h));
+    }
+    slot.context_->Unmap(slot.staging_.Get(), 0);
+    slot.color_.Normalize(destination, w, h);
+    return 0;
+  }
+
+  ComPtr<ID3D11Device> device_;
+  ComPtr<ID3D11DeviceContext> context_;
+  ComPtr<ID3D11Texture2D> texture_;
+  std::mutex readback_mutex_;
+  ComPtr<ID3D11Texture2D> staging_;
+  SdrColor color_{};
+  std::atomic<uint32_t> refs_{1};
+  MiniRtcNativeVideoFrame descriptor_{};
+};
+
+// Pooled GPU BGRA8 surface owned by D3D11VideoDecoder's ID3D11Device.
+// Live video presentation consumes the D3D11 texture directly on the GPU
+// (e.g. WGL_NV_DX_interop2) without any CPU staging readback or SdrColor pass.
+// CPU consumers (gallery thumbnails, snapshots, fallback renderers, unit tests)
+// materialize BT.601 limited-range NV12 lazily through copy_to_nv12.
+// Pool textures are never bound directly as ID3D11VideoProcessorOutputView
+// targets: on NVIDIA drivers, combining VideoProcessorBlt output views with
+// WGL_NV_DX_interop2 on the same ID3D11Texture2D produces stale GL reads and
+// crashes inside nvwgf2umx.dll on wglDXUnregisterObjectNV. Instead,
+// VideoProcessorBlt writes to one internal scratch texture and CopyResource
+// transfers into these clean 3D pool textures (enforcing video->3D sync).
+class D3D11BgraFrame {
+ public:
+  static D3D11BgraFrame* Create(ID3D11Device* device,
+                                ID3D11DeviceContext* context, UINT width,
+                                UINT height) {
+    if (!device || !context || !width || !height) {
+      return nullptr;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) {
+      return nullptr;
+    }
+    return new D3D11BgraFrame(device, context, std::move(texture), width,
+                              height);
+  }
+
+  const MiniRtcNativeVideoFrame* Descriptor() const { return &descriptor_; }
+  ID3D11Texture2D* Texture() const { return texture_.Get(); }
+  bool IsFree() const { return refs_.load(std::memory_order_acquire) == 1; }
+  void Retain() { refs_.fetch_add(1, std::memory_order_relaxed); }
+  void Release() {
+    if (refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      delete this;
+    }
+  }
+
+ private:
+  D3D11BgraFrame(ID3D11Device* device, ID3D11DeviceContext* context,
+                 ComPtr<ID3D11Texture2D> texture, UINT width, UINT height)
+      : device_(device),
+        context_(context),
+        texture_(std::move(texture)) {
+    descriptor_.struct_size = sizeof(descriptor_);
+    descriptor_.type = MiniRtcNativeVideoFrameD3D11Bgra;
+    descriptor_.width = width;
+    descriptor_.height = height;
+    descriptor_.payload.d3d11_bgra = {texture_.Get(), device_.Get()};
+    descriptor_.owner = this;
+    descriptor_.retain = [](void* owner) {
+      static_cast<D3D11BgraFrame*>(owner)->Retain();
+    };
+    descriptor_.release = [](void* owner) {
+      static_cast<D3D11BgraFrame*>(owner)->Release();
+    };
+    descriptor_.copy_to_nv12 = &ReadbackToNv12;
+  }
+
+  static int ReadbackToNv12(void* owner, uint8_t* destination,
+                            size_t destination_size) {
+    auto& slot = *static_cast<D3D11BgraFrame*>(owner);
+    const UINT w = slot.descriptor_.width;
+    const UINT h = slot.descriptor_.height;
+    size_t required = 0;
+    if (!destination || !GetNv12FrameSize(w, h, &required) ||
+        destination_size < required) {
+      return -1;
+    }
+    std::lock_guard lock(slot.readback_mutex_);
+    if (!slot.staging_) {
+      D3D11_TEXTURE2D_DESC desc{};
+      slot.texture_->GetDesc(&desc);
+      desc.Usage = D3D11_USAGE_STAGING;
+      desc.BindFlags = 0;
+      desc.MiscFlags = 0;
+      desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      if (FAILED(slot.device_->CreateTexture2D(&desc, nullptr, &slot.staging_))) {
+        return -1;
+      }
+    }
+    slot.context_->CopyResource(slot.staging_.Get(), slot.texture_.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(slot.context_->Map(slot.staging_.Get(), 0, D3D11_MAP_READ, 0,
+                                  &mapped))) {
+      return -1;
+    }
+    const size_t y_size = static_cast<size_t>(w) * h;
+    const int rc = libyuv::ARGBToNV12(
+        static_cast<const uint8_t*>(mapped.pData),
+        static_cast<int>(mapped.RowPitch), destination, static_cast<int>(w),
+        destination + y_size, static_cast<int>(w), static_cast<int>(w),
+        static_cast<int>(h));
+    slot.context_->Unmap(slot.staging_.Get(), 0);
+    return rc == 0 ? 0 : -1;
+  }
+
+  ComPtr<ID3D11Device> device_;
+  ComPtr<ID3D11DeviceContext> context_;
+  ComPtr<ID3D11Texture2D> texture_;
+  std::mutex readback_mutex_;
+  ComPtr<ID3D11Texture2D> staging_;
+  std::atomic<uint32_t> refs_{1};
+  MiniRtcNativeVideoFrame descriptor_{};
+};
 }  // namespace
 
 class D3D11VideoDecoder::Impl {
@@ -101,18 +361,32 @@ class D3D11VideoDecoder::Impl {
       : clock_(std::move(clock)),
         native_output_(native_output),
         hevc_(codec == VideoCodecType::H265),
-        pool_(NativeNv12FramePool::Create()) {}
+        pool_(NativeNv12FramePool::Create()),
+        force_cpu_readback_(EnvFlagEnabled("FARLINK_D3D11_CPU_READBACK")) {}
   ~Impl() {
     worker_.Call([this] {
-      Reset();
+      std::lock_guard<std::mutex> lock(native_hevc_mutex_);
+      ResetLocked();
       fallback_.reset();
     });
   }
 
   void Reset() {
+    std::lock_guard<std::mutex> lock(native_hevc_mutex_);
+    ResetLocked();
+  }
+
+  void ResetLocked() {
+    native_hevc_ready_.store(false, std::memory_order_release);
+    using_native_hevc_ = false;
+    native_hevc_.Reset();
     wmf::ShutdownTransform(decoder_);
     staging_.Reset();
     staging_width_ = staging_height_ = 0;
+    ResetVideoProcessor();
+    ResetNv12Pool();
+    vp_disabled_ = false;
+    nv12_direct_disabled_ = false;
     reusable_output_sample_.Reset();
     output_stream_info_ = {};
     has_output_stream_info_ = false;
@@ -167,6 +441,7 @@ class D3D11VideoDecoder::Impl {
         return MF_E_INVALIDMEDIATYPE;
       staging_.Reset();
       staging_width_ = staging_height_ = 0;
+      ResetNv12Pool();
       reusable_output_sample_.Reset();
       output_stream_info_ = {};
       has_output_stream_info_ =
@@ -176,12 +451,25 @@ class D3D11VideoDecoder::Impl {
   }
 
   HRESULT Initialize() {
-    Reset();
+    std::lock_guard<std::mutex> lock(native_hevc_mutex_);
+    ResetLocked();
     if (FAILED(worker_.Status())) return worker_.Status();
     const GUID& profile = hevc_ ? D3D11_DECODER_PROFILE_HEVC_VLD_MAIN
                                 : D3D11_DECODER_PROFILE_H264_VLD_NOFGT;
     HRESULT hr = CreateVideoDevice(profile, device_, context_);
     if (FAILED(hr)) return hr;
+    if (hevc_ && !native_hevc_disabled_ &&
+        !EnvFlagDisabled("MINIRTC_D3D11_NATIVE_HEVC")) {
+      hr = native_hevc_.Init(device_.Get(), context_.Get());
+      if (SUCCEEDED(hr)) {
+        using_native_hevc_ = true;
+        native_hevc_ready_.store(true, std::memory_order_release);
+        return S_OK;
+      }
+      LOG_WARN(
+          "Native D3D11VA HEVC init failed (0x{:08x}); trying WMF HEVC MFT",
+          static_cast<uint32_t>(hr));
+    }
     UINT token = 0;
     hr = MFCreateDXGIDeviceManager(&token, &manager_);
     if (FAILED(hr)) return hr;
@@ -227,6 +515,7 @@ class D3D11VideoDecoder::Impl {
     if (FAILED(hr)) return hr;
     if (!MFGetAttributeUINT32(attributes.Get(), MF_SA_D3D11_AWARE, FALSE))
       return MF_E_UNSUPPORTED_D3D_TYPE;
+    attributes->SetUINT32(MF_LOW_LATENCY, TRUE);
     attributes->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE);
     hr = decoder_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
                                   reinterpret_cast<ULONG_PTR>(manager_.Get()));
@@ -254,6 +543,205 @@ class D3D11VideoDecoder::Impl {
     return decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
   }
 
+  void EnsureOutputGeometry(UINT w, UINT h, UINT crop_x, UINT crop_y,
+                            SdrColor color) {
+    if (w != width_ || h != height_) {
+      staging_.Reset();
+      staging_width_ = staging_height_ = 0;
+      ResetNv12Pool();
+      ResetVideoProcessor();
+    }
+    width_ = w;
+    height_ = h;
+    crop_x_ = crop_x;
+    crop_y_ = crop_y;
+    color_ = color;
+  }
+
+  HRESULT EmitDecodedTexture(ID3D11Texture2D* texture, UINT subresource,
+                             int64_t captured_us, int64_t received_us,
+                             int64_t decode_start_us, FrameOutput& output) {
+    if (!texture) return E_INVALIDARG;
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    if (desc.Format != DXGI_FORMAT_NV12 || width_ > desc.Width ||
+        height_ > desc.Height || crop_x_ > desc.Width - width_ ||
+        crop_y_ > desc.Height - height_)
+      return MF_E_INVALIDMEDIATYPE;
+    size_t size = 0;
+    if (!GetNv12FrameSize(width_, height_, &size)) {
+      return MF_E_INVALIDMEDIATYPE;
+    }
+    HRESULT hr = S_OK;
+    bool copied_gpu = false;
+    if (native_output_ && !force_cpu_readback_ && !nv12_direct_disabled_ &&
+        D3D11VideoDecoder::PreferDirectNv12Output()) {
+      D3D11Nv12TextureFrame* slot = AcquireNv12Slot(width_, height_);
+      if (slot) {
+        const bool exact_size =
+            crop_x_ == 0 && crop_y_ == 0 && width_ == desc.Width &&
+            height_ == desc.Height;
+        if (exact_size) {
+          context_->CopySubresourceRegion(slot->Texture(), 0, 0, 0, 0,
+                                          texture, subresource, nullptr);
+        } else {
+          D3D11_BOX src_box{};
+          src_box.left = crop_x_;
+          src_box.top = crop_y_;
+          src_box.front = 0;
+          src_box.right = crop_x_ + width_;
+          src_box.bottom = crop_y_ + height_;
+          src_box.back = 1;
+          context_->CopySubresourceRegion(slot->Texture(), 0, 0, 0, 0,
+                                          texture, subresource, &src_box);
+        }
+        if (using_native_hevc_) {
+          context_->Flush();
+        }
+        slot->SetColor(color_);
+        output.native = NativeVideoFrameRef(slot->Descriptor());
+        slot->Release();
+        output.frame.SetSize(size);
+        copied_gpu = true;
+      } else {
+        nv12_direct_disabled_ = true;
+      }
+    }
+    if (!copied_gpu && native_output_ && !force_cpu_readback_ &&
+        EnsureVideoProcessor(desc.Width, desc.Height)) {
+      D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_view_desc{};
+      input_view_desc.FourCC = 0;
+      input_view_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+      input_view_desc.Texture2D.MipSlice = 0;
+      input_view_desc.Texture2D.ArraySlice = subresource;
+      ComPtr<ID3D11VideoProcessorInputView> input_view;
+      hr = video_device_->CreateVideoProcessorInputView(
+          texture, video_enumerator_.Get(), &input_view_desc,
+          &input_view);
+      D3D11BgraFrame* slot =
+          SUCCEEDED(hr) ? AcquireBgraSlot(width_, height_) : nullptr;
+      if (SUCCEEDED(hr) && slot) {
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = input_view.Get();
+        hr = video_context_->VideoProcessorBlt(
+            video_processor_.Get(), vp_output_view_.Get(), 0, 1, &stream);
+        if (SUCCEEDED(hr)) {
+          context_->CopyResource(slot->Texture(), vp_output_texture_.Get());
+          context_->Flush();
+          output.native = NativeVideoFrameRef(slot->Descriptor());
+          slot->Release();
+          output.frame.SetSize(size);
+          copied_gpu = true;
+        } else {
+          slot->Release();
+        }
+      } else if (slot) {
+        slot->Release();
+      }
+      if (!copied_gpu) {
+        LOG_WARN("D3D11VA GPU VideoProcessorBlt failed (0x{:08x}); falling back to CPU staging readback",
+                 static_cast<uint32_t>(hr));
+        ResetVideoProcessor();
+        vp_disabled_ = true;
+      }
+    }
+    if (!copied_gpu) {
+      if (!staging_ || staging_width_ != desc.Width ||
+          staging_height_ != desc.Height) {
+        staging_.Reset();
+        staging_width_ = staging_height_ = 0;
+        D3D11_TEXTURE2D_DESC staged = desc;
+        staged.MipLevels = staged.ArraySize = 1;
+        staged.Usage = D3D11_USAGE_STAGING;
+        staged.BindFlags = staged.MiscFlags = 0;
+        staged.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        hr = device_->CreateTexture2D(&staged, nullptr, &staging_);
+        if (FAILED(hr)) return hr;
+        staging_width_ = desc.Width;
+        staging_height_ = desc.Height;
+      }
+      context_->CopySubresourceRegion(staging_.Get(), 0, 0, 0, 0, texture,
+                                      subresource, nullptr);
+      D3D11_MAPPED_SUBRESOURCE mapped{};
+      hr = context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+      if (FAILED(hr)) return hr;
+      if (mapped.RowPitch < crop_x_ + width_) {
+        context_->Unmap(staging_.Get(), 0);
+        return MF_E_BUFFERTOOSMALL;
+      }
+      uint8_t* destination = nullptr;
+      if (native_output_) {
+        auto* native = pool_->Acquire(width_, height_);
+        if (!native) {
+          context_->Unmap(staging_.Get(), 0);
+          return E_OUTOFMEMORY;
+        }
+        output.native = NativeVideoFrameRef(native->Descriptor());
+        destination = native->YPlane();
+        native->Release();
+        // Size publishes once below, after the copy and Unmap complete.
+      } else {
+        output.frame = DecodedFrame(size, width_, height_);
+        destination = output.frame.MutableBuffer();
+      }
+      const auto* source = static_cast<const uint8_t*>(mapped.pData);
+      const size_t pitch = mapped.RowPitch;
+      const size_t pixels = static_cast<size_t>(width_) * height_;
+      if (crop_x_ == 0 && pitch == width_) {
+        std::memcpy(destination, source + static_cast<size_t>(crop_y_) * pitch,
+                    pixels);
+        std::memcpy(
+            destination + pixels,
+            source + (static_cast<size_t>(desc.Height) + crop_y_ / 2) * pitch,
+            pixels / 2);
+      } else {
+        libyuv::NV12Copy(
+            source + static_cast<size_t>(crop_y_) * pitch + crop_x_,
+            static_cast<int>(pitch),
+            source +
+                (static_cast<size_t>(desc.Height) + crop_y_ / 2) * pitch +
+                crop_x_,
+            static_cast<int>(pitch), destination, static_cast<int>(width_),
+            destination + pixels, static_cast<int>(width_),
+            static_cast<int>(width_), static_cast<int>(height_));
+      }
+      context_->Unmap(staging_.Get(), 0);
+      // Publish the logical size exactly once, only after the full copy has
+      // completed and the staging texture is unmapped. The capacity constructor
+      // leaves Size() at zero; sealing before completion could expose partial
+      // pixels, and sealing never would discard every frame.
+      output.frame.SetSize(size);
+      color_.Normalize(destination, width_, height_);
+    }
+    output.frame.SetWidth(width_);
+    output.frame.SetHeight(height_);
+    output.frame.SetDecodedWidth(width_);
+    output.frame.SetDecodedHeight(height_);
+    output.frame.SetCapturedTimestamp(captured_us);
+    output.frame.SetReceivedTimestamp(received_us);
+    output.frame.SetDecodeStartTimestamp(decode_start_us);
+    output.frame.SetDecodedTimestamp(clock_->CurrentTime());
+    return S_OK;
+  }
+
+  HRESULT DecodeNativeHevcLocked(const ReceivedFrame& frame,
+                                 FrameOutput& output, bool& produced) {
+    produced = false;
+    NativeD3D11HevcDecoder::DecodedSurface surf{};
+    const HRESULT hr =
+        native_hevc_.Decode(frame.Buffer(), frame.Size(), surf);
+    if (hr == S_FALSE) return S_OK;
+    if (FAILED(hr)) return hr;
+    EnsureOutputGeometry(surf.width, surf.height, surf.crop_x, surf.crop_y,
+                         surf.color);
+    const HRESULT emit_hr = EmitDecodedTexture(
+        surf.texture, surf.subresource, frame.CapturedTimestamp(),
+        frame.ReceivedTimestamp(), frame.DecodeStartTimestamp(), output);
+    if (SUCCEEDED(emit_hr)) produced = true;
+    return emit_hr;
+  }
+
   HRESULT CopyFrame(IMFSample* sample, FrameOutput& output) {
     ComPtr<IMFMediaBuffer> buffer;
     HRESULT hr = sample->GetBufferByIndex(0, &buffer);
@@ -268,80 +756,6 @@ class D3D11VideoDecoder::Impl {
     UINT subresource = 0;
     hr = dxgi->GetSubresourceIndex(&subresource);
     if (FAILED(hr)) return hr;
-    D3D11_TEXTURE2D_DESC desc{};
-    texture->GetDesc(&desc);
-    if (desc.Format != DXGI_FORMAT_NV12 || width_ > desc.Width ||
-        height_ > desc.Height || crop_x_ > desc.Width - width_ ||
-        crop_y_ > desc.Height - height_)
-      return MF_E_INVALIDMEDIATYPE;
-    if (!staging_ || staging_width_ != desc.Width ||
-        staging_height_ != desc.Height) {
-      staging_.Reset();
-      staging_width_ = staging_height_ = 0;
-      D3D11_TEXTURE2D_DESC staged = desc;
-      staged.MipLevels = staged.ArraySize = 1;
-      staged.Usage = D3D11_USAGE_STAGING;
-      staged.BindFlags = staged.MiscFlags = 0;
-      staged.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-      hr = device_->CreateTexture2D(&staged, nullptr, &staging_);
-      if (FAILED(hr)) return hr;
-      staging_width_ = desc.Width;
-      staging_height_ = desc.Height;
-    }
-    context_->CopySubresourceRegion(staging_.Get(), 0, 0, 0, 0, texture.Get(),
-                                    subresource, nullptr);
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    hr = context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
-    if (FAILED(hr)) return hr;
-    if (mapped.RowPitch < crop_x_ + width_) {
-      context_->Unmap(staging_.Get(), 0);
-      return MF_E_BUFFERTOOSMALL;
-    }
-    size_t size = 0;
-    GetNv12FrameSize(width_, height_, &size);
-    uint8_t* destination = nullptr;
-    if (native_output_) {
-      auto* native = pool_->Acquire(width_, height_);
-      if (!native) {
-        context_->Unmap(staging_.Get(), 0);
-        return E_OUTOFMEMORY;
-      }
-      output.native = NativeVideoFrameRef(native->Descriptor());
-      destination = native->YPlane();
-      native->Release();
-      // Size publishes once below, after the copy and Unmap complete.
-    } else {
-      output.frame = DecodedFrame(size, width_, height_);
-      destination = output.frame.MutableBuffer();
-    }
-    const auto* source = static_cast<const uint8_t*>(mapped.pData);
-    const size_t pitch = mapped.RowPitch;
-    const size_t pixels = static_cast<size_t>(width_) * height_;
-    if (crop_x_ == 0 && pitch == width_) {
-      std::memcpy(destination, source + static_cast<size_t>(crop_y_) * pitch,
-                  pixels);
-      std::memcpy(
-          destination + pixels,
-          source + (static_cast<size_t>(desc.Height) + crop_y_ / 2) * pitch,
-          pixels / 2);
-    } else {
-      libyuv::NV12Copy(
-          source + static_cast<size_t>(crop_y_) * pitch + crop_x_,
-          static_cast<int>(pitch),
-          source +
-              (static_cast<size_t>(desc.Height) + crop_y_ / 2) * pitch +
-              crop_x_,
-          static_cast<int>(pitch), destination, static_cast<int>(width_),
-          destination + pixels, static_cast<int>(width_),
-          static_cast<int>(width_), static_cast<int>(height_));
-    }
-    context_->Unmap(staging_.Get(), 0);
-    // Publish the logical size exactly once, only after the full copy has
-    // completed and the staging texture is unmapped. The capacity constructor
-    // leaves Size() at zero; sealing before completion could expose partial
-    // pixels, and sealing never would discard every frame.
-    output.frame.SetSize(size);
-    color_.Normalize(destination, width_, height_);
     LONGLONG time = 0;
     hr = sample->GetSampleTime(&time);
     if (FAILED(hr)) return hr;
@@ -360,15 +774,8 @@ class D3D11VideoDecoder::Impl {
       timestamps_[i - 1] = timestamps_[i];
     }
     --timestamp_count_;
-    output.frame.SetWidth(width_);
-    output.frame.SetHeight(height_);
-    output.frame.SetDecodedWidth(width_);
-    output.frame.SetDecodedHeight(height_);
-    output.frame.SetCapturedTimestamp(captured_us);
-    output.frame.SetReceivedTimestamp(received_us);
-    output.frame.SetDecodeStartTimestamp(decode_start_us);
-    output.frame.SetDecodedTimestamp(clock_->CurrentTime());
-    return S_OK;
+    return EmitDecodedTexture(texture.Get(), subresource, captured_us,
+                              received_us, decode_start_us, output);
   }
 
   HRESULT AcquireInputSample(const uint8_t* data, size_t size, LONGLONG time,
@@ -481,6 +888,203 @@ class D3D11VideoDecoder::Impl {
     return -1;
   }
 
+  int FallbackNativeHevcToWmf(const ReceivedFrame& frame, FrameOutputs& output) {
+    native_hevc_disabled_ = true;
+    const HRESULT init_hr = Initialize();
+    if (FAILED(init_hr)) {
+      LOG_WARN("WMF HEVC MFT fallback initialization failed (0x{:08x})",
+               static_cast<uint32_t>(init_hr));
+      // Preserve native HEVC retry on machines without the Store HEVC MFT.
+      native_hevc_disabled_ = false;
+      Reset();
+      return -1;
+    }
+    if (!HasKeySlice(frame, true)) return -1;
+    const HRESULT dec_hr = DecodeHardware(frame, output);
+    if (SUCCEEDED(dec_hr)) return 0;
+    LOG_WARN("WMF HEVC MFT fallback decoding failed (0x{:08x})",
+             static_cast<uint32_t>(dec_hr));
+    Reset();
+    return -1;
+  }
+
+  void ResetVideoProcessor() {
+    for (auto* slot : bgra_pool_) {
+      slot->Release();
+    }
+    bgra_pool_.clear();
+    bgra_pool_cursor_ = 0;
+    vp_output_view_.Reset();
+    vp_output_texture_.Reset();
+    video_processor_.Reset();
+    video_enumerator_.Reset();
+    video_context_.Reset();
+    video_device_.Reset();
+    vp_src_w_ = vp_src_h_ = vp_dst_w_ = vp_dst_h_ = 0;
+    vp_crop_x_ = vp_crop_y_ = 0;
+    vp_color_ = {};
+  }
+
+  void ResetNv12Pool() {
+    for (auto* slot : nv12_pool_) {
+      slot->Release();
+    }
+    nv12_pool_.clear();
+    nv12_pool_cursor_ = 0;
+  }
+
+  D3D11Nv12TextureFrame* AcquireNv12Slot(UINT width, UINT height) {
+    constexpr size_t kMinRoundRobinSlots = 4;
+    if (nv12_pool_.size() >= kMinRoundRobinSlots) {
+      const size_t n = nv12_pool_.size();
+      for (size_t offset = 0; offset < n; ++offset) {
+        const size_t idx = (nv12_pool_cursor_ + offset) % n;
+        if (nv12_pool_[idx]->IsFree() && nv12_pool_[idx]->Width() == width &&
+            nv12_pool_[idx]->Height() == height) {
+          nv12_pool_cursor_ = (idx + 1) % n;
+          nv12_pool_[idx]->Retain();
+          return nv12_pool_[idx];
+        }
+      }
+    }
+    auto* created =
+        D3D11Nv12TextureFrame::Create(device_.Get(), context_.Get(), width, height);
+    if (!created) return nullptr;
+    if (nv12_pool_.size() < kD3D11BgraPoolSize) {
+      nv12_pool_.push_back(created);
+      nv12_pool_cursor_ = 0;
+      created->Retain();
+    }
+    return created;
+  }
+
+  void ApplyVideoProcessorState() {
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE yuv{};
+    yuv.Nominal_Range = color_.full_range
+                            ? D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
+                            : D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+    yuv.YCbCr_Matrix = color_.bt709 ? 1 : 0;
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE rgb{};
+    rgb.RGB_Range = 0;
+    rgb.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+    video_context_->VideoProcessorSetStreamColorSpace(video_processor_.Get(), 0,
+                                                      &yuv);
+    video_context_->VideoProcessorSetOutputColorSpace(video_processor_.Get(),
+                                                      &rgb);
+    video_context_->VideoProcessorSetStreamFrameFormat(
+        video_processor_.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+    const RECT src{static_cast<LONG>(crop_x_), static_cast<LONG>(crop_y_),
+                   static_cast<LONG>(crop_x_ + width_),
+                   static_cast<LONG>(crop_y_ + height_)};
+    const RECT dst{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
+    video_context_->VideoProcessorSetStreamSourceRect(video_processor_.Get(), 0,
+                                                      TRUE, &src);
+    video_context_->VideoProcessorSetStreamDestRect(video_processor_.Get(), 0,
+                                                    TRUE, &dst);
+    video_context_->VideoProcessorSetOutputTargetRect(video_processor_.Get(),
+                                                      TRUE, &dst);
+    video_context_->VideoProcessorSetStreamAutoProcessingMode(
+        video_processor_.Get(), 0, FALSE);
+    vp_crop_x_ = crop_x_;
+    vp_crop_y_ = crop_y_;
+    vp_color_ = color_;
+  }
+
+  bool EnsureVideoProcessor(UINT src_w, UINT src_h) {
+    if (vp_disabled_ || !device_ || !context_ || !width_ || !height_) {
+      return false;
+    }
+    if (video_processor_ && vp_src_w_ == src_w && vp_src_h_ == src_h &&
+        vp_dst_w_ == width_ && vp_dst_h_ == height_) {
+      if (vp_crop_x_ != crop_x_ || vp_crop_y_ != crop_y_ ||
+          vp_color_.full_range != color_.full_range ||
+          vp_color_.bt709 != color_.bt709) {
+        ApplyVideoProcessorState();
+      }
+      return true;
+    }
+    ResetVideoProcessor();
+    if (FAILED(device_.As(&video_device_)) ||
+        FAILED(context_.As(&video_context_))) {
+      vp_disabled_ = true;
+      return false;
+    }
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
+    content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    content.InputWidth = src_w;
+    content.InputHeight = src_h;
+    content.OutputWidth = width_;
+    content.OutputHeight = height_;
+    content.InputFrameRate = content.OutputFrameRate = {60, 1};
+    content.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+    UINT input_support = 0;
+    UINT output_support = 0;
+    if (FAILED(video_device_->CreateVideoProcessorEnumerator(
+            &content, &video_enumerator_)) ||
+        FAILED(video_enumerator_->CheckVideoProcessorFormat(
+            DXGI_FORMAT_NV12, &input_support)) ||
+        !(input_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT) ||
+        FAILED(video_enumerator_->CheckVideoProcessorFormat(
+            DXGI_FORMAT_B8G8R8A8_UNORM, &output_support)) ||
+        !(output_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT) ||
+        FAILED(video_device_->CreateVideoProcessor(video_enumerator_.Get(), 0,
+                                                   &video_processor_))) {
+      ResetVideoProcessor();
+      vp_disabled_ = true;
+      return false;
+    }
+    D3D11_TEXTURE2D_DESC out_desc{};
+    out_desc.Width = width_;
+    out_desc.Height = height_;
+    out_desc.MipLevels = 1;
+    out_desc.ArraySize = 1;
+    out_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    out_desc.SampleDesc.Count = 1;
+    out_desc.Usage = D3D11_USAGE_DEFAULT;
+    out_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC view_desc{};
+    view_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    if (FAILED(device_->CreateTexture2D(&out_desc, nullptr,
+                                        &vp_output_texture_)) ||
+        FAILED(video_device_->CreateVideoProcessorOutputView(
+            vp_output_texture_.Get(), video_enumerator_.Get(), &view_desc,
+            &vp_output_view_))) {
+      ResetVideoProcessor();
+      vp_disabled_ = true;
+      return false;
+    }
+    vp_src_w_ = src_w;
+    vp_src_h_ = src_h;
+    vp_dst_w_ = width_;
+    vp_dst_h_ = height_;
+    ApplyVideoProcessorState();
+    return true;
+  }
+
+  D3D11BgraFrame* AcquireBgraSlot(UINT width, UINT height) {
+    constexpr size_t kMinRoundRobinSlots = 4;
+    if (bgra_pool_.size() >= kMinRoundRobinSlots) {
+      const size_t n = bgra_pool_.size();
+      for (size_t offset = 0; offset < n; ++offset) {
+        const size_t idx = (bgra_pool_cursor_ + offset) % n;
+        if (bgra_pool_[idx]->IsFree()) {
+          bgra_pool_cursor_ = (idx + 1) % n;
+          bgra_pool_[idx]->Retain();
+          return bgra_pool_[idx];
+        }
+      }
+    }
+    auto* created =
+        D3D11BgraFrame::Create(device_.Get(), context_.Get(), width, height);
+    if (!created) return nullptr;
+    if (bgra_pool_.size() < kD3D11BgraPoolSize) {
+      bgra_pool_.push_back(created);
+      bgra_pool_cursor_ = 0;
+      created->Retain();
+    }
+    return created;
+  }
+
   struct PooledInputSample {
     ComPtr<IMFSample> sample;
     ComPtr<IMFMediaBuffer> buffer;
@@ -503,9 +1107,30 @@ class D3D11VideoDecoder::Impl {
   ComPtr<ID3D11DeviceContext> context_;
   ComPtr<IMFDXGIDeviceManager> manager_;
   ComPtr<IMFTransform> decoder_;
+  NativeD3D11HevcDecoder native_hevc_;
+  bool using_native_hevc_ = false;
+  bool native_hevc_disabled_ = false;
+  std::atomic<bool> native_hevc_ready_{false};
+  mutable std::mutex native_hevc_mutex_;
   ComPtr<ID3D11Texture2D> staging_;
   UINT staging_width_ = 0;
   UINT staging_height_ = 0;
+  const bool force_cpu_readback_ = false;
+  bool vp_disabled_ = false;
+  ComPtr<ID3D11VideoDevice> video_device_;
+  ComPtr<ID3D11VideoContext> video_context_;
+  ComPtr<ID3D11VideoProcessorEnumerator> video_enumerator_;
+  ComPtr<ID3D11VideoProcessor> video_processor_;
+  std::vector<D3D11BgraFrame*> bgra_pool_;
+  ComPtr<ID3D11Texture2D> vp_output_texture_;
+  ComPtr<ID3D11VideoProcessorOutputView> vp_output_view_;
+  size_t bgra_pool_cursor_ = 0;
+  bool nv12_direct_disabled_ = false;
+  std::vector<D3D11Nv12TextureFrame*> nv12_pool_;
+  size_t nv12_pool_cursor_ = 0;
+  UINT vp_src_w_ = 0, vp_src_h_ = 0, vp_dst_w_ = 0, vp_dst_h_ = 0;
+  UINT vp_crop_x_ = 0, vp_crop_y_ = 0;
+  SdrColor vp_color_{};
   MFT_OUTPUT_STREAM_INFO output_stream_info_{};
   bool has_output_stream_info_ = false;
   ComPtr<IMFSample> reusable_output_sample_;
@@ -528,6 +1153,16 @@ D3D11VideoDecoder::~D3D11VideoDecoder() = default;
 bool D3D11VideoDecoder::IsSupported(VideoCodecType codec) {
   if (codec != VideoCodecType::H264 && codec != VideoCodecType::H265)
     return false;
+  if (codec == VideoCodecType::H265 &&
+      !EnvFlagDisabled("MINIRTC_D3D11_NATIVE_HEVC")) {
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    if (SUCCEEDED(CreateVideoDevice(D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, dev,
+                                    ctx)) &&
+        NativeD3D11HevcDecoder::IsDeviceSupported(dev.Get())) {
+      return true;
+    }
+  }
   Impl probe(std::make_shared<SystemClock>(), false, codec);
   return probe.worker_.Call([&] { return SUCCEEDED(probe.Initialize()); });
 }
@@ -535,6 +1170,7 @@ bool D3D11VideoDecoder::IsSupported(VideoCodecType codec) {
 int D3D11VideoDecoder::Init() {
   return impl_->worker_.Call([&] {
     impl_->fallback_.reset();
+    impl_->native_hevc_disabled_ = false;
     const HRESULT hr = impl_->Initialize();
     if (SUCCEEDED(hr)) {
       impl_->initialized_ = true;
@@ -553,19 +1189,157 @@ int D3D11VideoDecoder::Init() {
   });
 }
 
+bool D3D11VideoDecoder::CanDecodeInline(const ReceivedFrame& frame) const {
+  if (!impl_->native_hevc_ready_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  if (!frame.Buffer() || !frame.Size()) return false;
+  std::unique_lock<std::mutex> lock(impl_->native_hevc_mutex_,
+                                    std::try_to_lock);
+  if (!lock.owns_lock() || !impl_->initialized_ || !impl_->using_native_hevc_) {
+    return false;
+  }
+  return !impl_->native_hevc_.NeedsRebuild(frame.Buffer(), frame.Size());
+}
+
+std::optional<int> D3D11VideoDecoder::TryDecodeInline(
+    const ReceivedFrame& frame,
+    std::function<void(const DecodedFrame*)>& callback) {
+  if (!impl_->native_hevc_ready_.load(std::memory_order_acquire)) {
+    return std::nullopt;
+  }
+  if (!frame.Buffer() || !frame.Size() ||
+      frame.Size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    return -1;
+  }
+  FrameOutput output;
+  bool produced = false;
+  HRESULT hr = S_OK;
+  bool was_synced = false;
+  {
+    std::unique_lock<std::mutex> lock(impl_->native_hevc_mutex_,
+                                      std::try_to_lock);
+    if (!lock.owns_lock() || !impl_->initialized_ ||
+        !impl_->using_native_hevc_) {
+      return std::nullopt;
+    }
+    if (impl_->native_hevc_.NeedsRebuild(frame.Buffer(), frame.Size())) {
+      return std::nullopt;
+    }
+    was_synced = impl_->native_hevc_.HasSynced();
+    hr = impl_->DecodeNativeHevcLocked(frame, output, produced);
+  }
+  if (FAILED(hr)) {
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+        hr == E_NOINTERFACE || !was_synced) {
+      impl_->native_hevc_ready_.store(false, std::memory_order_release);
+      return std::nullopt;
+    }
+    LOG_WARN("Native D3D11VA HEVC inline decode failed (0x{:08x})",
+             static_cast<uint32_t>(hr));
+    return -1;
+  }
+  if (produced) {
+    output.frame.SetNativeFrame(output.native.Get());
+    if (callback) callback(&output.frame);
+  }
+  return 0;
+}
+
 int D3D11VideoDecoder::Decode(
     std::unique_ptr<ReceivedFrame> frame,
     std::function<void(const DecodedFrame*)> callback) {
   if (!frame || !frame->Buffer() || !frame->Size() ||
       frame->Size() > static_cast<size_t>(std::numeric_limits<int>::max()))
     return -1;
+  if (impl_->native_hevc_ready_.load(std::memory_order_acquire)) {
+    FrameOutput output;
+    bool produced = false;
+    HRESULT hr = S_OK;
+    bool handled = false;
+    bool was_synced = false;
+    {
+      std::lock_guard<std::mutex> lock(impl_->native_hevc_mutex_);
+      if (impl_->initialized_ && impl_->using_native_hevc_) {
+        handled = true;
+        was_synced = impl_->native_hevc_.HasSynced();
+        hr = impl_->DecodeNativeHevcLocked(*frame, output, produced);
+      }
+    }
+    if (handled) {
+      if (SUCCEEDED(hr)) {
+        if (produced) {
+          output.frame.SetNativeFrame(output.native.Get());
+          if (callback) callback(&output.frame);
+        }
+        return 0;
+      }
+      if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        LOG_WARN("Native D3D11VA HEVC device lost (0x{:08x}); resetting",
+                 static_cast<uint32_t>(hr));
+        impl_->worker_.Call([&] { impl_->Reset(); });
+        return -1;
+      }
+      if (hr == E_NOINTERFACE || (!was_synced && HasKeySlice(*frame, true))) {
+        LOG_WARN("Native D3D11VA HEVC unsupported for stream (0x{:08x}); "
+                 "falling back to WMF HEVC MFT",
+                 static_cast<uint32_t>(hr));
+        FrameOutputs fallback_output;
+        const int fb_res = impl_->worker_.Call(
+            [&] { return impl_->FallbackNativeHevcToWmf(*frame, fallback_output); });
+        if (fallback_output.has_first) {
+          fallback_output.first.frame.SetNativeFrame(
+              fallback_output.first.native.Get());
+          if (callback) callback(&fallback_output.first.frame);
+          for (auto& decoded : fallback_output.extra) {
+            decoded.frame.SetNativeFrame(decoded.native.Get());
+            if (callback) callback(&decoded.frame);
+          }
+        }
+        return fb_res;
+      }
+      LOG_WARN("Native D3D11VA HEVC decoding failed (0x{:08x})",
+               static_cast<uint32_t>(hr));
+      return -1;
+    }
+  }
   FrameOutputs output;
   const int result = impl_->worker_.Call([&] {
     if (!impl_->initialized_) return -1;
     if (!impl_->fallback_) {
-      if (impl_->hevc_ && !impl_->decoder_ &&
+      if (impl_->hevc_ && !impl_->decoder_ && !impl_->using_native_hevc_ &&
           (!HasKeySlice(*frame, true) || FAILED(impl_->Initialize())))
         return -1;
+      if (impl_->using_native_hevc_) {
+        FrameOutput item;
+        bool produced = false;
+        HRESULT hr = S_OK;
+        bool was_synced = false;
+        {
+          std::lock_guard<std::mutex> lock(impl_->native_hevc_mutex_);
+          was_synced = impl_->native_hevc_.HasSynced();
+          hr = impl_->DecodeNativeHevcLocked(*frame, item, produced);
+        }
+        if (SUCCEEDED(hr)) {
+          if (produced) output.Push(std::move(item));
+          return 0;
+        }
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+          LOG_WARN("Native D3D11VA HEVC device lost (0x{:08x}); resetting",
+                   static_cast<uint32_t>(hr));
+          impl_->Reset();
+          return -1;
+        }
+        if (hr == E_NOINTERFACE || (!was_synced && HasKeySlice(*frame, true))) {
+          LOG_WARN("Native D3D11VA HEVC unsupported for stream (0x{:08x}); "
+                   "falling back to WMF HEVC MFT",
+                   static_cast<uint32_t>(hr));
+          return impl_->FallbackNativeHevcToWmf(*frame, output);
+        }
+        LOG_WARN("Native D3D11VA HEVC decoding failed (0x{:08x})",
+                 static_cast<uint32_t>(hr));
+        return -1;
+      }
       const HRESULT hr = impl_->DecodeHardware(*frame, output);
       if (SUCCEEDED(hr)) return 0;
       if (impl_->hevc_) {
@@ -602,9 +1376,21 @@ int D3D11VideoDecoder::Decode(
 }
 
 std::string D3D11VideoDecoder::GetDecoderName() const {
+  if (impl_->native_hevc_ready_.load(std::memory_order_acquire)) {
+    return "D3D11VA-Native (H.265)";
+  }
   return impl_->worker_.Call([&]() -> std::string {
     if (impl_->fallback_) return impl_->fallback_->GetDecoderName();
+    if (impl_->using_native_hevc_) return "D3D11VA-Native (H.265)";
     return impl_->hevc_ ? "D3D11VA (H.265)" : "D3D11VA (H.264)";
   });
+}
+
+void D3D11VideoDecoder::SetPreferDirectNv12Output(bool enabled) {
+  g_prefer_direct_nv12_output.store(enabled, std::memory_order_release);
+}
+
+bool D3D11VideoDecoder::PreferDirectNv12Output() {
+  return g_prefer_direct_nv12_output.load(std::memory_order_acquire);
 }
 }  // namespace minirtc
