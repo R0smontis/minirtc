@@ -297,6 +297,10 @@ class VideoPlayoutBuffer {
   struct QueuedFrame {
     bool is_keyframe = false;
     int64_t playout_time_ms = 0;
+    // Base jitter target still represented by this queued deadline. It is
+    // captured per frame because the estimator may change before a runtime
+    // cap is tightened.
+    int base_target_ms = 0;
     // Portion of playout_time_ms contributed by the extra recurring-gap
     // reserve at insertion. Disabling compensation subtracts exactly this
     // many milliseconds so the base jitter deadline is preserved.

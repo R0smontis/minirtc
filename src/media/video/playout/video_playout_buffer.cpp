@@ -123,21 +123,50 @@ void VideoPlayoutBuffer::SetGapCompensationEnabled(bool enabled) {
 
 void VideoPlayoutBuffer::SetMaxTargetDelayMs(int max_target_ms) {
   const int clamped = std::clamp(max_target_ms, 0, 250);
-  if (clamped == config_.max_target_ms) return;
+  const int old_max_target_ms = config_.max_target_ms;
+  if (clamped == old_max_target_ms) return;
+
   config_.max_target_ms = clamped;
   if (target_delay_ms_ > clamped) {
     target_delay_ms_ = clamped;
   }
-  if (gap_reserve_.delay_ms > clamped) {
-    const int reduction = gap_reserve_.delay_ms - clamped;
-    gap_reserve_.delay_ms = clamped;
+
+  // Deadlines already in the queue include the target at insertion time. On
+  // a tighter cap, remove each frame's historical base-target contribution;
+  // using the current global target would retime frames inserted before an
+  // estimator change incorrectly. Gap reserve is similarly removed only from
+  // the portion recorded on each frame. Relaxing the cap never restores a
+  // deadline that was already pulled in.
+  const int reserve_reduction =
+      gap_reserve_.delay_ms > clamped ? gap_reserve_.delay_ms - clamped : 0;
+  if (clamped < old_max_target_ms || reserve_reduction > 0) {
+    int64_t previous_deadline = 0;
+    bool have_previous = false;
     for (auto& entry : queue_) {
-      const int delta = std::min(entry.gap_extra_ms, reduction);
-      if (delta > 0) {
-        entry.playout_time_ms -= delta;
-        entry.gap_extra_ms -= delta;
+      const int base_reduction =
+          std::max(0, entry.base_target_ms - clamped);
+      if (base_reduction > 0) {
+        entry.playout_time_ms -= base_reduction;
+        entry.base_target_ms -= base_reduction;
       }
+      if (reserve_reduction > 0) {
+        const int delta = std::min(entry.gap_extra_ms, reserve_reduction);
+        if (delta > 0) {
+          entry.playout_time_ms -= delta;
+          entry.gap_extra_ms -= delta;
+        }
+      }
+      // Target/anchor changes can make deadlines non-monotonic. A tightened
+      // cap must never let a later decode frame overtake its predecessor.
+      if (have_previous && entry.playout_time_ms < previous_deadline) {
+        entry.playout_time_ms = previous_deadline;
+      }
+      previous_deadline = entry.playout_time_ms;
+      have_previous = true;
     }
+  }
+  if (reserve_reduction > 0) {
+    gap_reserve_.delay_ms = clamped;
   }
 }
 
@@ -376,6 +405,7 @@ void VideoPlayoutBuffer::Insert(uint32_t rtp_timestamp, bool is_keyframe,
   QueuedFrame entry;
   entry.is_keyframe = is_keyframe;
   entry.playout_time_ms = playout_time_ms;
+  entry.base_target_ms = target_delay_ms_;
   // The switch controls only the reserve ABOVE the base jitter target. Store
   // exactly how much of this deadline came from that extra so disabling can
   // remove it without touching the jitter-derived hold.

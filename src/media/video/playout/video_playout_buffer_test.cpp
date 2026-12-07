@@ -181,6 +181,54 @@ void TestEwmaJitterSmoothing() {
   CHECK(PumpAll(buf, 130) == 1);
   CHECK(buf.BufferedCount() == 0);
 }
+// Lowering the cap must retime frames that were queued under the old base
+// target. Relaxing the cap must not restore a deadline already pulled in.
+void TestTargetCapRetimesQueuedFrame() {
+  VideoPlayoutBuffer buf(EwmaConfig());
+  buf.SetSmoothedJitterMs(20.0);  // legacy target = 30 ms
+  buf.Insert(MsToRtp(0), true, 0, MakeFrame(), 0);
+  CHECK(PumpAll(buf, 0) == 0);
+  CHECK(buf.MsUntilNextPlayout(0) == 30);
+
+  buf.SetMaxTargetDelayMs(16);
+  CHECK(buf.TargetDelayMs() == 16);
+  CHECK(buf.MsUntilNextPlayout(0) == 16);
+  CHECK(PumpAll(buf, 15) == 0);
+  CHECK(PumpAll(buf, 16) == 1);
+
+  // A relay-cap restore changes future insertions only; it must not move this
+  // already-retimed deadline back out (repeat with a fresh queued frame).
+  buf.Insert(MsToRtp(16), true, 16, MakeFrame(), 16);
+  CHECK(PumpAll(buf, 16) == 0);
+  buf.SetMaxTargetDelayMs(120);
+  CHECK(buf.MsUntilNextPlayout(16) == 16);
+  CHECK(PumpAll(buf, 31) == 0);
+  CHECK(PumpAll(buf, 32) == 1);
+}
+
+// Runtime cap changes must use the base target held by each queued frame, not
+// the estimator's current target, which may have changed since insertion.
+void TestTargetCapUsesPerFrameBaseTarget() {
+  VideoPlayoutBuffer old_high_target(EwmaConfig());
+  old_high_target.SetSmoothedJitterMs(20.0);  // base target = 30 ms
+  old_high_target.Insert(MsToRtp(0), true, 100, MakeFrame(), 100);
+  CHECK(old_high_target.MsUntilNextPlayout(100) == 30);
+
+  old_high_target.SetSmoothedJitterMs(0.0);  // current target = 0 ms
+  old_high_target.SetMaxTargetDelayMs(16);
+  CHECK(old_high_target.MsUntilNextPlayout(100) == 16);
+  CHECK(PumpAll(old_high_target, 115) == 0);
+  CHECK(PumpAll(old_high_target, 116) == 1);
+
+  VideoPlayoutBuffer old_low_target(EwmaConfig());
+  old_low_target.SetSmoothedJitterMs(0.0);  // base target = 0 ms
+  old_low_target.Insert(MsToRtp(0), true, 100, MakeFrame(), 100);
+  CHECK(old_low_target.MsUntilNextPlayout(0) == 100);
+
+  old_low_target.SetSmoothedJitterMs(20.0);  // current target = 30 ms
+  old_low_target.SetMaxTargetDelayMs(16);
+  CHECK(old_low_target.MsUntilNextPlayout(0) == 100);
+}
 
 // A lower target must not submit a dependent frame before its queued parent.
 void TestTargetDecreasePreservesDecodeOrder() {
@@ -791,6 +839,8 @@ int main() {
   TestEwmaZeroJitterPassthrough();
   TestEwmaJitterSmoothing();
   TestTargetDecreasePreservesDecodeOrder();
+  TestTargetCapUsesPerFrameBaseTarget();
+  TestTargetCapRetimesQueuedFrame();
   TestBurstDeBursting();
   TestLateFrameImmediateRelease();
   TestPFrameChainPreservation();
