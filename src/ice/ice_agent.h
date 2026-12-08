@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "direct_ice_policy.h"
+#include "ice_address_policy.h"
 #include "dtls_handshake_timer.h"
 #include "glib.h"
 #include "ice_server_config.h"
@@ -192,6 +193,8 @@ class IceAgent {
   std::map<std::string, std::vector<NatMappingSample>> nat_samples_;
   std::mutex prediction_mutex_;
   RemotePortPredictor port_predictor_;
+  std::mutex remote_candidate_filter_mutex_;
+  RemoteIceCandidateFilter remote_candidate_filter_;
 
   // dtls
   SSL_CTX* ssl_ctx_ = nullptr;

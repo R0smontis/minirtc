@@ -1,0 +1,80 @@
+--- a/agent/conncheck.c
++++ b/agent/conncheck.c
+@@ -1030,6 +1030,7 @@
+           guint p_waiting = 0;
+           guint p_inprogress = 0;
+           guint p_host_host_valid = 0;
++          guint p_direct_udp_valid = 0;
+ 
+           /* we compute some component-wide counter values */
+           for (j = stream->conncheck_list; j ; j = j->next) {
+@@ -1052,6 +1053,12 @@
+                   p->local->type == NICE_CANDIDATE_TYPE_HOST &&
+                   p->remote->type == NICE_CANDIDATE_TYPE_HOST)
+                 p_host_host_valid++;
++              if (p->valid &&
++                  p->local->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++                  p->remote->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++                  p->local->type != NICE_CANDIDATE_TYPE_RELAYED &&
++                  p->remote->type != NICE_CANDIDATE_TYPE_RELAYED)
++                p_direct_udp_valid++;
+             }
+           }
+ 
+@@ -1194,6 +1201,11 @@
+             stopping_criterion = TRUE;
+             nice_debug ("Agent %p : stopping criterion: "
+                 "valid host-host pair", agent);
++          } else if (first_nomination && !agent->reliable &&
++              p_direct_udp_valid > 0) {
++            stopping_criterion = TRUE;
++            nice_debug ("Agent %p : stopping criterion: "
++                "valid direct UDP pair", agent);
+           } else if (first_nomination &&
+               p_valid >= NICE_MIN_NUMBER_OF_VALID_PAIRS) {
+             stopping_criterion = TRUE;
+@@ -2302,6 +2314,7 @@
+   READY_STATUS_WAIT_NOMINATION = 1,
+   READY_STATUS_WAIT_CHECKS,
+   READY_STATUS_RELAY_BACKGROUND,
++  READY_STATUS_DIRECT_BACKGROUND,
+   READY_STATUS_COMPLETE
+ } ReadyStatus;
+ 
+@@ -2328,7 +2341,7 @@
+     ReadyStatus status)
+ {
+   static const gchar *names[] = { "", "waiting-nomination", "waiting-checks",
+-    "relay-background", "ready" };
++    "relay-background", "direct-background", "ready" };
+   const gboolean ready = status >= READY_STATUS_RELAY_BACKGROUND;
+   const gint64 now = g_get_monotonic_time ();
+   guint candidates = 0, shown = 0, background_direct = 0;
+@@ -2452,15 +2465,23 @@
+      * checks must not delay first media either. Keep them running under the
+      * existing pacing/timers, just like the preserved direct checks.
+      * Never bypass nomination, consent, or reliable-transport readiness. */
+-    gboolean relay_ready = selected_nominated && !agent->reliable &&
++    const gboolean usable_selected = selected_nominated && !agent->reliable &&
+         component->have_local_consent &&
+-        component->selected_pair.remote_consent.have &&
++        component->selected_pair.remote_consent.have;
++    const gboolean relay_ready = usable_selected &&
+         priv_relay_upgrade_active (agent, component);
++    /* A validated, nominated direct datagram pair (e.g. srflx<->srflx) is
++     * already usable for media while unreachable higher-priority host checks
++     * finish timing out under existing pacing/timers. */
++    const gboolean direct_ready = usable_selected &&
++        !priv_selected_pair_is_relay (component);
+ 
+     priv_report_ready_status (agent, stream, component, valid, nominated,
+         pending, pending == 0 ? READY_STATUS_COMPLETE :
+-        relay_ready ? READY_STATUS_RELAY_BACKGROUND : READY_STATUS_WAIT_CHECKS);
+-    if (pending == 0 || relay_ready) {
++        relay_ready ? READY_STATUS_RELAY_BACKGROUND :
++        direct_ready ? READY_STATUS_DIRECT_BACKGROUND :
++        READY_STATUS_WAIT_CHECKS);
++    if (pending == 0 || relay_ready || direct_ready) {
+       /* Continue through the states to give client code a nice
+        * logical progression. See http://phabricator.freedesktop.org/D218 for
+        * discussion. */

@@ -22,29 +22,43 @@ namespace minirtc {
 
 namespace {
 
-void PreferUnscopedLocalAddresses(NiceAgent* agent) {
+IceLocalAddressSummary PreferUnscopedLocalAddresses(NiceAgent* agent) {
   // Signaled candidates do not identify the peer's local interface/zone.
   // Link-local pairs can pass initial checks but lose the reverse data or
-  // consent path on multi-interface hosts. Keep scoped IPv6 in direct_policy;
-  // ordinary signaling uses IPv4/global/ULA addresses when they are available.
+  // consent path on multi-interface hosts, and RFC 4941 temporary IPv6 privacy
+  // addresses in the same /64 multiply ICE check pairs without adding routing
+  // diversity. Keep scoped IPv6 in direct_policy; ordinary signaling excludes
+  // link-local (with fallback) and retains at most one local IPv6 per /64.
   GList* interfaces = nice_interfaces_get_local_ips(FALSE);
-  std::vector<NiceAddress> addresses;
-  size_t link_local_count = 0;
+  std::vector<std::string> raw_addresses;
   for (GList* item = interfaces; item; item = item->next) {
-    NiceAddress address{};
-    if (!nice_address_set_from_string(&address, static_cast<const char*>(item->data))) continue;
-    if (nice_address_ip_version(&address) == 6 && nice_address_is_linklocal(&address)) {
-      ++link_local_count;
-    } else {
-      addresses.push_back(address);
+    if (const auto* ip = static_cast<const char*>(item->data)) {
+      raw_addresses.emplace_back(ip);
     }
   }
   g_list_free_full(interfaces, g_free);
-  // Preserve the existing gather behavior on link-local-only networks.
-  if (!link_local_count || addresses.empty()) return;
-  for (auto& address : addresses) nice_agent_add_local_address(agent, &address);
-  LOG_INFO("ICE local address policy: excluded {} IPv6 link-local addresses; retained {} addresses",
-           link_local_count, addresses.size());
+
+  const auto filtered = FilterLocalIceAddresses(raw_addresses);
+  if ((filtered.excluded_link_local > 0 ||
+       filtered.excluded_duplicate_v6_prefix > 0 ||
+       filtered.excluded_benchmark_v4 > 0) &&
+      !filtered.retained.empty()) {
+    for (const auto& text : filtered.retained) {
+      NiceAddress address{};
+      if (nice_address_set_from_string(&address, text.c_str())) {
+        nice_agent_add_local_address(agent, &address);
+      }
+    }
+    LOG_INFO(
+        "ICE local address policy: excluded {} IPv6 link-local, {} duplicate "
+        "/64 IPv6, and {} RFC2544 addresses; retained {} addresses (ipv4={}, "
+        "global_v6={}, ula_sites={})",
+        filtered.excluded_link_local, filtered.excluded_duplicate_v6_prefix,
+        filtered.excluded_benchmark_v4, filtered.retained.size(),
+        filtered.summary.has_ipv4, filtered.summary.has_global_ipv6,
+        filtered.summary.ula_site_prefixes.size());
+  }
+  return filtered.summary;
 }
 
 // Enlarge UDP send/receive buffers (2 MiB) so low-RTT high-bitrate 4K desktop
@@ -357,7 +371,9 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
                    "direct-peer-address", direct_policy_.remote_address.c_str(),
                    nullptr);
     } else {
-      PreferUnscopedLocalAddresses(agent);
+      const auto local_summary = PreferUnscopedLocalAddresses(agent);
+      std::lock_guard<std::mutex> filter_lock(remote_candidate_filter_mutex_);
+      remote_candidate_filter_.Reset(local_summary);
     }
 
     // Allow room for multi-interface candidates and promoted punch sockets.
@@ -812,7 +828,22 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
       SupportsRelayUpgrade(remote_sdp), IsTurnForced(turn_mode_),
       use_reliable_ice_, local_punch, peer_punch,
       punch_remote_supported_.load(), punch_retry_supported_.load());
-  int ret = nice_agent_parse_remote_sdp(agent_, fingerprints->sdp.c_str());
+  std::string sdp_for_nice = fingerprints->sdp;
+  if (!direct_policy_.enabled()) {
+    size_t filtered_inline = 0;
+    {
+      std::lock_guard<std::mutex> filter_lock(remote_candidate_filter_mutex_);
+      sdp_for_nice = remote_candidate_filter_.FilterRemoteSdp(
+          fingerprints->sdp, &filtered_inline);
+    }
+    if (filtered_inline > 0) {
+      LOG_INFO(
+          "ICE remote candidate policy: skipped {} unroutable or duplicate "
+          "inline IPv6 SDP candidate(s)",
+          filtered_inline);
+    }
+  }
+  int ret = nice_agent_parse_remote_sdp(agent_, sdp_for_nice.c_str());
   if (ret >= 0) {
     if (punch_remote_ufrag_.empty()) punch_remote_ufrag_ = remote_ufrag;
     if (punch_remote_supported_) punch_negotiated_once_ = true;
@@ -844,6 +875,29 @@ int IceAgent::AddRemoteCandidate(const std::string& candidate_sdp) {
              candidate->component_id);
     nice_candidate_free(candidate);
     return -1;
+  }
+  if (!direct_policy_.enabled()) {
+    char address[NICE_ADDRESS_STRING_LEN] = {};
+    nice_address_to_string(&candidate->addr, address);
+    const char* transport_key =
+        nice_candidate_transport_to_string(candidate->transport);
+    const bool is_host = (candidate->type == NICE_CANDIDATE_TYPE_HOST);
+    bool accept = true;
+    {
+      std::lock_guard<std::mutex> filter_lock(remote_candidate_filter_mutex_);
+      accept = remote_candidate_filter_.ShouldAcceptAddress(
+          address, transport_key ? transport_key : "", is_host);
+    }
+    if (!accept) {
+      LOG_DEBUG(
+          "ICE remote candidate policy: skipped type={} transport={} "
+          "address={}:{}",
+          nice_candidate_type_to_string(candidate->type),
+          transport_key ? transport_key : "", address,
+          nice_address_get_port(&candidate->addr));
+      nice_candidate_free(candidate);
+      return 0;
+    }
   }
 
   GSList* candidates = nullptr;

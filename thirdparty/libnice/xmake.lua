@@ -22,6 +22,9 @@ package("libnice")
         "768eaf00e5e0c9c0a8ca4b00af3a3fba5ce6ec92708ef7904dae4dea388d6981")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "socket_buffer_0.1.24.patch"),
         "6c1bda4ad4bc8c7ebcce65b6fc5fa65a112115adbcac43ddc2762b89f620ce1b")
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "direct_ready_0.1.24.patch"),
+        "2cc57c81135dfdd84854a40edecb52efdf5dc6cd2636cd4573b0fd60179b9a23")
+    add_configs("direct_ready_revision", {description = "Immediate regular nomination and READY for validated direct pairs", default = "1", type = "string", readonly = true})
     add_configs("relay_ready_revision", {description = "Nominated relay readiness and blocker diagnostics", default = "2", type = "string", readonly = true})
     add_configs("direct_peer_ipv6", {description = "Pinned IPv6 peer and link-local scope", default = true, type = "boolean", readonly = true})
     add_configs("direct_peer", {description = "Pinned LAN peer address boundary", default = true, type = "boolean", readonly = true})
