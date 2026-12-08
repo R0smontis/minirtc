@@ -162,6 +162,12 @@ class PacingController {
   // The pacer is allowed to send enqued packets in bursts and can build up a
   // packet "debt" that correspond to approximately the send rate during
   // 'burst_interval'.
+  // Apply burst and rate parameters as one state transition.
+  void SetPacingConfig(DataSize max_burst_size,
+                       TimeDelta send_burst_interval,
+                       DataRate pacing_rate,
+                       DataRate padding_rate);
+
   void SetSendBurstInterval(TimeDelta burst_interval);
   void SetMaxBurstSize(DataSize max_burst_size);
   DataSize max_burst_size() const { return max_burst_size_; }

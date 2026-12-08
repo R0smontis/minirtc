@@ -32,6 +32,8 @@ class Replay {
   void SetCap(int64_t bps) {
     controller_.SetMaxTargetBitrate(DataRate::BitsPerSec(bps));
   }
+  void SetRtt(int rtt_ms) { half_rtt_ms_ = rtt_ms / 2; }
+
 
   void Start() { Apply(controller_.OnProcessInterval({T(0)})); }
 
@@ -123,7 +125,7 @@ class Replay {
   }
 
   CongestionControl controller_{StartingBitrates{}, true, RelayQosConfig{}};
-  const int half_rtt_ms_;
+  int half_rtt_ms_;
   int64_t now_ms_ = 1;
   int64_t credit_ = 0;
   int64_t sequence_ = 0;
@@ -196,6 +198,35 @@ bool LowRttDirectPacing() {
                 direct_lan.pacing_bps <= direct_lan.target_bps * 42 / 10,
             "direct low-RTT uses 4.0x pacing + low_rtt_direct",
             direct_lan.target_bps, direct_lan.pacing_bps);
+  Replay jittering_lan(10, false);
+  jittering_lan.Start();
+  jittering_lan.SetCap(8'000'000);
+  jittering_lan.AdvanceTo(1250, Traffic::kClean);
+  jittering_lan.SetRtt(16);
+  jittering_lan.AdvanceTo(5000, Traffic::kClean);
+  const bool jitter_holds_boost =
+      Check(jittering_lan.low_rtt_direct,
+            "direct pacing keeps its profile through 15-25 ms RTT jitter",
+            jittering_lan.target_bps, jittering_lan.pacing_bps);
+  jittering_lan.SetRtt(26);
+  jittering_lan.AdvanceTo(8750, Traffic::kClean);
+  const bool sustained_rtt_exits_boost =
+      Check(!jittering_lan.low_rtt_direct,
+            "direct pacing exits after sustained RTT exceeds 25 ms",
+            jittering_lan.target_bps, jittering_lan.pacing_bps);
+  jittering_lan.SetRtt(16);
+  jittering_lan.AdvanceTo(12500, Traffic::kClean);
+  const bool jitter_does_not_reenter =
+      Check(!jittering_lan.low_rtt_direct,
+            "direct pacing does not re-enter inside the hysteresis band",
+            jittering_lan.target_bps, jittering_lan.pacing_bps);
+  jittering_lan.SetRtt(10);
+  jittering_lan.AdvanceTo(16250, Traffic::kClean);
+  const bool recovered_rtt_reenters =
+      Check(jittering_lan.low_rtt_direct,
+            "direct pacing re-enters after RTT falls below 15 ms",
+            jittering_lan.target_bps, jittering_lan.pacing_bps);
+
   direct_lan.AdvanceTo(3000, Traffic::kDrop);
   const bool loss_reverts =
       Check(direct_lan.target_bps > 0 && !direct_lan.low_rtt_direct &&
@@ -229,7 +260,9 @@ bool LowRttDirectPacing() {
                 relay_lan.pacing_bps <= relay_lan.target_bps * 27 / 10,
             "relay low-RTT keeps 2.5x pacing without low_rtt_direct",
             relay_lan.target_bps, relay_lan.pacing_bps);
-  return lan_boosted && loss_reverts && wan_default && relay_default;
+  return lan_boosted && loss_reverts && jitter_holds_boost &&
+         sustained_rtt_exits_boost && jitter_does_not_reenter &&
+         recovered_rtt_reenters && wan_default && relay_default;
 }
 
 }  // namespace

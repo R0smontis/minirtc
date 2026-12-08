@@ -345,6 +345,21 @@ PacedSender::GeneratePadding(webrtc::DataSize size) {
   return to_send_rtp_packets;
 }
 
+void PacedSender::SetPacingConfig(
+    webrtc::DataSize max_burst_size,
+    webrtc::TimeDelta max_hold_back_window,
+    webrtc::TimeDelta send_burst_interval,
+    webrtc::DataRate pacing_rate,
+    webrtc::DataRate padding_rate) {
+  RunOrPost([this, max_burst_size, max_hold_back_window, send_burst_interval,
+             pacing_rate, padding_rate] {
+    ApplyPacingConfigValues(
+        pacing_controller_, max_hold_back_window_, max_burst_size,
+        max_hold_back_window, send_burst_interval, pacing_rate, padding_rate);
+    MaybeScheduleProcessPackets();
+  });
+}
+
 void PacedSender::SetSendBurstInterval(webrtc::TimeDelta burst_interval) {
   RunOrPost([this, burst_interval] {
     pacing_controller_.SetSendBurstInterval(burst_interval);

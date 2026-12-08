@@ -17,6 +17,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "api/clock/clock.h"
 #include "clock/system_clock.h"
@@ -231,6 +232,15 @@ class RtpVideoReceiver : public ThreadBase {
   std::map<uint16_t, RtpPacketH264> incomplete_h264_frame_list_;
   std::map<uint16_t, RtpPacket> incomplete_h265_packets_;
   std::map<uint16_t, RtpPacketAv1> incomplete_av1_frame_list_;
+  // Reused iterator scratch avoids a heap allocation for every completed
+  // multi-packet frame. These vectors are used only while frame_assembly_mtx_
+  // is held and are cleared before each codec's existence pass.
+  std::vector<decltype(incomplete_h264_frame_list_)::iterator>
+      h264_packet_its_;
+  std::vector<decltype(incomplete_h265_packets_)::iterator>
+      h265_packet_its_;
+  std::vector<decltype(incomplete_av1_frame_list_)::iterator>
+      av1_packet_its_;
   std::function<void(std::unique_ptr<ReceivedFrame>)>
       on_receive_complete_frame_ = nullptr;
   std::optional<uint32_t> last_complete_frame_ts_;

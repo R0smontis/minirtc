@@ -5088,16 +5088,11 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
             : (relay_path_state_.load() == 1
                    ? kRelayPacerBurstIntervalMs
                    : DirectPacerBurstIntervalMs(pacing_fps));
-    task_queue_pacer_->PostTask([this, data_rate, pad_rate, low_rtt_direct,
-                                 burst_ms]() {
-      paced_sender_->SetMaxBurstSize(
-          low_rtt_direct ? webrtc::PacingController::kLowRttDirectMaxBurstSize
-                         : webrtc::PacingController::kMaxBurstSize);
-      paced_sender_->SetMaxHoldBackWindow(
-          low_rtt_direct ? TimeDelta::Zero() : TimeDelta::Micros(500));
-      paced_sender_->SetSendBurstInterval(TimeDelta::Millis(burst_ms));
-      paced_sender_->SetPacingRates(data_rate, pad_rate);
-    });
+    paced_sender_->SetPacingConfig(
+        low_rtt_direct ? webrtc::PacingController::kLowRttDirectMaxBurstSize
+                       : webrtc::PacingController::kMaxBurstSize,
+        low_rtt_direct ? TimeDelta::Zero() : TimeDelta::Micros(500),
+        TimeDelta::Millis(burst_ms), data_rate, pad_rate);
   }
 
   if (!update.probe_cluster_configs.empty() && task_queue_pacer_ &&

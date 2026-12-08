@@ -254,6 +254,15 @@ void PacingController::SetTransportOverhead(DataSize overhead_per_packet) {
   transport_overhead_per_packet_ = overhead_per_packet;
 }
 
+void PacingController::SetPacingConfig(DataSize max_burst_size,
+                                        TimeDelta send_burst_interval,
+                                        DataRate pacing_rate,
+                                        DataRate padding_rate) {
+  SetMaxBurstSize(max_burst_size);
+  SetSendBurstInterval(send_burst_interval);
+  SetPacingRates(pacing_rate, padding_rate);
+}
+
 void PacingController::SetSendBurstInterval(TimeDelta burst_interval) {
   send_burst_interval_ = burst_interval;
 }

@@ -108,7 +108,7 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateVideoEncoder(
   LOG_INFO("Hardware H.264 encoding disabled; using the OpenH264 encoder");
   return std::make_unique<OpenH264Encoder>(clock);
 #elif defined(__linux__) && defined(__aarch64__)
-  return std::make_unique<OpenH264Encoder>(OpenH264Encoder(clock));
+  return std::make_unique<OpenH264Encoder>(clock);
 #else
 #if USE_CUDA
   if (hardware_acceleration) {

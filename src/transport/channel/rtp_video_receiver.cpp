@@ -649,15 +649,15 @@ void RtpVideoReceiver::ProcessH265RtpPacket(RtpPacket& packet,
   // code per packet covers every case (each packet begins at most one NAL)
   // and the per-packet 3-byte FU / 2-byte single-NAL header overhead is
   // removed again, so this upper bound never underallocates.
+  h265_packet_its_.clear();
+  h265_packet_its_.reserve(count);
   size_t capacity = 0;
-  std::vector<decltype(incomplete_h265_packets_)::iterator> packet_its;
-  packet_its.reserve(count);
   for (uint32_t i = 0; i < count; ++i) {
     auto it = incomplete_h265_packets_.find(SequenceNumberAt(start, i));
     if (it == incomplete_h265_packets_.end() || it->second.Timestamp() != ts)
       return;
     capacity += it->second.PayloadSize() + 4;
-    packet_its.push_back(it);
+    h265_packet_its_.push_back(it);
   }
 
   std::unique_ptr<ReceivedFrame> frame = CreateReceivedFrame(capacity, ts);
@@ -665,7 +665,7 @@ void RtpVideoReceiver::ProcessH265RtpPacket(RtpPacket& packet,
   uint8_t* const storage = dest;
   bool keyframe = false;
   std::optional<uint16_t> open_fu;
-  for (auto it : packet_its) {
+  for (auto it : h265_packet_its_) {
     auto& part = it->second;
     const auto* data = part.Payload();
     size_t length = part.PayloadSize();
@@ -694,7 +694,8 @@ void RtpVideoReceiver::ProcessH265RtpPacket(RtpPacket& packet,
     dest += length - skip;
   }
   if (open_fu) return;
-  for (auto it : packet_its) incomplete_h265_packets_.erase(it);
+  for (auto it : h265_packet_its_)
+    incomplete_h265_packets_.erase(it);
   ClearFrameMarkers(ts);
   frame->SetSize(static_cast<size_t>(dest - storage));
   CommitPendingFrame(ts, std::move(frame), keyframe, end, true);
@@ -808,8 +809,8 @@ bool RtpVideoReceiver::CheckIsH264FrameCompleted(RtpPacketH264& rtp_packet_h264,
     }
   }
 
-  std::vector<decltype(incomplete_h264_frame_list_)::iterator> packet_its;
-  packet_its.reserve(packet_count);
+  h264_packet_its_.clear();
+  h264_packet_its_.reserve(packet_count);
   size_t complete_frame_size = 1;
   for (uint32_t offset = 0; offset < packet_count; ++offset) {
     const uint16_t sequence_number = SequenceNumberAt(start_seq, offset);
@@ -819,7 +820,7 @@ bool RtpVideoReceiver::CheckIsH264FrameCompleted(RtpPacketH264& rtp_packet_h264,
       return false;
     }
     complete_frame_size += packet_it->second.PayloadSize();
-    packet_its.push_back(packet_it);
+    h264_packet_its_.push_back(packet_it);
   }
 
   std::unique_ptr<ReceivedFrame> received_frame =
@@ -830,10 +831,10 @@ bool RtpVideoReceiver::CheckIsH264FrameCompleted(RtpPacketH264& rtp_packet_h264,
   // Byte shape is exactly the legacy output: one header byte reconstructed
   // from the first fragment's FU indicator/header, then the concatenated
   // fragment payloads, with NO Annex-B start code.
-  auto& first_pkt = packet_its.front()->second;
+  auto& first_pkt = h264_packet_its_.front()->second;
   *dest++ = (first_pkt.ForbiddenBit() << 7) | (first_pkt.NalRefIdc() << 5) |
             (uint8_t)first_pkt.FuNalUnitType();
-  for (auto packet_it : packet_its) {
+  for (auto packet_it : h264_packet_its_) {
     const size_t payload_size = packet_it->second.PayloadSize();
     memcpy(dest, packet_it->second.Payload(), payload_size);
     dest += payload_size;
@@ -915,8 +916,8 @@ bool RtpVideoReceiver::CheckIsAv1FrameCompleted(RtpPacketAv1& rtp_packet_av1,
     }
   }
 
-  std::vector<decltype(incomplete_av1_frame_list_)::iterator> packet_its;
-  packet_its.reserve(packet_count);
+  av1_packet_its_.clear();
+  av1_packet_its_.reserve(packet_count);
   size_t complete_frame_size = 0;
   for (uint32_t offset = 0; offset < packet_count; ++offset) {
     const uint16_t sequence_number = SequenceNumberAt(start_seq, offset);
@@ -926,17 +927,16 @@ bool RtpVideoReceiver::CheckIsAv1FrameCompleted(RtpPacketAv1& rtp_packet_av1,
       return false;
     }
     complete_frame_size += packet_it->second.PayloadSize();
-    packet_its.push_back(packet_it);
+    av1_packet_its_.push_back(packet_it);
   }
-
   // Pop complete AV1 frame straight into its single allocation: the
   // existence pass above already proved every packet present, so exactly one
   // payload copy into the final storage happens per packet.
-  const bool is_keyframe = packet_its.front()->second.IsKeyFrame();
+  const bool is_keyframe = av1_packet_its_.front()->second.IsKeyFrame();
   std::unique_ptr<ReceivedFrame> received_frame =
       CreateReceivedFrame(complete_frame_size, timestamp);
   uint8_t* dest = received_frame->MutableBuffer();
-  for (auto packet_it : packet_its) {
+  for (auto packet_it : av1_packet_its_) {
     const size_t payload_size = packet_it->second.PayloadSize();
     memcpy(dest, packet_it->second.Payload(), payload_size);
     dest += payload_size;

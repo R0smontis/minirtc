@@ -18,11 +18,12 @@ constexpr int64_t kLossUpdateInterval = 1000;
 // overshoots from the encoder.
 constexpr float kDefaultPaceMultiplier = 2.5f;
 // Higher pacing headroom on clean low-RTT direct links (LAN / local P2P) so
-// large 4K interactive desktop frames drain without multi-millisecond pacer
-// serialization. Automatically reverts to kDefaultPaceMultiplier on relay,
-// higher RTT, any loss, or delay-based overuse.
+// large interactive desktop frames drain without multi-millisecond pacer
+// serialization. Hysteresis avoids switching burst profiles on transient RTT
+// jitter between the entry and exit thresholds.
 constexpr float kDirectLowRttPaceMultiplier = 4.0f;
-constexpr TimeDelta kDirectLowRttPacingMaxRtt = TimeDelta::Millis(15);
+constexpr TimeDelta kDirectLowRttPacingEnterRtt = TimeDelta::Millis(15);
+constexpr TimeDelta kDirectLowRttPacingExitRtt = TimeDelta::Millis(25);
 
 }  // namespace
 
@@ -604,12 +605,14 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
 
 bool CongestionControl::UseLowRttDirectPacing(TimeDelta rtt,
                                               uint8_t fraction_loss) const {
-  return !relay_path_ &&
-         rtt.IsFinite() &&
-         rtt > TimeDelta::Zero() &&
-         rtt <= kDirectLowRttPacingMaxRtt &&
-         fraction_loss == 0 &&
-         delay_based_bwe_->last_state() != BandwidthUsage::kBwOverusing;
+  if (relay_path_ || !rtt.IsFinite() || rtt <= TimeDelta::Zero() ||
+      fraction_loss != 0 ||
+      delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing) {
+    return false;
+  }
+  return rtt <= (last_low_rtt_direct_pacing_
+                     ? kDirectLowRttPacingExitRtt
+                     : kDirectLowRttPacingEnterRtt);
 }
 
 PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {

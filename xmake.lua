@@ -76,6 +76,11 @@ local libnice_configs = {
         is_config("MINIRTC_INCLUDE_VIRTUAL_ICE_INTERFACES", true)
 }
 -- iOS uses VideoToolbox exclusively for H.264; software AV1 remains available.
+if is_android then
+    -- Meson consumes Python only as a host-side build tool during Android
+    -- cross-compilation; use the installed host interpreter.
+    add_requireconfs("**.python", {system = true})
+end
 if is_iphoneos then
     -- The iOS build prepares host Python with pip, setuptools and wheel.
     -- Xmake 3.1.1's strict library dependency check otherwise tries to rebuild
@@ -855,6 +860,30 @@ target("task_queue_precision_test")
         "src/log/log.cpp")
     add_includedirs("src", "src/api", "src/log", "src/common", "src/thread")
     add_packages("spdlog", "concurrentqueue")
+target_end()
+
+target("pacing_config_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/pacing_config_test.cpp",
+        "src/qos/pacing_controller.cc",
+        "src/qos/bitrate_prober.cc",
+        "src/qos/prioritized_packet_queue.cc",
+        "src/rtp/rtp_packet/rtp_packet_to_send.cpp",
+        "src/rtp/rtp_packet/rtp_packet.cpp",
+        "src/common/api/clock/clock.cc",
+        "src/common/clock/system_clock.cpp",
+        "src/common/api/transport/network_types.cc",
+        "src/common/api/units/timestamp.cc",
+        "src/common/api/units/time_delta.cc",
+        "src/common/api/units/data_rate.cc",
+        "src/common/api/units/data_size.cc",
+        "src/log/log.cpp")
+    add_includedirs("src", "src/api", "src/common", "src/log", "src/qos",
+        "src/transport", "src/transport/paced_sender", "src/fec", "src/ice",
+        "src/rtcp", "src/rtcp/rtcp_packet", "src/rtcp/rtp_feedback", "src/rtp",
+        "src/rtp/rtp_packet")
+    add_packages("spdlog")
 target_end()
 
 target("rtp_cow_and_fec_bench_test")

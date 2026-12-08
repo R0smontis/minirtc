@@ -10,6 +10,11 @@ package("libyuv")
 
     on_install("windows", "linux", "macosx", "iphoneos", "android", "harmony", "cross", "bsd", "mingw", function (package)
         local configs = {"-DUNIT_TEST=OFF"}
+        if package:is_plat("android") then
+            -- JPEG is optional in libyuv. Prevent CMake from finding the
+            -- host's Homebrew libjpeg during Android cross-compilation.
+            table.insert(configs, "-DCMAKE_DISABLE_FIND_PACKAGE_JPEG=TRUE")
+        end
         if package:is_plat("harmony") then
             table.insert(configs, "-DCMAKE_SYSTEM_NAME=Linux")
             table.insert(configs, "-DCMAKE_SYSTEM_PROCESSOR=aarch64")
