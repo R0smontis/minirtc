@@ -358,12 +358,14 @@ target("media")
         "src/media/video/decode/*.cpp",
         "src/media/video/encode/video_toolbox/*.mm",
         "src/media/video/decode/video_toolbox/*.mm",
+        "src/media/video/scale/*.mm",
         "src/media/video/encode/avt/*.cpp",
         "src/media/video/decode/dav1d/*.cpp")
         add_includedirs("src/media/video/encode",
         "src/media/video/decode",
         "src/media/video/encode/video_toolbox",
         "src/media/video/decode/video_toolbox",
+        "src/media/video/scale",
         "src/media/video/encode/avt",
         "src/media/video/decode/dav1d", {public = true})
     end

@@ -17,7 +17,6 @@
  */
 
 #import <CoreVideo/CoreVideo.h>
-#import <IOSurface/IOSurface.h>
 #import <VideoToolbox/VideoToolbox.h>
 
 #include <cstring>
