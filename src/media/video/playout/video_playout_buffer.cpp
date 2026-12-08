@@ -121,6 +121,13 @@ void VideoPlayoutBuffer::SetGapCompensationEnabled(bool enabled) {
   ResetGapReserve(true);
 }
 
+int VideoPlayoutBuffer::DirectPathMaxTargetMs(int max_frame_rate) {
+  if (max_frame_rate <= 0) {
+    return 16;
+  }
+  return std::clamp(1000 / max_frame_rate, 6, 16);
+}
+
 void VideoPlayoutBuffer::SetMaxTargetDelayMs(int max_target_ms) {
   const int clamped = std::clamp(max_target_ms, 0, 250);
   const int old_max_target_ms = config_.max_target_ms;
@@ -339,11 +346,13 @@ void VideoPlayoutBuffer::UpdateTargetWindow(int64_t now_ms) {
     // LAN/tunnel paths normal capture+encode+transport spread alone reaches
     // 7-10 ms (desired 4-5 ms). Snap sub-threshold targets to zero while
     // keeping WAN/Wi-Fi protection (>= 12 ms spread) untouched.
-    if (desired < 6) {
+    constexpr int kMinUsefulTargetMs = 6;
+    if (desired < kMinUsefulTargetMs) {
       desired = 0;
     }
   }
 
+  constexpr int kMinUsefulTargetMs = 6;
   if (desired > target_delay_ms_) {
     // Fast attack: jitter is rising, protection must arrive within a few
     // frames. A jump beyond attack_jump_ms is a qualitative regime change
@@ -361,20 +370,31 @@ void VideoPlayoutBuffer::UpdateTargetWindow(int64_t now_ms) {
     // undo an attack inside the same interval.
     last_decay_ms_ = now_ms;
   } else if (desired < target_delay_ms_) {
-    // Slow decay: at most decay_step_ms per decay_interval_ms, so a brief
-    // quiet gap — a paused drag, a calm hundred milliseconds — NEVER
-    // collapses the buffer the way the fast-decaying EWMA did.
-    if (last_decay_ms_ < 0) {
+    if (desired == 0 && target_delay_ms_ < kMinUsefulTargetMs) {
+      // Already inside the sub-threshold deadzone (e.g. a single-frame attack
+      // nudge that subsided on the next frame): snap straight to zero instead
+      // of parking for a full decay interval.
+      target_delay_ms_ = 0;
       last_decay_ms_ = now_ms;
-    }
-    if (now_ms - last_decay_ms_ >= config_.decay_interval_ms) {
-      const int64_t intervals =
-          (now_ms - last_decay_ms_) / config_.decay_interval_ms;
-      const int step =
-          static_cast<int>(std::min<int64_t>(intervals, 8)) *
-          config_.decay_step_ms;
-      target_delay_ms_ = std::max(desired, target_delay_ms_ - step);
-      last_decay_ms_ = now_ms;
+    } else {
+      // Slow decay: at most decay_step_ms per decay_interval_ms, so a brief
+      // quiet gap — a paused drag, a calm hundred milliseconds — NEVER
+      // collapses the buffer the way the fast-decaying EWMA did.
+      if (last_decay_ms_ < 0) {
+        last_decay_ms_ = now_ms;
+      }
+      if (now_ms - last_decay_ms_ >= config_.decay_interval_ms) {
+        const int64_t intervals =
+            (now_ms - last_decay_ms_) / config_.decay_interval_ms;
+        const int step =
+            static_cast<int>(std::min<int64_t>(intervals, 8)) *
+            config_.decay_step_ms;
+        target_delay_ms_ = std::max(desired, target_delay_ms_ - step);
+        if (desired == 0 && target_delay_ms_ < kMinUsefulTargetMs) {
+          target_delay_ms_ = 0;
+        }
+        last_decay_ms_ = now_ms;
+      }
     }
   }
 }

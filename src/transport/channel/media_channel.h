@@ -52,6 +52,9 @@ class MediaChannel {
   // Notify receive-side video playout policy whether the active ICE route is
   // relayed (TURN) or direct P2P/LAN. No-op on channels without playout buffer.
   virtual void SetRelayPath(bool relay_path) {}
+  // Notify receive-side video playout policy of the negotiated frame rate tier
+  // so direct P2P/LAN caps scale to one frame interval.
+  virtual void SetMaxFrameRate(int max_frame_rate) {}
   // Current video playout target delay in ms, or -1 when unsupported/disabled.
   virtual int VideoPlayoutTargetDelayMs() const { return -1; }
   // Current audio playout (jitter buffer) target delay in ms, or -1 when the

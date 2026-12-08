@@ -977,6 +977,8 @@ uint32_t IceTransportController::AddVideoReceiveChannel(
     if (relay_path_state >= 0) {
       video_channel->SetRelayPath(relay_path_state == 1);
     }
+    video_channel->SetMaxFrameRate(
+        pacing_max_frame_rate_.load(std::memory_order_relaxed));
     context->transceiver = std::move(video_channel);
   }
 
@@ -4570,6 +4572,15 @@ int IceTransportController::UpdateVideoSettings(
       self->FullIntraRequest(name);
     }
     lock.unlock();
+    {
+      std::shared_lock recv_lock(self->stream_receivers_mutex_);
+      for (auto& [_, context] : self->stream_receivers_) {
+        if (context && context->type == StreamType::kVideo &&
+            context->transceiver) {
+          context->transceiver->SetMaxFrameRate(frame_rate);
+        }
+      }
+    }
     encoders.clear();
     retired_encoders.clear();
     LOG_INFO("Live video settings: quality={}, fps={}, preference={}",

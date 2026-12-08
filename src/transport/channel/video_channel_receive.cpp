@@ -54,6 +54,10 @@ void VideoChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
   if (relay_path_state >= 0) {
     rtp_video_receiver_->SetRelayPath(relay_path_state != 0);
   }
+  const int max_frame_rate = max_frame_rate_.load(std::memory_order_relaxed);
+  if (max_frame_rate > 0) {
+    rtp_video_receiver_->SetMaxFrameRate(max_frame_rate);
+  }
 
   rtp_video_receiver_->SetSendDataFunc([this](const char* data,
                                               size_t size) -> int {
@@ -118,6 +122,14 @@ void VideoChannelReceive::SetRelayPath(bool relay_path) {
     rtp_video_receiver_->SetRelayPath(relay_path);
   }
 }
+void VideoChannelReceive::SetMaxFrameRate(int max_frame_rate) {
+  if (max_frame_rate <= 0) return;
+  max_frame_rate_.store(max_frame_rate, std::memory_order_relaxed);
+  if (rtp_video_receiver_) {
+    rtp_video_receiver_->SetMaxFrameRate(max_frame_rate);
+  }
+}
+
 
 int VideoChannelReceive::VideoPlayoutTargetDelayMs() const {
   if (!rtp_video_receiver_) return -1;

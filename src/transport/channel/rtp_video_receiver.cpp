@@ -1383,16 +1383,27 @@ bool RtpVideoReceiver::Process() {
   }
   const int relay_path_request =
       relay_path_request_.load(std::memory_order_relaxed);
-  if (relay_path_request >= 0 && relay_path_request != applied_relay_path_) {
-    applied_relay_path_ = relay_path_request;
-    if (!env_pin_playout_max_target_) {
-      // Interactive direct P2P/LAN caps playout delay to one 60 fps frame
-      // (16 ms) while TURN relay retains full 120 ms jitter headroom.
-      constexpr int kDirectPlayoutMaxTargetMs = 16;
+  const int max_frame_rate_request =
+      max_frame_rate_request_.load(std::memory_order_relaxed);
+  if ((relay_path_request >= 0 && relay_path_request != applied_relay_path_) ||
+      (max_frame_rate_request > 0 &&
+       max_frame_rate_request != applied_max_frame_rate_)) {
+    if (relay_path_request >= 0) {
+      applied_relay_path_ = relay_path_request;
+    }
+    if (max_frame_rate_request > 0) {
+      applied_max_frame_rate_ = max_frame_rate_request;
+    }
+    if (applied_relay_path_ >= 0 && !env_pin_playout_max_target_) {
+      // Interactive direct P2P/LAN caps playout delay to one frame interval
+      // (16 ms at <=60 fps, 8 ms at 120 fps, 6 ms at 144 fps) while TURN
+      // relay retains full 120 ms jitter headroom.
       constexpr int kRelayPlayoutMaxTargetMs = 120;
       playout_buffer_.SetMaxTargetDelayMs(
-          relay_path_request == 0 ? kDirectPlayoutMaxTargetMs
-                                  : kRelayPlayoutMaxTargetMs);
+          applied_relay_path_ == 0
+              ? VideoPlayoutBuffer::DirectPathMaxTargetMs(
+                    applied_max_frame_rate_)
+              : kRelayPlayoutMaxTargetMs);
     }
   }
 

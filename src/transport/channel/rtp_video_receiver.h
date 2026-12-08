@@ -107,6 +107,12 @@ class RtpVideoReceiver : public ThreadBase {
     relay_path_request_.store(relay_path ? 1 : 0, std::memory_order_relaxed);
     RequestProcess();
   }
+  // Notify direct-path playout cap of the negotiated video frame rate tier.
+  void SetMaxFrameRate(int max_frame_rate) {
+    if (max_frame_rate <= 0) return;
+    max_frame_rate_request_.store(max_frame_rate, std::memory_order_relaxed);
+    RequestProcess();
+  }
   // Current playout target delay in milliseconds, or -1 when the buffer is
   // disabled. Read for the video_target_delay_ms network stat.
   int VideoPlayoutTargetDelayMs() const {
@@ -297,6 +303,8 @@ class RtpVideoReceiver : public ThreadBase {
   bool env_pin_playout_max_target_ = false;
   std::atomic<int> relay_path_request_{-1};
   int applied_relay_path_ = -1;  // Process() thread only
+  std::atomic<int> max_frame_rate_request_{0};
+  int applied_max_frame_rate_ = 60;  // Process() thread only
 
  private:
   std::shared_ptr<IOStatistics> io_statistics_ = nullptr;

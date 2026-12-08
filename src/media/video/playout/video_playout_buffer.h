@@ -252,6 +252,11 @@ class VideoPlayoutBuffer {
   // Called on the same thread as Insert/Pump.
   void SetMaxTargetDelayMs(int max_target_ms);
   int MaxTargetDelayMs() const { return config_.max_target_ms; }
+  // Frame-rate-scaled upper bound for interactive direct P2P/LAN paths:
+  // one frame interval clamped to [6, 16] ms (16 ms at <=60 fps, 8 ms at
+  // 120 fps, 6 ms at 144 fps) so high-fps links never buffer multiple frames
+  // while retaining single-frame protection on noisy direct Wi-Fi.
+  static int DirectPathMaxTargetMs(int max_frame_rate);
 
   // Emit every frame whose playout instant has passed (plus whatever the
   // backlog-acceleration policy releases), in RTP order. on_frame receives

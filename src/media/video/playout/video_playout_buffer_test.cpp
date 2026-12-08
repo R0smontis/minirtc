@@ -832,6 +832,82 @@ void TestWindowSubThresholdLanSpreadStaysZero() {
   CHECK(buf.TargetDelayMs() >= 6);
 }
 
+void TestDirectPathMaxTargetScalesWithFrameRate() {
+  CHECK(VideoPlayoutBuffer::DirectPathMaxTargetMs(0) == 16);
+  CHECK(VideoPlayoutBuffer::DirectPathMaxTargetMs(30) == 16);
+  CHECK(VideoPlayoutBuffer::DirectPathMaxTargetMs(60) == 16);
+  CHECK(VideoPlayoutBuffer::DirectPathMaxTargetMs(90) == 11);
+  CHECK(VideoPlayoutBuffer::DirectPathMaxTargetMs(120) == 8);
+  CHECK(VideoPlayoutBuffer::DirectPathMaxTargetMs(144) == 6);
+
+  // Live switch from 60 fps (16 ms cap) to 120 fps (8 ms cap) clamps an active
+  // direct-path target immediately to one 120 fps frame.
+  VideoPlayoutBuffer buf(WindowConfig());
+  buf.SetMaxTargetDelayMs(VideoPlayoutBuffer::DirectPathMaxTargetMs(60));
+  const int heavy_jitter[] = {0, 5, 40, 80, 10, 60, 20, 90};
+  buf.SetSmoothedJitterMs(35.0);
+  FeedJitteredStream(buf, 0, 24, heavy_jitter, 8);
+  CHECK(buf.TargetDelayMs() == 16);
+
+  buf.SetMaxTargetDelayMs(VideoPlayoutBuffer::DirectPathMaxTargetMs(120));
+  CHECK(buf.MaxTargetDelayMs() == 8);
+  CHECK(buf.TargetDelayMs() <= 8);
+}
+
+void TestWindowDeadzoneSnapOnDecay() {
+  // 1) At 120 fps direct cap (8 ms), once jitter subsides a single 200 ms
+  // decay tick steps 8 -> 5 (< 6 ms deadzone) and snaps cleanly to 0 ms.
+  VideoPlayoutBuffer buf(WindowConfig());
+  buf.SetMaxTargetDelayMs(VideoPlayoutBuffer::DirectPathMaxTargetMs(120));
+  buf.SetSmoothedJitterMs(8.0);
+  int burst[8] = {0, 20, 0, 20, 0, 20, 0, 20};
+  FeedJitteredStream(buf, 0, 160, burst, 8);
+  CHECK(buf.TargetDelayMs() == 8);
+
+  // Keep EWMA above zero_jitter_threshold_ms so only the windowed decay path
+  // runs; flush the 2 s window with clean frames until desired == 0.
+  buf.SetSmoothedJitterMs(3.0);
+  int quiet[1] = {0};
+  FeedJitteredStream(buf, 160 * 16 + 16, 150, quiet, 1);
+  CHECK(buf.TargetDelayMs() == 0);
+
+  // 2) A single-frame attack nudge into the 1-5 ms deadzone (two 14 ms late
+  // frames spaced 5 frames apart so late_count == 2 for only one frame:
+  // desired = 7 -> target = 3) must snap straight back to 0 on the very next
+  // clean frame when the older late frame leaves the 6-frame horizon.
+  VideoPlayoutBuffer blip(WindowConfig());
+  blip.SetMaxTargetDelayMs(VideoPlayoutBuffer::DirectPathMaxTargetMs(120));
+  blip.SetSmoothedJitterMs(3.0);
+  FeedJitteredStream(blip, 0, 40, quiet, 1);
+  CHECK(blip.TargetDelayMs() == 0);
+
+  int64_t t = 40 * 16;
+  // First late frame (offset = 14) + 4 clean frames: still single outlier -> 0.
+  t += 8;
+  blip.Insert(MsToRtp(t), false, t + 14, MakeFrame(), t + 14);
+  PumpAll(blip, t + 50);
+  for (int i = 0; i < 4; ++i) {
+    t += 8;
+    blip.Insert(MsToRtp(t), false, t, MakeFrame(), t);
+    PumpAll(blip, t + 50);
+  }
+  CHECK(blip.TargetDelayMs() == 0);
+
+  // Second late frame at slot 6 of the 6-frame horizon -> desired = 7,
+  // attack steps 0 -> 3 (inside the < 6 ms deadzone).
+  t += 8;
+  blip.Insert(MsToRtp(t), false, t + 14, MakeFrame(), t + 14);
+  PumpAll(blip, t + 50);
+  CHECK(blip.TargetDelayMs() > 0 && blip.TargetDelayMs() < 6);
+
+  // Very next clean frame evicts the first late frame (only 8 ms later, well
+  // before decay_interval_ms = 200 ms): sub-threshold target must snap to 0.
+  t += 8;
+  blip.Insert(MsToRtp(t), false, t, MakeFrame(), t);
+  PumpAll(blip, t + 50);
+  CHECK(blip.TargetDelayMs() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -868,6 +944,8 @@ int main() {
   TestWindowSchedulingIntegration();
   TestDefaultWindowEstimatorAndDirectPathCap();
   TestWindowSubThresholdLanSpreadStaysZero();
+  TestDirectPathMaxTargetScalesWithFrameRate();
+  TestWindowDeadzoneSnapOnDecay();
 
   if (g_failures == 0) {
     std::printf("video_playout_buffer_test: all passed\n");

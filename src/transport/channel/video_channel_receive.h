@@ -62,6 +62,8 @@ class VideoChannelReceive : public MediaChannel {
   void SetVideoGapCompensation(bool enabled) override;
   /// Notify playout policy whether the active path is relayed (TURN) or direct.
   void SetRelayPath(bool relay_path) override;
+  /// Notify direct-path playout policy of the negotiated video frame rate tier.
+  void SetMaxFrameRate(int max_frame_rate) override;
 
   /// Current playout target delay in ms, or -1 when disabled/no receiver.
   int VideoPlayoutTargetDelayMs() const override;
@@ -91,6 +93,8 @@ class VideoChannelReceive : public MediaChannel {
   std::atomic<int> video_gap_compensation_mode_{-1};
   // -1 unknown until ICE nominates; 0 direct P2P/LAN, 1 TURN relay.
   std::atomic<int> relay_path_state_{-1};
+  // 0 unset (receiver defaults to 60 fps); >0 negotiated frame rate tier.
+  std::atomic<int> max_frame_rate_{0};
 
  private:
   std::shared_ptr<SystemClock> clock_;
