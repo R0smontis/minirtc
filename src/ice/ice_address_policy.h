@@ -180,9 +180,12 @@ class RemoteIceCandidateFilter {
         return false;
       }
     } else if (scope == IceIpv6Scope::kGlobal) {
-      // RFC 6724 / RFC 4193: a host without a global IPv6 address cannot route
-      // from a local ULA to a remote global unicast IPv6 peer.
-      if (!local_summary_.has_global_ipv6) {
+      // Drop remote global IPv6 on IPv4-only hosts (no local IPv6 at all).
+      // Hosts with a local ULA may still reach remote global IPv6 through
+      // NAT66 gateways (e.g. OpenWrt/campus routers without PD); remote host
+      // IPv6 remains deduplicated to one address per /64 per transport below.
+      if (!local_summary_.has_global_ipv6 &&
+          local_summary_.ula_site_prefixes.empty()) {
         return false;
       }
     }

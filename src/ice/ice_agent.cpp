@@ -378,6 +378,14 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
 
     // Allow room for multi-interface candidates and promoted punch sockets.
     g_object_set(agent, "max-connectivity-checks", 512u, nullptr);
+    if (!direct_policy_.enabled()) {
+      // libnice defaults to Rc=3 (last UDP STUN check at 1.5s, timeout 2.0s),
+      // which gives up before slow NAT/ISP UDP pinholes (~3-6s) open.
+      // Rc=5 sends connectivity checks at 0/0.5/1.5/3.5/7.5s (timeout 9.5s)
+      // while keeping STUN discovery bounded via 250ms initial RTO (4.75s).
+      g_object_set(agent, "stun-max-retransmissions", 5u,
+                   "stun-initial-timeout", 250u, nullptr);
+    }
 
     if (g_object_class_find_property(G_OBJECT_GET_CLASS(agent),
                                      "relay-upgrade-timeout") == nullptr) {
