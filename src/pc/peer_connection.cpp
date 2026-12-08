@@ -216,6 +216,7 @@ int PeerConnection::Init(PeerConnectionParams params) {
         reader.GetBoolean("video", "disable_video_jitter_buffer", false);
     cfg_signal_server_ip_ = reader.Get("signal server", "ip", "-1");
     cfg_signal_server_port_ = reader.Get("signal server", "port", "-1");
+    signal_server_ca_cert_path_ = reader.Get("signal server", "ca_cert_path", "");
     cfg_hardware_acceleration_ =
         reader.Get("hardware acceleration", "turn_on", "false");
     cfg_native_video_output_ =
@@ -268,6 +269,8 @@ int PeerConnection::Init(PeerConnectionParams params) {
         params.disable_video_jitter_buffer;
     cfg_signal_server_ip_ = params.signal_server_ip;
     signal_server_port_ = params.signal_server_port;
+    signal_server_ca_cert_path_ =
+        params.signal_server_ca_cert_path ? params.signal_server_ca_cert_path : "";
     hardware_acceleration_ = params.hardware_acceleration;
     native_video_output_ = params.native_video_output;
     video_codec_ = params.video_codec;
@@ -428,6 +431,9 @@ int PeerConnection::Init(PeerConnectionParams params) {
 
   clock_ = std::make_shared<SystemClock>();
   ws_transport_ = std::make_shared<WsClient>(on_receive_ws_msg_, on_ws_status_);
+  if (!signal_server_ca_cert_path_.empty()) {
+    ws_transport_->SetCustomCaCertPath(signal_server_ca_cert_path_);
+  }
   signal_sender_ = std::make_shared<CallbackSignalSender>(
       [ws = ws_transport_](const std::string& message) {
         if (ws->GetStatus() != WsStatus::WsOpened) return -1;

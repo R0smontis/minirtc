@@ -59,6 +59,9 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
 
  public:
   void Shutdown();
+  void SetCustomCaCertPath(std::string path) {
+    custom_ca_cert_path_ = std::move(path);
+  }
 
   int Connect(const std::string& uri);
 
@@ -100,6 +103,8 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
 
  private:
   static void LoadTlsSystemRootCertificates(SSL_CTX* ssl_ctx);
+  static bool LoadTlsCustomCaCertificates(SSL_CTX* ssl_ctx,
+                                          const std::string& path);
 
   static bool VerifyTlsWithSystemTrust(X509_STORE_CTX* store_ctx,
                                        const std::string& uri);
@@ -175,6 +180,7 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
   std::mutex shutdown_mtx_;
 
   std::string uri_;
+  std::string custom_ca_cert_path_;
   std::shared_ptr<CallbackQueue> callbacks_ = std::make_shared<CallbackQueue>();
   std::thread callback_thread_;
   std::atomic<int64_t> callback_queue_ms_{0}, callback_execution_ms_{0};

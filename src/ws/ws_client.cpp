@@ -731,6 +731,9 @@ ssl_context_ptr WsClient::OnTlsInit(websocketpp::connection_hdl) {
                          asio::ssl::verify_fail_if_no_peer_cert);
 
     LoadTlsSystemRootCertificates(ctx->native_handle());
+    if (!custom_ca_cert_path_.empty()) {
+      LoadTlsCustomCaCertificates(ctx->native_handle(), custom_ca_cert_path_);
+    }
 
     std::weak_ptr<WsClient> weak_self = shared_from_this();
     ctx->set_verify_callback(

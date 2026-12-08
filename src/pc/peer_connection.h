@@ -89,6 +89,7 @@ typedef struct PeerConnectionParams {
   // the standard 4:2:0 pipeline. Activation gates (remote advertisement, HEVC
   // negotiated codec) are enforced downstream in the transport.
   MiniRtcVideoChromaFormat video_chroma_format = MiniRtcVideoChromaFormat::Yuv420;
+  const char* signal_server_ca_cert_path = nullptr;
 } PeerConnectionParams;
 
 class PeerConnection {
@@ -201,6 +202,7 @@ class PeerConnection {
   std::string uri_ = "";
   std::string cfg_signal_server_ip_;
   std::string cfg_signal_server_port_;
+  std::string signal_server_ca_cert_path_;
   std::optional<IceServerConfiguration> legacy_turn_config_;
   bool per_connection_ice_config_ = false;
   std::string cfg_hardware_acceleration_;

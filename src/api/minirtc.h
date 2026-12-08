@@ -681,6 +681,10 @@ typedef struct {
   /// plus an H.265 negotiated codec, otherwise the session stays 4:2:0.
   /// INI mode reads [video] true_color_444 (default false).
   MiniRtcVideoChromaFormat video_chroma_format;
+  /// Optional PEM CA bundle path trusted exclusively by this peer's signaling
+  /// WebSocket connection (in addition to system roots). Borrowed during
+  /// MiniRtcCreatePeer/MiniRtcInit. Zero/null uses system trust only.
+  const char* signal_server_ca_cert_path;
 } MiniRtcParams;
 
 /// Parameters updated together by MiniRtcUpdateConnectionParams.

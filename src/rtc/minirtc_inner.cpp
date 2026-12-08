@@ -83,6 +83,8 @@ MiniRtcPeerPtr* MiniRtcCreatePeerWithVideoCodec(const MiniRtcParams* params,
     peer_ptr->pc_params.disable_video_jitter_buffer =
         params->disable_video_jitter_buffer;
     peer_ptr->pc_params.video_chroma_format = params->video_chroma_format;
+    peer_ptr->pc_params.signal_server_ca_cert_path =
+        params->signal_server_ca_cert_path;
   }
   peer_ptr->pc_params.on_receive_video_buffer = params->on_receive_video_buffer;
   peer_ptr->pc_params.on_receive_audio_buffer = params->on_receive_audio_buffer;

@@ -5,6 +5,8 @@
 #include <openssl/err.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#include <openssl/bio.h>
+#include <openssl/pem.h>
 
 #ifdef _WIN32
 #include <wincrypt.h>
@@ -18,6 +20,9 @@
 #endif
 
 #include <vector>
+#include <filesystem>
+#include <fstream>
+#include <string>
 #if defined(__ANDROID__)
 #include <cstdlib>
 #include <stdexcept>
@@ -500,6 +505,75 @@ void WsClient::LoadTlsSystemRootCertificates(SSL_CTX* ssl_ctx) {
 #endif
 #endif
 }
+bool WsClient::LoadTlsCustomCaCertificates(SSL_CTX* ssl_ctx,
+                                           const std::string& path) {
+  if (!ssl_ctx || path.empty()) {
+    return false;
+  }
+  X509_STORE* store = SSL_CTX_get_cert_store(ssl_ctx);
+  if (!store) {
+    LOG_WARN("Unable to access X509_STORE for custom signaling CA: {}", path);
+    return false;
+  }
+
+  std::filesystem::path fs_path;
+#ifdef _WIN32
+  const int wide_len = MultiByteToWideChar(
+      CP_UTF8, 0, path.data(), static_cast<int>(path.size()), nullptr, 0);
+  if (wide_len <= 0) {
+    LOG_WARN("Invalid UTF-8 path for custom signaling CA");
+    return false;
+  }
+  std::wstring wide(static_cast<size_t>(wide_len), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()),
+                      wide.data(), wide_len);
+  fs_path = std::filesystem::path(wide);
+#else
+  fs_path = std::filesystem::path(path);
+#endif
+
+  std::ifstream input(fs_path, std::ios::binary);
+  if (!input.is_open()) {
+    LOG_WARN("Failed to open custom signaling CA file: {}", path);
+    return false;
+  }
+  std::string pem((std::istreambuf_iterator<char>(input)),
+                  std::istreambuf_iterator<char>());
+  if (pem.empty()) {
+    LOG_WARN("Custom signaling CA file is empty: {}", path);
+    return false;
+  }
+
+  BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+  if (!bio) {
+    LOG_WARN("Failed to allocate BIO for custom signaling CA: {}", path);
+    return false;
+  }
+
+  int loaded = 0;
+  while (X509* cert = PEM_read_bio_X509_AUX(bio, nullptr, nullptr, nullptr)) {
+    if (X509_STORE_add_cert(store, cert) == 1) {
+      ++loaded;
+    } else {
+      const unsigned long err = ERR_peek_last_error();
+      if (ERR_GET_REASON(err) == X509_R_CERT_ALREADY_IN_HASH_TABLE) {
+        ++loaded;
+      }
+      ERR_clear_error();
+    }
+    X509_free(cert);
+  }
+  ERR_clear_error();
+  BIO_free(bio);
+
+  if (loaded == 0) {
+    LOG_WARN("No valid PEM certificates found in custom signaling CA: {}", path);
+    return false;
+  }
+  LOG_INFO("Loaded {} custom signaling CA certificate(s) from {}", loaded, path);
+  return true;
+}
+
 
 bool WsClient::VerifyTlsWithSystemTrust(X509_STORE_CTX* store_ctx,
                                        const std::string& uri) {
