@@ -114,6 +114,23 @@ void MiniRtcDestroyPeer(MiniRtcPeerPtr** peer_ptr) {
   *peer_ptr = nullptr;
 }
 
+int MiniRtcSetSignalingProxy(MiniRtcPeerPtr* peer, MiniRtcProxyMode mode,
+                             const char* host, int port) {
+  if (!peer || !peer->peer_connection) return -1;
+  if (mode == MiniRtcProxyHttp || mode == MiniRtcProxySocks5) {
+    if (!host || !*host || port < 1 || port > 65535) return -1;
+    const std::string_view address(host);
+    if (address.size() > 253 || address.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_:[]") != address.npos) return -1;
+  } else if ((mode != MiniRtcProxyDirect && mode != MiniRtcProxyUnavailable) || host || port) {
+    return -1;
+  }
+  peer->pc_params.signaling_proxy_mode = mode;
+  peer->pc_params.signaling_proxy_host = host ? host : "";
+  peer->pc_params.signaling_proxy_port = port;
+  return 0;
+}
+
 int MiniRtcInit(MiniRtcPeerPtr* peer_ptr) {
   if (!peer_ptr || !peer_ptr->peer_connection) {
     LOG_ERROR("Peer connection not created");
@@ -218,6 +235,32 @@ int MiniRtcDisconnectPeerConnection(MiniRtcPeerPtr* peer_ptr,
   }
   return peer_ptr->peer_connection->DisconnectPeer(transmission_id,
                                                    remote_user_id);
+}
+
+uint64_t MiniRtcGetConnectedPeerInstance(MiniRtcPeerPtr* peer, const char* id) {
+  return peer && peer->peer_connection && id ? peer->peer_connection->ConnectedPeerInstance(id) : 0;
+}
+
+int MiniRtcDisconnectPeerInstance(MiniRtcPeerPtr* peer, const char* id, uint64_t instance) {
+  return peer && peer->peer_connection && id ? peer->peer_connection->DisconnectPeerInstance(id, instance) : -1;
+}
+
+int MiniRtcRequirePeerAdmission(MiniRtcPeerPtr* peer, bool enabled) {
+  return peer && peer->peer_connection
+      ? peer->peer_connection->RequireHostAdmission(enabled) : -1;
+}
+
+int MiniRtcAdmitPeerInstance(MiniRtcPeerPtr* peer, const char* id, uint64_t instance) {
+  return peer && peer->peer_connection && id
+      ? peer->peer_connection->AdmitPeerInstance(id, instance) : -1;
+}
+
+int MiniRtcSendPeerAdmissionData(MiniRtcPeerPtr* peer, const char* id,
+    uint64_t instance, const char* data, size_t size, const char* stream_id,
+    bool reliable) {
+  return peer && peer->peer_connection && id && stream_id
+      ? peer->peer_connection->SendPeerAdmissionData(id, instance, data, size,
+                                                     stream_id, reliable) : -1;
 }
 
 int MiniRtcAddVideoStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id) {

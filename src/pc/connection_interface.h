@@ -7,6 +7,8 @@
 #ifndef _CONNECTION_INTERFACE_H_
 #define _CONNECTION_INTERFACE_H_
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <optional>
@@ -71,6 +73,7 @@ struct ConnectionCallbacks {
       on_connection_status;
   MiniRtcOnNetStatusReport on_net_status_report;
   void* user_data = nullptr;
+  std::function<bool()> on_receive_admitted;
   MiniRtcOnReceiveEncodedVideo on_receive_encoded_video = nullptr;
   std::function<void(bool relay)> on_selected_route;
 };
@@ -103,6 +106,9 @@ class ConnectionInterface {
  public:
   ConnectionInterface() {}
   virtual ~ConnectionInterface() {}
+  const uint64_t instance_id = next_instance_.fetch_add(1, std::memory_order_relaxed);
+  virtual const std::string& RouteGeneration() const = 0;
+  std::atomic<bool> host_admitted{false};
 
   virtual int Init() = 0;
 
@@ -132,6 +138,9 @@ class ConnectionInterface {
                                     const char* stream_id) = 0;
 
   virtual void ProcessIceWorkMsg(const IceWorkMsg& msg) = 0;
+
+ private:
+  inline static std::atomic<uint64_t> next_instance_{1};
 };
 }  // namespace minirtc
 

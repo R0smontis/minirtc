@@ -96,11 +96,13 @@ class IceTransport {
   void SetOnReceiveFunc(OnReceiveVideo on_receive_video,
                         OnReceiveAudio on_receive_audio,
                         OnReceiveData on_receive_data,
-                        MiniRtcOnReceiveEncodedVideo encoded = nullptr) {
+                        MiniRtcOnReceiveEncodedVideo encoded = nullptr,
+                        std::function<bool()> admitted = {}) {
     on_receive_video_ = on_receive_video;
     on_receive_encoded_video_ = encoded;
     on_receive_audio_ = on_receive_audio;
     on_receive_data_ = on_receive_data;
+    on_receive_admitted_ = std::move(admitted);
   }
 
   void SetOnReceiveNetStatusReportFunc(
@@ -249,7 +251,7 @@ class IceTransport {
   bool use_reliable_ice_ = false;
   MiniRtcTurnMode turn_mode_ = MiniRtcTurnMode::MiniRtcTurnDisabled;
   bool enable_srtp_ = true;
-  bool audio_data_srtp_enabled_ = false;
+  std::atomic<bool> audio_data_srtp_enabled_{false};
   MiniRtcVideoContentType video_content_type_ = MiniRtcVideoContentType::ScreenContent;
   MiniRtcVideoQuality video_quality_ = MiniRtcVideoQualityHigh;
   int video_frame_rate_ = 60;
@@ -306,6 +308,8 @@ class IceTransport {
   std::function<void(bool)> on_selected_route_;
   std::mutex selected_pair_mutex_;
   TraversalType traversal_type_ = TraversalType::TUnknown;
+  uint8_t configured_turn_transports_ = 0;
+  uint8_t selected_forced_turn_ = 0;
   std::string local_endpoint_;
   std::string remote_endpoint_;
   void* user_data_ = nullptr;
@@ -323,6 +327,7 @@ class IceTransport {
   MiniRtcOnReceiveEncodedVideo on_receive_encoded_video_ = nullptr;
   OnReceiveAudio on_receive_audio_ = nullptr;
   OnReceiveData on_receive_data_ = nullptr;
+  std::function<bool()> on_receive_admitted_;
 
   std::function<void(std::string, const std::string&)> on_ice_status_change_ =
       nullptr;

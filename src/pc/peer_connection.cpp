@@ -434,6 +434,8 @@ int PeerConnection::Init(PeerConnectionParams params) {
   if (!signal_server_ca_cert_path_.empty()) {
     ws_transport_->SetCustomCaCertPath(signal_server_ca_cert_path_);
   }
+  ws_transport_->SetProxy(params.signaling_proxy_mode, std::move(params.signaling_proxy_host),
+                          params.signaling_proxy_port);
   signal_sender_ = std::make_shared<CallbackSignalSender>(
       [ws = ws_transport_](const std::string& message) {
         if (ws->GetStatus() != WsStatus::WsOpened) return -1;
@@ -654,6 +656,67 @@ int PeerConnection::DisconnectPeer(const std::string& transmission_id,
   return result;
 }
 
+int PeerConnection::RequireHostAdmission(bool enabled) {
+  std::unique_lock lock(peer_connection_map_mutex_);
+  host_admission_required_ = enabled;
+  if (enabled)
+    for (auto& [_, connection] : peer_connection_map_)
+      if (connection) connection->host_admitted.store(false, std::memory_order_release);
+  return 0;
+}
+
+int PeerConnection::AdmitPeerInstance(const std::string& id, uint64_t instance) {
+  if (id.empty() || !instance) return -1;
+  std::unique_lock lock(peer_connection_map_mutex_);
+  const auto it = peer_connection_map_.find(id);
+  if (it == peer_connection_map_.end() || !it->second ||
+      it->second->instance_id != instance || !connected_peers_.count(id)) return -1;
+  it->second->host_admitted.store(true, std::memory_order_release);
+  return 0;
+}
+
+int PeerConnection::SendPeerAdmissionData(const std::string& id, uint64_t instance,
+    const char* data, size_t size, const char* stream_id, bool reliable) {
+  if (id.empty() || !instance || !data || !size || !stream_id) return -1;
+  std::shared_lock lock(peer_connection_map_mutex_);
+  const auto it = peer_connection_map_.find(id);
+  if (it == peer_connection_map_.end() || !it->second ||
+      it->second->instance_id != instance ||
+      (host_admission_required_ && !it->second->host_admitted.load(std::memory_order_acquire)))
+    return -1;
+  return reliable ? it->second->SendReliableDataFrame(data, size, stream_id)
+                  : it->second->SendDataFrame(data, size, stream_id);
+}
+
+uint64_t PeerConnection::ConnectedPeerInstance(const std::string& remote_user_id) {
+  std::shared_lock lock(peer_connection_map_mutex_);
+  const auto it = peer_connection_map_.find(remote_user_id);
+  return it != peer_connection_map_.end() && connected_peers_.count(remote_user_id)
+      ? it->second->instance_id : 0;
+}
+
+int PeerConnection::DisconnectPeerInstance(const std::string& remote_user_id, uint64_t instance) {
+  std::shared_ptr<ConnectionInterface> connection;
+  {
+    std::shared_lock lock(peer_connection_map_mutex_);
+    const auto it = peer_connection_map_.find(remote_user_id);
+    if (!instance || it == peer_connection_map_.end() || it->second->instance_id != instance)
+      return -1;
+    connection = it->second;
+    const auto& generation = connection->RouteGeneration();
+    if (!generation.empty() && ws_transport_ && ws_transport_->GetStatus() == WsStatus::WsOpened) {
+      // A legacy server ignores this distinct command. An unscoped kick could
+      // otherwise remove a guest that already rejoined on the same device ID.
+      ws_transport_->Send(json{{"type", "disconnect_session"}, {"remote_user_id", remote_user_id},
+                               {"route_generation", generation}}.dump());
+    }
+  }
+  if (!RetirePeerConnection(remote_user_id, connection, MiniRtcConnectionClosed)) return -1;
+  if (on_connection_status_)
+    on_connection_status_(MiniRtcConnectionClosed, remote_user_id.data(), remote_user_id.size(), user_data_);
+  return 0;
+}
+
 int PeerConnection::AddVideoStream(const char* stream_id) {
   LOG_DEBUG("Add video stream [{}]", stream_id);
   media_stream_ids_.video.push_back(stream_id);
@@ -721,6 +784,14 @@ PeerConnection::CreateManagedPeerConnection(const std::string& remote_user_id,
           signal_sender_->Send(report.dump());
         };
   }
+  callbacks.on_receive_admitted = [this, remote_user_id, weak_connection] {
+    const auto connection = weak_connection->lock();
+    if (!connection) return false;
+    std::shared_lock lock(peer_connection_map_mutex_);
+    const auto current = peer_connection_map_.find(remote_user_id);
+    return current != peer_connection_map_.end() && current->second == connection &&
+        (!host_admission_required_ || connection->host_admitted.load(std::memory_order_acquire));
+  };
   callbacks.on_connection_status = [this, remote_user_id, weak_connection](
                                        MiniRtcConnectionStatus status,
                                        const char* peer_id, size_t peer_id_size,
@@ -749,16 +820,12 @@ PeerConnection::CreateManagedPeerConnection(const std::string& remote_user_id,
       return;
     }
 
-    if (!IsCurrentPeerConnection(remote_user_id, connection)) {
-      // A managed connection can be removed before its transport finishes
-      // shutting down. Ignore those late callbacks so callers observe one
-      // authoritative terminal transition for that connection generation.
-      return;
-    }
-
+    if (status != MiniRtcConnectionConnected && !IsCurrentPeerConnection(remote_user_id, connection)) return;
     if (status == MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
       {
         std::unique_lock lock(peer_connection_map_mutex_);
+        const auto current = peer_connection_map_.find(remote_user_id);
+        if (current == peer_connection_map_.end() || current->second != connection) return;
         connected_peers_.insert(remote_user_id);
       }
       ReportSessions();
@@ -799,10 +866,12 @@ bool PeerConnection::RetirePeerConnection(
       terminal_connection_cleanup_queue_.push(connection);
     }
     peer_connection_map_.erase(it);
-    connected_peers_.erase(remote_user_id);
+    const bool was_connected = connected_peers_.erase(remote_user_id) != 0;
     session_routes_.erase(remote_user_id);
     auto ticket = session_tickets_.find(remote_user_id);
-    if (ticket != session_tickets_.end()) {
+    // A replacement ticket can arrive before teardown of the previous ICE transport.
+    if (ticket != session_tickets_.end() && (ticket->second.contains("route_generation")
+            ? ticket->second["route_generation"] == connection->RouteGeneration() : was_connected)) {
       auto report = ticket->second;
       report["type"] = "session_report"; report["alive"] = false;
       if (ws_transport_ && ws_transport_->GetStatus() == WsStatus::WsOpened)
@@ -1020,9 +1089,9 @@ int PeerConnection::SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
                                    const char* stream_id) {
   std::shared_lock lock(peer_connection_map_mutex_);
   for (auto& peer_connection : peer_connection_map_) {
-    if (peer_connection.second) {
+    if (peer_connection.second &&
+        (!host_admission_required_ || peer_connection.second->host_admitted.load(std::memory_order_acquire)))
       peer_connection.second->SendAudioFrame(audio_frame, stream_id);
-    }
   }
 
   return 0;
@@ -1032,9 +1101,9 @@ int PeerConnection::SendDataFrame(const char* data, size_t size,
                                   const char* stream_id) {
   std::shared_lock lock(peer_connection_map_mutex_);
   for (auto& peer_connection : peer_connection_map_) {
-    if (peer_connection.second) {
+    if (peer_connection.second &&
+        (!host_admission_required_ || peer_connection.second->host_admitted.load(std::memory_order_acquire)))
       peer_connection.second->SendDataFrame(data, size, stream_id);
-    }
   }
 
   return 0;
@@ -1044,9 +1113,9 @@ int PeerConnection::SendReliableDataFrame(const char* data, size_t size,
                                           const char* stream_id) {
   std::shared_lock lock(peer_connection_map_mutex_);
   for (auto& peer_connection : peer_connection_map_) {
-    if (peer_connection.second) {
+    if (peer_connection.second &&
+        (!host_admission_required_ || peer_connection.second->host_admitted.load(std::memory_order_acquire)))
       peer_connection.second->SendReliableDataFrame(data, size, stream_id);
-    }
   }
 
   return 0;
@@ -1059,14 +1128,11 @@ int PeerConnection::SendVideoFrameToPeer(const MiniRtcVideoFrame* video_frame,
   std::shared_lock lock(peer_connection_map_mutex_);
   auto it = peer_connection_map_.find(
       std::string(remote_peer_id, remote_peer_id_size));
-  if (it != peer_connection_map_.end() && it->second) {
-    it->second->SendVideoFrame(video_frame, stream_id);
-  } else {
-    LOG_WARN("SendVideoFrame failed, remote peer not found");
-    return -1;
-  }
-
-  return 0;
+  if (it != peer_connection_map_.end() && it->second &&
+      (!host_admission_required_ || it->second->host_admitted.load(std::memory_order_acquire)))
+    return it->second->SendVideoFrame(video_frame, stream_id);
+  LOG_WARN("SendVideoFrame failed, remote peer missing or not admitted");
+  return -1;
 }
 
 int PeerConnection::SendAudioFrameToPeer(const MiniRtcAudioFrame* audio_frame,
@@ -1076,14 +1142,11 @@ int PeerConnection::SendAudioFrameToPeer(const MiniRtcAudioFrame* audio_frame,
   std::shared_lock lock(peer_connection_map_mutex_);
   auto it = peer_connection_map_.find(
       std::string(remote_peer_id, remote_peer_id_size));
-  if (it != peer_connection_map_.end() && it->second) {
-    it->second->SendAudioFrame(audio_frame, stream_id);
-  } else {
-    LOG_WARN("SendAudioFrame failed, remote peer not found");
-    return -1;
-  }
-
-  return 0;
+  if (it != peer_connection_map_.end() && it->second &&
+      (!host_admission_required_ || it->second->host_admitted.load(std::memory_order_acquire)))
+    return it->second->SendAudioFrame(audio_frame, stream_id);
+  LOG_WARN("SendAudioFrame failed, remote peer missing or not admitted");
+  return -1;
 }
 
 int PeerConnection::SendDataFrameToPeer(const char* data, size_t size,
@@ -1093,14 +1156,11 @@ int PeerConnection::SendDataFrameToPeer(const char* data, size_t size,
   std::shared_lock lock(peer_connection_map_mutex_);
   auto it = peer_connection_map_.find(
       std::string(remote_peer_id, remote_peer_id_size));
-  if (it != peer_connection_map_.end() && it->second) {
-    it->second->SendDataFrame(data, size, stream_id);
-  } else {
-    LOG_WARN("SendDataFrame failed, remote peer not found");
-    return -1;
-  }
-
-  return 0;
+  if (it != peer_connection_map_.end() && it->second &&
+      (!host_admission_required_ || it->second->host_admitted.load(std::memory_order_acquire)))
+    return it->second->SendDataFrame(data, size, stream_id);
+  LOG_WARN("SendDataFrame failed, remote peer missing or not admitted");
+  return -1;
 }
 
 int PeerConnection::SendReliableDataFrameToPeer(const char* data, size_t size,
@@ -1110,14 +1170,11 @@ int PeerConnection::SendReliableDataFrameToPeer(const char* data, size_t size,
   std::shared_lock lock(peer_connection_map_mutex_);
   auto it = peer_connection_map_.find(
       std::string(remote_peer_id, remote_peer_id_size));
-  if (it != peer_connection_map_.end() && it->second) {
+  if (it != peer_connection_map_.end() && it->second &&
+      (!host_admission_required_ || it->second->host_admitted.load(std::memory_order_acquire)))
     return it->second->SendReliableDataFrame(data, size, stream_id);
-  } else {
-    LOG_WARN("SendReliableDataFrame failed, remote peer not found");
-    return -1;
-  }
-
-  return 0;
+  LOG_WARN("SendReliableDataFrame failed, remote peer missing or not admitted");
+  return -1;
 }
 
 int PeerConnection::SendSignalMessage(const char* message, size_t size) {
@@ -1266,6 +1323,23 @@ void PeerConnection::ProcessSignal(const std::string& signal) {
   std::string type = j["type"];
   // LOG_INFO("signal type: {}", type);
   switch (HASH_STRING_PIECE(type.c_str())) {
+    case "session_disconnected"_H: {
+      const auto id = j.find("user_id"), generation = j.find("route_generation");
+      if (id == j.end() || !id->is_string() || generation == j.end() || !generation->is_string()) break;
+      const auto& remote = id->get_ref<const std::string&>();
+      const auto& expected = generation->get_ref<const std::string&>();
+      std::shared_ptr<ConnectionInterface> connection;
+      {
+        std::shared_lock lock(peer_connection_map_mutex_);
+        const auto current = peer_connection_map_.find(remote);
+        if (expected.empty() || current == peer_connection_map_.end() ||
+            current->second->RouteGeneration() != expected) break;
+        connection = current->second;
+      }
+      if (RetirePeerConnection(remote, connection, MiniRtcConnectionClosed) && on_connection_status_)
+        on_connection_status_(MiniRtcConnectionClosed, remote.data(), remote.size(), user_data_);
+      break;
+    }
     case "session_ticket"_H: {
       bool valid = true;
       for (const char* key : {"transmission_id", "host_id", "guest_id", "token"})

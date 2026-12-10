@@ -90,6 +90,9 @@ typedef struct PeerConnectionParams {
   // negotiated codec) are enforced downstream in the transport.
   MiniRtcVideoChromaFormat video_chroma_format = MiniRtcVideoChromaFormat::Yuv420;
   const char* signal_server_ca_cert_path = nullptr;
+  MiniRtcProxyMode signaling_proxy_mode = MiniRtcProxyDirect;
+  std::string signaling_proxy_host;
+  int signaling_proxy_port = 0;
 } PeerConnectionParams;
 
 class PeerConnection {
@@ -114,6 +117,13 @@ class PeerConnection {
   int Leave(const std::string& transmission_id);
   int DisconnectPeer(const std::string& transmission_id,
                       const std::string& remote_user_id);
+  uint64_t ConnectedPeerInstance(const std::string& remote_user_id);
+  int DisconnectPeerInstance(const std::string& remote_user_id, uint64_t instance);
+  int RequireHostAdmission(bool enabled);
+  int AdmitPeerInstance(const std::string& remote_user_id, uint64_t instance);
+  int SendPeerAdmissionData(const std::string& remote_user_id, uint64_t instance,
+                            const char* data, size_t size,
+                            const char* stream_id, bool reliable);
 
   int AddVideoStream(const char* stream_id);
   int AddAudioStream(const char* stream_id);
@@ -278,6 +288,7 @@ class PeerConnection {
   void* user_data_ = nullptr;
 
   bool inited_ = false;
+  bool host_admission_required_ = false;
   bool direct_ = false;
   bool direct_offerer_ = false;
   bool direct_started_ = false;
@@ -328,6 +339,7 @@ class PeerConnection {
 
   std::unordered_set<std::string> internal_signal_types_{
       "session_ticket", "session_resumed",
+      "session_disconnected",
       "login",
       "transmission_id",
       "user_join_transmission",

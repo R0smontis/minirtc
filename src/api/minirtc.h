@@ -446,6 +446,13 @@ typedef struct MiniRtcNetTrafficStats {
   int32_t video_target_delay_ms = -1;
   /// Reserved mirror for audio; -1 until an audio target delay is reported.
   int32_t audio_target_delay_ms = -1;
+  /// Negotiated audio/data SRTP with installed DTLS keys. Legacy peers can
+  /// encrypt video only even when srtp_active is true.
+  bool audio_data_srtp_active = false;
+  /// TURN transports offered by signaling for this connection: UDP=1, TCP=2.
+  uint8_t turn_transports = 0;
+  /// Selected local relay under a transport-exclusive TURN policy (UDP=1, TCP=2).
+  uint8_t selected_forced_turn = 0;
 } MiniRtcNetTrafficStats;
 
 // -----------------------------------------------------------------------------
@@ -802,6 +809,18 @@ MINIRTC_API MiniRtcPeerPtr* MiniRtcCreatePeerWithLogDirectory(
 MINIRTC_API MiniRtcPeerPtr* MiniRtcCreatePeerWithVideoCodec(
     const MiniRtcParams* params, const char* log_directory, MiniRtcVideoCodec codec);
 
+// Set before MiniRtcInit. Only signaling is tunneled; ICE/media are unchanged.
+// An HTTP CONNECT or SOCKS5 endpoint requires no credentials. Use null host
+// with direct/unavailable; unavailable fails closed rather than connecting.
+enum MiniRtcProxyMode {
+  MiniRtcProxyDirect = 0,
+  MiniRtcProxyHttp = 1,
+  MiniRtcProxySocks5 = 2,
+  MiniRtcProxyUnavailable = 3,
+};
+MINIRTC_API int MiniRtcSetSignalingProxy(MiniRtcPeerPtr* peer, MiniRtcProxyMode mode,
+                                        const char* host, int port);
+
 /**
  * @brief Read configuration and start asynchronous signaling/login.
  * @return -1 for an invalid peer; otherwise 0 in the current wrapper, which
@@ -873,6 +892,18 @@ MINIRTC_API int MiniRtcLeaveConnection(MiniRtcPeerPtr* peer_ptr, const char* tra
  */
 MINIRTC_API int MiniRtcDisconnectPeerConnection(
     MiniRtcPeerPtr* peer_ptr, const char* transmission_id, const char* remote_user_id);
+
+/** Local identity of the currently connected transport. Zero means absent. */
+MINIRTC_API uint64_t MiniRtcGetConnectedPeerInstance(MiniRtcPeerPtr* peer, const char* remote_user_id);
+/** Retire only that transport. A replaced instance returns -1 without affecting its successor. */
+MINIRTC_API int MiniRtcDisconnectPeerInstance(MiniRtcPeerPtr* peer, const char* remote_user_id, uint64_t instance);
+MINIRTC_API int MiniRtcRequirePeerAdmission(MiniRtcPeerPtr* peer, bool enabled);
+MINIRTC_API int MiniRtcAdmitPeerInstance(MiniRtcPeerPtr* peer,
+                                         const char* remote_user_id,
+                                         uint64_t instance);
+MINIRTC_API int MiniRtcSendPeerAdmissionData(
+    MiniRtcPeerPtr* peer, const char* remote_user_id, uint64_t instance,
+    const char* data, size_t size, const char* stream_id, bool reliable);
 
 /**
  * @brief Send an application-supplied payload over the open signaling socket.

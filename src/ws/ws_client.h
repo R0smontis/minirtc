@@ -21,17 +21,39 @@
 #include "websocketpp/client.hpp"
 #include "websocketpp/common/memory.hpp"
 #include "websocketpp/config/asio_client.hpp"
+#include "minirtc.h"
+#include "socks5_connect.h"
 #ifndef NDEBUG
 #include "ws_connection_diagnostics.h"
 #endif
+
+template<class Config>
+class WsProxyEndpoint : public websocketpp::transport::asio::endpoint<Config> {
+  using Base = websocketpp::transport::asio::endpoint<Config>;
+
+ public:
+  MiniRtcProxyMode proxy_mode = MiniRtcProxyDirect;
+  std::string proxy_host;
+  int proxy_port = 0;
+
+ protected:
+  void async_connect(typename Base::transport_con_ptr connection, websocketpp::uri_ptr target,
+                     websocketpp::transport::connect_handler callback) {
+    if (proxy_mode == MiniRtcProxySocks5) {
+      std::make_shared<minirtc::Socks5Connect<typename Base::transport_con_ptr>>(
+          std::move(connection), std::move(target), std::move(callback))->Start(proxy_host, proxy_port);
+      return;
+    }
+    Base::async_connect(std::move(connection), std::move(target), std::move(callback));
+  }
+};
 
 struct WsClientConfig : websocketpp::config::asio_tls_client {
   struct transport_config
       : websocketpp::config::asio_tls_client::transport_config {
     static const long timeout_socket_post_init = 10000;
   };
-  using transport_type =
-      websocketpp::transport::asio::endpoint<transport_config>;
+  using transport_type = WsProxyEndpoint<transport_config>;
 };
 typedef websocketpp::client<WsClientConfig> client;
 typedef websocketpp::lib::shared_ptr<websocketpp::lib::asio::ssl::context>
@@ -61,6 +83,11 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
   void Shutdown();
   void SetCustomCaCertPath(std::string path) {
     custom_ca_cert_path_ = std::move(path);
+  }
+  void SetProxy(MiniRtcProxyMode mode, std::string host, int port) {
+    proxy_mode_ = mode;
+    proxy_host_ = std::move(host);
+    proxy_port_ = port;
   }
 
   int Connect(const std::string& uri);
@@ -181,6 +208,9 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
 
   std::string uri_;
   std::string custom_ca_cert_path_;
+  MiniRtcProxyMode proxy_mode_ = MiniRtcProxyDirect;
+  std::string proxy_host_;
+  int proxy_port_ = 0;
   std::shared_ptr<CallbackQueue> callbacks_ = std::make_shared<CallbackQueue>();
   std::thread callback_thread_;
   std::atomic<int64_t> callback_queue_ms_{0}, callback_execution_ms_{0};
