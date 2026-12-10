@@ -336,6 +336,10 @@ int IceTransport::SetLocalCapabilities(
 int IceTransport::InitIceTransmission(
     const IceServerConfiguration& ice_config) {
   if (!direct_policy_.enabled() && !ice_config.Fresh()) return -1;
+  configured_turn_transports_ = 0;
+  for (const auto& server : ice_config.servers) {
+    if (server.turn) configured_turn_transports_ |= server.tcp ? 2 : 1;
+  }
   ice_agent_ = std::make_unique<IceAgent>(
       offer_peer_, use_trickle_ice_, use_reliable_ice_, turn_mode_,
       enable_srtp_, ice_config, direct_policy_);
@@ -583,6 +587,11 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
     std::lock_guard lock(selected_pair_mutex_);
     previous = traversal_type_;
     traversal_type_ = relay ? TraversalType::TRelay : TraversalType::TP2P;
+    selected_forced_turn_ = 0;
+    if (local->type == NICE_CANDIDATE_TYPE_RELAYED) {
+      if (turn_mode_ == MiniRtcTurnForceUdp) selected_forced_turn_ = 1;
+      if (turn_mode_ == MiniRtcTurnForceTcp) selected_forced_turn_ = 2;
+    }
     local_endpoint_ = relay ? "" : local_address;
     remote_endpoint_ = relay ? "" : remote_address;
   }
@@ -627,6 +636,9 @@ void IceTransport::ReportNetworkStats(MiniRtcNetTrafficStats& stats) {
   {
     std::lock_guard lock(selected_pair_mutex_);
     mode = static_cast<MiniRtcTraversalMode>(traversal_type_);
+    stats.selected_forced_turn = selected_forced_turn_;
+    stats.turn_transports = configured_turn_transports_;
+    stats.audio_data_srtp_active = stats.srtp_active && audio_data_srtp_enabled_.load();
     std::snprintf(stats.local_endpoint, sizeof(stats.local_endpoint), "%s",
                   local_endpoint_.c_str());
     std::snprintf(stats.remote_endpoint, sizeof(stats.remote_endpoint), "%s",
@@ -715,9 +727,12 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
     ssrc = GetRtpSsrc(buffer, size);
   }
 
+  const bool receive_admitted = !on_receive_admitted_ || on_receive_admitted_();
   if (CheckIsVideoPacket(buffer, size)) {
+    if (!receive_admitted) return;
     ice_transport_controller_->OnReceiveVideoRtpPacket(buffer, size, ssrc);
   } else if (CheckIsAudioPacket(buffer, size)) {
+    if (!receive_admitted) return;
     ice_transport_controller_->OnReceiveAudioRtpPacket(buffer, size, ssrc);
   } else if (CheckIsDataPacket(buffer, size)) {
     for (const auto& kv : data_senders_ssrc_) {
@@ -1528,6 +1543,11 @@ bool IceTransport::NegotiateSrtp(const std::string& remote_sdp,
   }
   const bool enable_srtp = enable_srtp_ && remote_has_fingerprint;
   const bool audio_data_srtp = enable_srtp && *capability;
+  if (enable_srtp_ && (turn_mode_ == MiniRtcTurnForceTcp || turn_mode_ == MiniRtcTurnForceUdp) &&
+      !audio_data_srtp) {
+    LOG_WARN("Forced encrypted TURN cannot carry this peer's unprotected audio or data");
+    return false;
+  }
   if (direct_policy_.enabled() && (!enable_srtp || !audio_data_srtp)) {
     if (direct_error_) direct_error_(MiniRtcDirectRequiredCryptoUnsupported);
     return false;

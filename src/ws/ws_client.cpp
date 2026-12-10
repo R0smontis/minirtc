@@ -6,9 +6,7 @@
 #include <random>
 #include <thread>
 #include <vector>
-#if defined(__ANDROID__)
 #include <asio/ssl/host_name_verification.hpp>
-#endif
 
 #include "log.h"
 
@@ -463,6 +461,10 @@ int WsClient::Connect(const std::string& uri) {
   uri_ = uri;
 
   StartCallbacks();
+  if (proxy_mode_ == MiniRtcProxyUnavailable) {
+    SetStatus(WsFailed);
+    return -1;
+  }
   tls_failure_count_ = 0;
 #ifndef NDEBUG
   const auto diagnostics = std::make_shared<WsConnectionDiagnostics>(
@@ -478,6 +480,9 @@ int WsClient::Connect(const std::string& uri) {
   // Shutdown and the next retry can stop any published endpoint. Initialize
   // its I/O service first so that a setup exception leaves teardown safe.
   auto endpoint = std::make_shared<client>();
+  endpoint->proxy_mode = proxy_mode_;
+  endpoint->proxy_host = proxy_host_;
+  endpoint->proxy_port = proxy_port_;
   endpoint->init_asio();
   endpoint->start_perpetual();
   {
@@ -510,6 +515,15 @@ int WsClient::Connect(const std::string& uri) {
     LOG_ERROR("get_connection error: {}", ec.message());
     StopThreads();
     return -1;
+  }
+  if (proxy_mode_ == MiniRtcProxyHttp) {
+    con->set_proxy("http://" + proxy_host_ + ":" + std::to_string(proxy_port_), ec);
+    if (ec) {
+      SetStatus(WsFailed);
+      StopThreads();
+      return -1;
+    }
+    con->set_proxy_timeout(8000);
   }
 
 #ifndef NDEBUG
@@ -757,16 +771,17 @@ bool WsClient::OnTlsVerify(bool preverified,
     return true;
   }
 
+  // A valid chain alone does not authenticate the endpoint, including when
+  // a user-configured proxy supplied the connection.
+  if (preverified && (proxy_mode_ != MiniRtcProxyDirect
 #if defined(__ANDROID__)
-  // A valid CA chain alone does not authenticate the configured endpoint.
-  // Verify DNS names and IP SANs using the same host used by WebSocket SNI.
-  if (preverified &&
-      !websocketpp::lib::asio::ssl::host_name_verification(
+                      || true
+#endif
+                      ) && !websocketpp::lib::asio::ssl::host_name_verification(
           websocketpp::uri(uri_).get_host())(preverified, ctx)) {
     X509_STORE_CTX_set_error(ctx.native_handle(), X509_V_ERR_HOSTNAME_MISMATCH);
     preverified = false;
   }
-#endif
   if (!preverified) {
 #if defined(__ANDROID__)
     LogTlsVerificationError(ctx.native_handle());
@@ -867,6 +882,7 @@ void WsClient::OnFail(client* c, websocketpp::connection_hdl hdl) {
     if (!shutdown_) ScheduleReconnect(false);
   } else {
     LOG_WARN("Connection failed (non-TLS error): {}", error_msg);
+    if (proxy_mode_ != MiniRtcProxyDirect) SetStatus(WsFailed);
     if (!shutdown_) {
       AsyncReConnect();
     }

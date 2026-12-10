@@ -197,9 +197,7 @@ int MiniRtcConnection::SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
     return -1;
   }
 
-  ice_transport_->SendAudioFrame(audio_frame, stream_id ? stream_id : "");
-
-  return 0;
+  return ice_transport_->SendAudioFrame(audio_frame, stream_id ? stream_id : "");
 }
 
 int MiniRtcConnection::SendDataFrame(const char* data, size_t size,
@@ -292,7 +290,8 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       ice_transport_->SetOnReceiveFunc(callbacks_.on_receive_video_frame,
                                        callbacks_.on_receive_audio_buffer,
                                        callbacks_.on_receive_data_buffer,
-                                       callbacks_.on_receive_encoded_video);
+                                       callbacks_.on_receive_encoded_video,
+                                       callbacks_.on_receive_admitted);
 
       ice_transport_->SetOnSelectedRoute(callbacks_.on_selected_route);
       ice_transport_->SetOnReceiveNetStatusReportFunc(
@@ -369,7 +368,8 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       ice_transport_->SetOnReceiveFunc(callbacks_.on_receive_video_frame,
                                        callbacks_.on_receive_audio_buffer,
                                        callbacks_.on_receive_data_buffer,
-                                       callbacks_.on_receive_encoded_video);
+                                       callbacks_.on_receive_encoded_video,
+                                       callbacks_.on_receive_admitted);
 
       ice_transport_->SetOnSelectedRoute(callbacks_.on_selected_route);
       ice_transport_->SetOnReceiveNetStatusReportFunc(
@@ -400,8 +400,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       int ret = ice_transport_->SetRemoteSdp(remote_sdp);
       if (0 != ret) {
         LOG_ERROR("Set remote sdp failed");
-        if (info_.direct_policy.enabled())
-          on_ice_status_change_("failed", remote_user_id);
+        on_ice_status_change_("failed", remote_user_id);
         break;
       }
       FlushRemoteIceCandidates();
@@ -421,8 +420,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
         int ret = ice_transport_->SetRemoteSdp(remote_sdp);
         if (0 != ret) {
           LOG_ERROR("Set remote sdp failed");
-          if (info_.direct_policy.enabled())
-            on_ice_status_change_("failed", remote_user_id);
+          on_ice_status_change_("failed", remote_user_id);
           break;
         }
 

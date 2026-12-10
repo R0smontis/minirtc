@@ -221,6 +221,7 @@ target("ws")
     set_kind("object")
     add_deps("log")
     add_files("src/ws/*.cpp")
+    add_includedirs("src/api")
     add_includedirs("src/ws", {public = true})
 
 target("rtp")

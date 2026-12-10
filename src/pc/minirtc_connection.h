@@ -28,6 +28,7 @@ class MiniRtcConnection : public ConnectionInterface {
 
  public:
   int Init() override;
+  const std::string& RouteGeneration() const override { return info_.route_generation; }
 
   int ReleaseAllIceTransmission() override;
 

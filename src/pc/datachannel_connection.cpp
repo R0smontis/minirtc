@@ -600,7 +600,8 @@ DataChannelConnection::CreateDataChannelConnection(
                             callbacks = callbacks_, source = stream_id,
                             legacy_file](auto data) {
           auto owner = weak.lock();
-          if (!owner || !callbacks.on_receive_data_buffer) return;
+          if (!owner || !callbacks.on_receive_data_buffer ||
+              (callbacks.on_receive_admitted && !callbacks.on_receive_admitted())) return;
           if (legacy_file) {
             if (!std::holds_alternative<::rtc::binary>(data)) return;
             const auto size = std::get<::rtc::binary>(data).size();
@@ -720,7 +721,8 @@ std::shared_ptr<::rtc::DataChannel> DataChannelConnection::AddData(
   dc->onClosed([] { LOG_INFO("Web control channel closed"); });
   auto input = std::make_shared<WebInputRouter>([remote_user_id, callbacks](
                                                     const std::string& str) {
-    if (!callbacks.on_receive_data_buffer) return;
+    if (!callbacks.on_receive_data_buffer ||
+        (callbacks.on_receive_admitted && !callbacks.on_receive_admitted())) return;
     constexpr char source_id[] = "data-stream";
     callbacks.on_receive_data_buffer(
         str.data(), str.size(), remote_user_id.data(), remote_user_id.size(),
