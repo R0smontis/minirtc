@@ -1,6 +1,7 @@
 #include "ws_client.h"
+#include "../rtc/tls_context.h"
 
-// Platform-specific TLS certificate support for WsClient.
+// Shared platform trust loading for signaling, HTTPS and certificate inspection.
 
 #include <openssl/err.h>
 #include <openssl/x509.h>
@@ -9,8 +10,8 @@
 #include <openssl/pem.h>
 
 #ifdef _WIN32
-#include <wincrypt.h>
 #include <windows.h>
+#include <wincrypt.h>
 #endif
 
 #ifdef __APPLE__
@@ -19,19 +20,20 @@
 #include <TargetConditionals.h>
 #endif
 
-#include <vector>
+#include <asio/ip/address.hpp>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <memory>
 #include <string>
-#if defined(__ANDROID__)
-#include <cstdlib>
-#include <stdexcept>
-#endif
 
 #include "log.h"
 
 namespace minirtc {
 namespace {
+constexpr unsigned int kTlsHostnameFlags =
+    X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS;
 
 #ifdef _WIN32
 struct WindowsRootStoreLocation {
@@ -137,40 +139,21 @@ bool LoadWindowsRootCertificates(SSL_CTX* ssl_ctx) {
 
 #ifdef __APPLE__
 #if TARGET_OS_IPHONE
-std::string AppleTlsHostname(const std::string& uri) {
-  size_t start = uri.find("://");
-  start = start == std::string::npos ? 0 : start + 3;
-  size_t end = uri.find('/', start);
-  std::string authority = uri.substr(start, end - start);
-  if (!authority.empty() && authority.front() == '[') {
-    const size_t bracket = authority.find(']');
-    return bracket == std::string::npos
-               ? authority
-               : authority.substr(1, bracket - 1);
-  }
-  const size_t colon = authority.rfind(':');
-  return colon == std::string::npos ? authority : authority.substr(0, colon);
-}
-
 bool AddX509ToCertificateArray(CFMutableArrayRef certificates, X509* x509) {
   if (!certificates || !x509) {
     return false;
   }
 
-  const int der_size = i2d_X509(x509, nullptr);
+  unsigned char* der = nullptr;
+  const int der_size = i2d_X509(x509, &der);
   if (der_size <= 0) {
+    OPENSSL_free(der);
     ERR_clear_error();
     return false;
   }
 
-  std::vector<unsigned char> der(static_cast<size_t>(der_size));
-  unsigned char* cursor = der.data();
-  if (i2d_X509(x509, &cursor) != der_size) {
-    ERR_clear_error();
-    return false;
-  }
-
-  CFDataRef data = CFDataCreate(kCFAllocatorDefault, der.data(), der_size);
+  CFDataRef data = CFDataCreate(kCFAllocatorDefault, der, der_size);
+  OPENSSL_free(der);
   if (!data) {
     return false;
   }
@@ -199,14 +182,19 @@ bool VerifyWithAppleSystemTrust(X509_STORE_CTX* store_ctx,
   }
 
   X509* leaf = X509_STORE_CTX_get0_cert(store_ctx);
-  bool has_certificate = AddX509ToCertificateArray(certificates, leaf);
+  if (!AddX509ToCertificateArray(certificates, leaf)) {
+    CFRelease(certificates);
+    return false;
+  }
   STACK_OF(X509)* untrusted = X509_STORE_CTX_get0_untrusted(store_ctx);
   const int untrusted_count = untrusted ? sk_X509_num(untrusted) : 0;
   for (int index = 0; index < untrusted_count; ++index) {
     X509* certificate = sk_X509_value(untrusted, index);
-    if (certificate != leaf) {
-      has_certificate |=
-          AddX509ToCertificateArray(certificates, certificate);
+    if (X509_cmp(certificate, leaf) != 0) {
+      if (!AddX509ToCertificateArray(certificates, certificate)) {
+        CFRelease(certificates);
+        return false;
+      }
     }
   }
 
@@ -215,10 +203,13 @@ bool VerifyWithAppleSystemTrust(X509_STORE_CTX* store_ctx,
       kCFAllocatorDefault, hostname.c_str(), kCFStringEncodingUTF8);
   SecPolicyRef policy = host ? SecPolicyCreateSSL(true, host) : nullptr;
   SecTrustRef trust = nullptr;
-  if (has_certificate && policy &&
+  if (policy &&
       SecTrustCreateWithCertificates(certificates, policy, &trust) ==
           errSecSuccess &&
       trust) {
+    // The probe has already obtained the presented chain. Do not let SecTrust
+    // start unbounded AIA/OCSP network requests outside the probe deadline.
+    SecTrustSetNetworkFetchAllowed(trust, false);
     CFErrorRef error = nullptr;
     trusted = SecTrustEvaluateWithError(trust, &error);
     if (!trusted && error) {
@@ -419,61 +410,48 @@ bool LoadMacSystemAnchorCertificates(SSL_CTX* ssl_ctx) {
 #endif
 #endif
 
-bool IsTrustError(int error) {
-  return error == X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN ||
-         error == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT ||
-         error == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY ||
-         error == X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE;
-}
-
 }  // namespace
 
-void WsClient::LoadTlsSystemRootCertificates(SSL_CTX* ssl_ctx) {
+bool LoadTlsSystemRootCertificates(SSL_CTX* ssl_ctx) {
   if (!ssl_ctx) {
     LOG_WARN("Unable to load system certificates: no SSL context");
-    return;
+    return false;
   }
 
-#ifdef _WIN32
-  if (!LoadWindowsRootCertificates(ssl_ctx)) {
-    LOG_WARN("Unable to load Windows Root certificates");
-  }
-#elif defined(__OHOS__)
-  // Supplied by HarmonyOS Certificate Manager on the device, never a host CA
-  // path. Keep OpenSSL's chain and hostname verification enabled.
+#if defined(__OHOS__)
+  // Certificate Manager supplies device roots, never a build-host CA path.
   const char* directory = std::getenv("SSL_CERT_DIR");
   if (!directory || !*directory ||
       SSL_CTX_load_verify_locations(ssl_ctx, nullptr, directory) != 1) {
-    throw std::runtime_error("Unable to load HarmonyOS system trust store");
+    ERR_clear_error();
+    LOG_WARN("Unable to load HarmonyOS system trust store");
+    return false;
   }
+  return true;
 #elif defined(__ANDROID__)
-  // Android app processes inherit AT_SECURE from zygote. OpenSSL's default
-  // loader then ignores SSL_CERT_FILE via ossl_safe_getenv, even after JNI
-  // sets it. Load only the app-owned TrustManager export explicitly instead
-  // of using build-host paths or changing OpenSSL's secure-execution policy.
+  // AT_SECURE makes OpenSSL ignore SSL_CERT_FILE through ossl_safe_getenv.
+  // Explicitly load the app-owned TrustManager export supplied by JNI.
   const char* bundle = std::getenv("SSL_CERT_FILE");
   if (!bundle || !*bundle ||
       SSL_CTX_load_verify_locations(ssl_ctx, bundle, nullptr) != 1) {
-    throw std::runtime_error("Unable to load Android system trust bundle");
+    ERR_clear_error();
+    LOG_WARN("Unable to load Android system trust bundle");
+    return false;
   }
+  return true;
 #elif defined(__APPLE__) && TARGET_OS_IPHONE
-  // iOS evaluates the peer chain and hostname with SecTrust below. OpenSSL's
-  // build-host certificate paths are not an iOS trust store.
-  return;
+  // iOS cannot enumerate system anchors. Verification falls back to SecTrust.
+  return true;
 #else
-#ifdef __APPLE__
-#if !TARGET_OS_IPHONE
-  if (!LoadMacSystemAnchorCertificates(ssl_ctx)) {
-    LOG_WARN(
-        "Failed to load certificates from macOS system trust store, fallback "
-        "to OpenSSL default verify paths");
-  }
+  bool loaded = false;
+#ifdef _WIN32
+  loaded = LoadWindowsRootCertificates(ssl_ctx);
+#elif defined(__APPLE__)
+  loaded = LoadMacSystemAnchorCertificates(ssl_ctx);
 #endif
-#endif
-
-  const bool loaded_default_paths =
-      SSL_CTX_set_default_verify_paths(ssl_ctx) == 1;
-  if (!loaded_default_paths) {
+  if (SSL_CTX_set_default_verify_paths(ssl_ctx) == 1) {
+    loaded = true;
+  } else {
     LOG_WARN("Failed to load system CA certificates from default verify paths");
     ERR_clear_error();
   }
@@ -482,31 +460,25 @@ void WsClient::LoadTlsSystemRootCertificates(SSL_CTX* ssl_ctx) {
   const char* ca_bundle_paths[] = {
       "/etc/ssl/certs/ca-certificates.crt",  // Debian/Ubuntu
       "/etc/pki/tls/certs/ca-bundle.crt",    // RHEL/CentOS/Fedora
-      "/etc/ssl/ca-bundle.pem",              // openSUSE/SLES
+      "/etc/ssl/ca-bundle.pem",             // openSUSE/SLES
       "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
       "/etc/ssl/cert.pem"  // Arch, Alpine, etc.
   };
-
-  bool loaded_linux_bundle = false;
   for (const char* path : ca_bundle_paths) {
     if (SSL_CTX_load_verify_locations(ssl_ctx, path, nullptr) == 1) {
       LOG_DEBUG("Loaded Linux system CA bundle from {}", path);
-      loaded_linux_bundle = true;
+      loaded = true;
       break;
     }
     ERR_clear_error();
   }
-
-  if (!loaded_default_paths && !loaded_linux_bundle) {
-    LOG_WARN(
-        "Unable to load Linux system CA bundle from any known path; TLS "
-        "verification may fail if no custom CA is provided");
-  }
 #endif
+  if (!loaded) LOG_WARN("Unable to load system TLS trust anchors");
+  return loaded;
 #endif
 }
-bool WsClient::LoadTlsCustomCaCertificates(SSL_CTX* ssl_ctx,
-                                           const std::string& path) {
+
+bool LoadTlsCustomCaCertificates(SSL_CTX* ssl_ctx, const std::string& path) {
   if (!ssl_ctx || path.empty()) {
     return false;
   }
@@ -539,8 +511,9 @@ bool WsClient::LoadTlsCustomCaCertificates(SSL_CTX* ssl_ctx,
   }
   std::string pem((std::istreambuf_iterator<char>(input)),
                   std::istreambuf_iterator<char>());
-  if (pem.empty()) {
-    LOG_WARN("Custom signaling CA file is empty: {}", path);
+  if (pem.empty() ||
+      pem.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    LOG_WARN("Custom signaling CA file has an invalid size: {}", path);
     return false;
   }
 
@@ -570,32 +543,108 @@ bool WsClient::LoadTlsCustomCaCertificates(SSL_CTX* ssl_ctx,
     LOG_WARN("No valid PEM certificates found in custom signaling CA: {}", path);
     return false;
   }
+  // OpenSSL 3 requires PARTIAL_CHAIN to terminate verification at an explicitly
+  // trusted leaf or intermediate rather than only at a self-signed root.
+  if (X509_STORE_set_flags(store, X509_V_FLAG_PARTIAL_CHAIN) != 1) {
+    ERR_clear_error();
+    return false;
+  }
   LOG_INFO("Loaded {} custom signaling CA certificate(s) from {}", loaded, path);
   return true;
 }
 
-
-bool WsClient::VerifyTlsWithSystemTrust(X509_STORE_CTX* store_ctx,
-                                       const std::string& uri) {
-#ifdef __APPLE__
-#if TARGET_OS_IPHONE
-  return VerifyWithAppleSystemTrust(store_ctx, AppleTlsHostname(uri));
+bool ConfigureTlsContext(SSL_CTX* ssl_ctx, const std::string& custom_ca_path) {
+  if (!ssl_ctx) return false;
+  SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 |
+                                  SSL_OP_NO_COMPRESSION);
+  SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER,
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+      [](int preverified, X509_STORE_CTX* store_ctx) -> int {
+        if (preverified) return 1;
+        try {
+          X509_VERIFY_PARAM* param = X509_STORE_CTX_get0_param(store_ctx);
+          const char* hostname = X509_VERIFY_PARAM_get0_host(param, 0);
+          const auto free_ip = [](char* ip) { OPENSSL_free(ip); };
+          std::unique_ptr<char, decltype(free_ip)> ip(
+              hostname ? nullptr : X509_VERIFY_PARAM_get1_ip_asc(param), free_ip);
+          if (!hostname) hostname = ip.get();
+          if (!hostname) {
+            SSL* ssl = static_cast<SSL*>(X509_STORE_CTX_get_ex_data(
+                store_ctx, SSL_get_ex_data_X509_STORE_CTX_idx()));
+            if (ssl) hostname = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+          }
+          if (hostname && VerifyTlsWithSystemTrust(store_ctx, hostname)) {
+            X509_STORE_CTX_set_error(store_ctx, X509_V_OK);
+            return 1;
+          }
+        } catch (...) {
+          // OpenSSL callbacks must not propagate C++ exceptions.
+        }
+        return 0;
+      }
 #else
-  (void)store_ctx;
-  (void)uri;
-  return false;
+      nullptr
 #endif
+  );
+  const bool system_loaded = LoadTlsSystemRootCertificates(ssl_ctx);
+  if (!custom_ca_path.empty()) {
+    return LoadTlsCustomCaCertificates(ssl_ctx, custom_ca_path);
+  }
+  return system_loaded;
+}
+
+bool SetTlsVerificationHostname(X509_VERIFY_PARAM* param,
+                                const std::string& hostname) {
+  if (!param || hostname.empty()) return false;
+  X509_VERIFY_PARAM_set_hostflags(param, kTlsHostnameFlags);
+  asio::error_code error;
+  asio::ip::make_address(hostname, error);
+  return (error ? X509_VERIFY_PARAM_set1_host(param, hostname.c_str(),
+                                             hostname.size())
+                : X509_VERIFY_PARAM_set1_ip_asc(param, hostname.c_str())) == 1;
+}
+
+bool ConfigureTlsPeerName(SSL* ssl, const std::string& hostname) {
+  if (!ssl || !SetTlsVerificationHostname(SSL_get0_param(ssl), hostname)) {
+    return false;
+  }
+  asio::error_code error;
+  asio::ip::make_address(hostname, error);
+  // Passing nullptr removes SNI set by WebSocket++ for numeric addresses.
+  const char* sni = error ? hostname.c_str() : nullptr;
+  return SSL_set_tlsext_host_name(ssl, sni) == 1;
+}
+
+bool TlsCertificateMatchesHostname(X509* certificate,
+                                   const std::string& hostname) {
+  if (!certificate || hostname.empty()) return false;
+  asio::error_code error;
+  asio::ip::make_address(hostname, error);
+  return (error ? X509_check_host(certificate, hostname.c_str(),
+                                  hostname.size(), kTlsHostnameFlags, nullptr)
+                : X509_check_ip_asc(certificate, hostname.c_str(), 0)) == 1;
+}
+
+bool VerifyTlsWithSystemTrust(X509_STORE_CTX* store_ctx,
+                              const std::string& hostname) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+  // SecTrust must not reintroduce Common Name fallback or partial wildcards
+  // after OpenSSL rejected the endpoint's DNS/IP subject alternative names.
+  return store_ctx &&
+         TlsCertificateMatchesHostname(X509_STORE_CTX_get0_cert(store_ctx),
+                                      hostname) &&
+         VerifyWithAppleSystemTrust(store_ctx, hostname);
 #else
   (void)store_ctx;
-  (void)uri;
+  (void)hostname;
   return false;
 #endif
 }
 
-bool WsClient::LogTlsVerificationError(X509_STORE_CTX* store_ctx) {
+void WsClient::LogTlsVerificationError(X509_STORE_CTX* store_ctx) {
   if (!store_ctx) {
     LOG_ERROR("TLS certificate verify failed: no certificate store context");
-    return false;
+    return;
   }
 
   const int error = X509_STORE_CTX_get_error(store_ctx);
@@ -603,7 +652,6 @@ bool WsClient::LogTlsVerificationError(X509_STORE_CTX* store_ctx) {
   LOG_ERROR("TLS certificate verify failed: {} (err={}, depth={})",
             message ? message : "unknown", error,
             X509_STORE_CTX_get_error_depth(store_ctx));
-  return IsTrustError(error);
 }
 
 }  // namespace minirtc

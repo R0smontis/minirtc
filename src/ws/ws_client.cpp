@@ -6,8 +6,9 @@
 #include <random>
 #include <thread>
 #include <vector>
-#include <asio/ssl/host_name_verification.hpp>
+#include <openssl/x509v3.h>
 
+#include "../rtc/tls_context.h"
 #include "log.h"
 
 namespace minirtc {
@@ -532,24 +533,47 @@ int WsClient::Connect(const std::string& uri) {
                     const websocketpp::lib::asio::error_code& error) {
         diagnostics->Event(event, error);
       });
+#endif
   std::weak_ptr<client::connection_type> weak_connection = con;
   con->set_tcp_pre_init_handler(
-      [diagnostics, weak_connection](websocketpp::connection_hdl) {
+      [weak_connection
+#ifndef NDEBUG
+       , diagnostics
+#endif
+      ](websocketpp::connection_hdl) {
+        const auto connection = weak_connection.lock();
+        if (!connection) return;
+        std::string hostname = connection->get_uri()->get_host();
+        if (hostname.size() > 1 && hostname.front() == '[' &&
+            hostname.back() == ']') {
+          hostname = hostname.substr(1, hostname.size() - 2);
+        }
+        // WebSocket++ 0.8.2 sets SNI even for IP literals in pre_init. This
+        // callback runs after that hook and before the TLS handshake, so clear
+        // IP SNI and configure DNS SNI plus OpenSSL's hostname/IP verification.
+        if (!ConfigureTlsPeerName(connection->get_socket().native_handle(),
+                                  hostname)) {
+          LOG_ERROR("Unable to configure TLS endpoint verification");
+          websocketpp::lib::asio::error_code error;
+          connection->get_raw_socket().close(error);
+          return;
+        }
+#ifndef NDEBUG
         diagnostics->Event("tcp_connected");
         try {
-          if (const auto connection = weak_connection.lock()) {
-            websocketpp::lib::asio::error_code local_error, remote_error;
-            const auto local = connection->get_raw_socket().local_endpoint(local_error);
-            const auto remote = connection->get_raw_socket().remote_endpoint(remote_error);
-            const auto address = [](const auto& endpoint) {
-              return "[" + endpoint.address().to_string() + "]:" +
-                     std::to_string(endpoint.port());
-            };
-            diagnostics->Endpoints(local_error ? "unavailable" : address(local),
-                                   remote_error ? "unavailable" : address(remote));
-          }
+          websocketpp::lib::asio::error_code local_error, remote_error;
+          const auto local = connection->get_raw_socket().local_endpoint(local_error);
+          const auto remote = connection->get_raw_socket().remote_endpoint(remote_error);
+          const auto address = [](const auto& endpoint) {
+            return "[" + endpoint.address().to_string() + "]:" +
+                   std::to_string(endpoint.port());
+          };
+          diagnostics->Endpoints(local_error ? "unavailable" : address(local),
+                                 remote_error ? "unavailable" : address(remote));
         } catch (...) {}
+#endif
       });
+#ifndef NDEBUG
   diagnostics->Event("connect_dispatched");
 #endif
   SetStatus(WsConnecting);
@@ -744,53 +768,52 @@ ssl_context_ptr WsClient::OnTlsInit(websocketpp::connection_hdl) {
     ctx->set_verify_mode(asio::ssl::verify_peer |
                          asio::ssl::verify_fail_if_no_peer_cert);
 
-    LoadTlsSystemRootCertificates(ctx->native_handle());
-    if (!custom_ca_cert_path_.empty()) {
-      LoadTlsCustomCaCertificates(ctx->native_handle(), custom_ca_cert_path_);
+    if (!ConfigureTlsContext(ctx->native_handle(), custom_ca_cert_path_)) {
+      LOG_ERROR("Unable to configure TLS trust store");
+      return ssl_context_ptr();
     }
 
     std::weak_ptr<WsClient> weak_self = shared_from_this();
     ctx->set_verify_callback(
         [weak_self](bool preverified, asio::ssl::verify_context& ctx) {
-          if (auto self = weak_self.lock()) {
-            return self->OnTlsVerify(preverified, ctx);
+          try {
+            if (auto self = weak_self.lock()) {
+              return self->OnTlsVerify(preverified, ctx);
+            }
+          } catch (...) {
+            // Never propagate exceptions through OpenSSL's C callback.
           }
           return false;
         });
-  } catch (std::exception& e) {
+  } catch (const std::exception& e) {
     LOG_ERROR("TLS init error: {}", e.what());
+    return ssl_context_ptr();
   }
   return ctx;
 }
 
 bool WsClient::OnTlsVerify(bool preverified,
                            websocketpp::lib::asio::ssl::verify_context& ctx) {
-  if (!preverified &&
-      VerifyTlsWithSystemTrust(ctx.native_handle(), uri_)) {
-    tls_failure_count_ = 0;
-    return true;
+  std::string hostname = websocketpp::uri(uri_).get_host();
+  if (hostname.size() > 1 && hostname.front() == '[' && hostname.back() == ']') {
+    hostname = hostname.substr(1, hostname.size() - 2);
   }
-
-  // A valid chain alone does not authenticate the endpoint, including when
-  // a user-configured proxy supplied the connection.
-  if (preverified && (proxy_mode_ != MiniRtcProxyDirect
-#if defined(__ANDROID__)
-                      || true
-#endif
-                      ) && !websocketpp::lib::asio::ssl::host_name_verification(
-          websocketpp::uri(uri_).get_host())(preverified, ctx)) {
-    X509_STORE_CTX_set_error(ctx.native_handle(), X509_V_ERR_HOSTNAME_MISMATCH);
+  X509_STORE_CTX* store_ctx = ctx.native_handle();
+  // Check the leaf on every transport, not only Android and proxied sockets.
+  // This also preserves endpoint authentication on iOS's SecTrust fallback.
+  if (preverified && X509_STORE_CTX_get_error_depth(store_ctx) == 0 &&
+      !TlsCertificateMatchesHostname(X509_STORE_CTX_get0_cert(store_ctx),
+                                    hostname)) {
+    X509_STORE_CTX_set_error(store_ctx, X509_V_ERR_HOSTNAME_MISMATCH);
     preverified = false;
   }
+  if (!preverified && VerifyTlsWithSystemTrust(store_ctx, hostname)) {
+    X509_STORE_CTX_set_error(store_ctx, X509_V_OK);
+    preverified = true;
+  }
   if (!preverified) {
-#if defined(__ANDROID__)
-    LogTlsVerificationError(ctx.native_handle());
+    LogTlsVerificationError(store_ctx);
     SetStatus(WsTlsCertError);
-#else
-    if (LogTlsVerificationError(ctx.native_handle())) {
-      SetStatus(WsTlsCertError);
-    }
-#endif
     tls_failure_count_++;
   } else {
     tls_failure_count_ = 0;

@@ -129,14 +129,7 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
   void OnMessage(websocketpp::connection_hdl hdl, client::message_ptr msg);
 
  private:
-  static void LoadTlsSystemRootCertificates(SSL_CTX* ssl_ctx);
-  static bool LoadTlsCustomCaCertificates(SSL_CTX* ssl_ctx,
-                                          const std::string& path);
-
-  static bool VerifyTlsWithSystemTrust(X509_STORE_CTX* store_ctx,
-                                       const std::string& uri);
-
-  static bool LogTlsVerificationError(X509_STORE_CTX* store_ctx);
+  static void LogTlsVerificationError(X509_STORE_CTX* store_ctx);
 
   using Clock = std::chrono::steady_clock;
   struct Callback {

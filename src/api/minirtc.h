@@ -1173,6 +1173,32 @@ MINIRTC_API int MiniRtcReceiveDirectSignal(
 MINIRTC_API int MiniRtcCloseDirectSession(MiniRtcPeerPtr* peer);
 
 // -----------------------------------------------------------------------------
+// TLS trust and server certificate inspection
+// -----------------------------------------------------------------------------
+
+/// Release a string returned by MiniRTC. Passing nullptr is safe.
+MINIRTC_API void MiniRtcFreeString(char* str);
+
+/// Configure a borrowed OpenSSL SSL_CTX for peer verification against system
+/// roots plus an optional UTF-8 path to a PEM trust bundle. Custom certificates
+/// may be roots, intermediates or pinned leaves. Returns 0 on success, -1 on
+/// failure. Call before creating sockets; callers must also verify the endpoint
+/// hostname/IP and set SNI for DNS names on each SSL connection.
+MINIRTC_API int MiniRtcConfigureTlsContext(void* openssl_ssl_ctx,
+                                          const char* custom_ca_cert_path);
+
+/// Inspect a TLS endpoint without accepting its certificate for a connection.
+/// host_or_url accepts the same secure endpoint forms as the address parser;
+/// an explicit URL port overrides port. The total network deadline defaults to
+/// 6000 ms when timeout_ms <= 0. Returns an owned JSON object describing trust,
+/// identity, validity, SANs, the presented chain and trust_pem. NULL means OOM;
+/// all other failures are JSON objects with ok=false and verify_error_code.
+/// Release the result with MiniRtcFreeString. This call blocks until completion.
+MINIRTC_API char* MiniRtcInspectServerCertificate(
+    const char* host_or_url, int port, const char* custom_ca_cert_path,
+    int timeout_ms);
+
+// -----------------------------------------------------------------------------
 // Address, rejection and timing helpers
 // -----------------------------------------------------------------------------
 
