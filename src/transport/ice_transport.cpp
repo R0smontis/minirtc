@@ -492,14 +492,27 @@ void IceTransport::OnNewLocalCandidate(NiceAgent* agent, NiceCandidate* cand) {
     LOG_WARN("Failed to serialize local ICE candidate");
     return;
   }
-  const std::string candidate_sdp(sdp);
+  std::string candidate_sdp(sdp);
   g_free(sdp);
+  if (direct_policy_.enabled()) {
+    const auto normalized = NormalizeDirectCandidate(
+        candidate_sdp, direct_policy_.local_address);
+    if (!normalized) {
+      LOG_WARN("Direct local candidate rejected by policy: {}", candidate_sdp);
+      if (direct_error_) direct_error_(MiniRtcDirectNetworkPolicyFailed);
+      return;
+    }
+    candidate_sdp = "a=" + *normalized;
+  }
   if (!seen_local_candidate_sdps_.insert(candidate_sdp).second) return;
 
   LOG_DEBUG("[{}->{}] local ICE candidate type={} transport={} address={} base={}",
            user_id_, remote_user_id_, CandidateTypeName(cand->type),
            CandidateTransportName(cand->transport), CandidateAddress(cand->addr),
            CandidateAddress(cand->base_addr));
+  if (local_ice_username_.empty() && ice_agent_) {
+    local_ice_username_ = GetIceUsername(ice_agent_->GenerateLocalSdp());
+  }
   json message = {{"type", "new_candidate"},
                   {"transmission_id", transmission_id_},
                   {"user_id", user_id_},
@@ -538,6 +551,9 @@ void IceTransport::OnGatheringDone(NiceAgent* agent, guint stream_id,
     local_gathering_done_sent_ = true;
     // Reuse the established candidate message so signaling servers which
     // whitelist message types can forward the RFC 8838 completion marker.
+    if (local_ice_username_.empty() && ice_agent_) {
+      local_ice_username_ = GetIceUsername(ice_agent_->GenerateLocalSdp());
+    }
     json message = {{"type", "new_candidate"},
                     {"transmission_id", transmission_id_},
                     {"user_id", user_id_},
@@ -1174,7 +1190,10 @@ int IceTransport::SetRemoteCandidateGatheringDone(
 
 int IceTransport::SendOffer() {
   local_sdp_ = ice_agent_->GenerateLocalSdp();
-  local_ice_username_ = GetIceUsername(local_sdp_);
+  {
+    std::lock_guard<std::mutex> lock(local_candidate_mutex_);
+    local_ice_username_ = GetIceUsername(local_sdp_);
+  }
   AppendLocalCapabilitiesToOffer();
 
   if (enable_srtp_) {
@@ -1203,7 +1222,10 @@ int IceTransport::SendOffer() {
 
 int IceTransport::SendAnswer() {
   local_sdp_ = ice_agent_->GenerateLocalSdp();
-  local_ice_username_ = GetIceUsername(local_sdp_);
+  {
+    std::lock_guard<std::mutex> lock(local_candidate_mutex_);
+    local_ice_username_ = GetIceUsername(local_sdp_);
+  }
   AppendLocalCapabilitiesToAnswer();
 
   if (enable_srtp_) {

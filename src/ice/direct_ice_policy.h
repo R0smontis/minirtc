@@ -32,6 +32,8 @@ inline std::optional<std::string> NormalizeDirectCandidate(
   if (candidate.size() >= 2 &&
       candidate.compare(candidate.size() - 2, 2, "\r\n") == 0)
     candidate.resize(candidate.size() - 2);
+  else if (!candidate.empty() && candidate.back() == '\n')
+    candidate.pop_back();
   if (candidate.find_first_of("\r\n") != std::string::npos ||
       candidate.find('\0') != std::string::npos)
     return std::nullopt;

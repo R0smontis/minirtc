@@ -1,6 +1,7 @@
 #include <cstring>
 #include <utility>
 
+#include "log.h"
 #include "peer_connection.h"
 
 namespace minirtc {
@@ -127,7 +128,9 @@ void PeerConnection::ReportDirectError(MiniRtcDirectError error) {
 int PeerConnection::ReceiveDirect(const char* message, size_t size) {
   std::unique_lock lock(direct_mutex_);
   if (!direct_ || !direct_started_ || direct_closing_) return -1;
-  const auto fail = [&] {
+  const auto fail = [&](const char* reason) {
+    LOG_WARN("ReceiveDirect rejected ({}): offerer={} remote={}",
+             reason, direct_offerer_, connection_info_.direct_policy.remote_address);
     lock.unlock();
     ReportDirectError(MiniRtcDirectInvalidSignal);
     return -1;
@@ -135,12 +138,12 @@ int PeerConnection::ReceiveDirect(const char* message, size_t size) {
   if (!message || !size || size > 256 * 1024 ||
       ++direct_received_messages_ > 256 ||
       (direct_received_bytes_ += size) > 1024 * 1024)
-    return fail();
+    return fail("limits");
   const auto j = nlohmann::json::parse(message, message + size, nullptr, false);
   if (!j.is_object() || !j.contains("type") || !j["type"].is_string() ||
       !j.contains("session_id") || j["session_id"] != local_transmission_id_ ||
       j.contains("user_id") || j.contains("remote_user_id"))
-    return fail();
+    return fail("envelope");
   const auto type = j["type"].get<std::string>();
   IceWorkMsg msg{};
   msg.transmission_id = local_transmission_id_;
@@ -148,48 +151,48 @@ int PeerConnection::ReceiveDirect(const char* message, size_t size) {
   if (type == "offer" || type == "answer") {
     if (direct_remote_sdp_ || (type == "answer") != direct_offerer_ ||
         !j.contains("sdp") || !j["sdp"].is_string())
-      return fail();
+      return fail("sdp_state");
     msg.remote_sdp = j["sdp"].get<std::string>();
     std::string remote_ufrag;
     if (!ValidateDirectSdp(msg.remote_sdp,
                            connection_info_.direct_policy.remote_address,
                            &remote_ufrag, &direct_candidates_) ||
         (!direct_remote_ufrag_.empty() && remote_ufrag != direct_remote_ufrag_))
-      return fail();
+      return fail("sdp_policy");
     direct_remote_ufrag_ = std::move(remote_ufrag);
     direct_remote_sdp_ = true;
     msg.type = type == "offer" ? IceWorkMsg::Offer : IceWorkMsg::Answer;
   } else if (type == "candidate") {
     if (direct_remote_end_ || (!direct_offerer_ && !direct_remote_sdp_) ||
         !j.contains("ufrag") || !j["ufrag"].is_string())
-      return fail();
+      return fail("candidate_state");
     msg.candidate_ufrag = j["ufrag"].get<std::string>();
     if (msg.candidate_ufrag.empty() || msg.candidate_ufrag.size() > 256 ||
         (!direct_remote_ufrag_.empty() &&
          msg.candidate_ufrag != direct_remote_ufrag_))
-      return fail();
+      return fail("candidate_ufrag");
     // This protocol has one ICE generation. Candidates received before SDP
     // must agree with each other as well as with the eventual SDP credentials.
     direct_remote_ufrag_ = msg.candidate_ufrag;
     const bool end = j.contains("end_of_candidates");
     if (end) {
       if (j["end_of_candidates"] != true || j.contains("candidate"))
-        return fail();
+        return fail("eoc_shape");
       direct_remote_end_ = true;
       msg.new_candidate = "a=end-of-candidates\r\n";
     } else {
       if (!j.contains("candidate") || !j["candidate"].is_string())
-        return fail();
+        return fail("candidate_missing");
       msg.new_candidate = j["candidate"].get<std::string>();
       const auto normalized = NormalizeDirectCandidate(
           msg.new_candidate, connection_info_.direct_policy.remote_address);
-      if (!normalized) return fail();
+      if (!normalized) return fail("candidate_policy");
       if (!direct_candidates_.insert(*normalized).second) return 0;
-      if (direct_candidates_.size() > 128) return fail();
+      if (direct_candidates_.size() > 128) return fail("candidate_limit");
     }
     msg.type = IceWorkMsg::NewCandidate;
   } else
-    return fail();
+    return fail("unknown_type");
   PushIceWorkMsg(msg);
   return 0;
 }

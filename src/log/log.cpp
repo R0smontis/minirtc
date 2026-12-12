@@ -4,6 +4,7 @@
 #include <spdlog/async.h>
 #include <spdlog/sinks/dist_sink.h>
 
+#include <exception>
 #include <filesystem>
 
 namespace minirtc {
@@ -13,6 +14,7 @@ std::once_flag g_logger_once_flag;
 std::mutex g_logger_mutex;
 std::mutex g_configuration_mutex;
 std::shared_ptr<spdlog::sinks::dist_sink_mt> g_output;
+bool g_file_output = false;
 std::shared_ptr<spdlog::details::thread_pool> g_log_pool;
 std::shared_ptr<spdlog::logger> g_logger;
 MiniRtcOnLog g_callback = nullptr;
@@ -54,12 +56,24 @@ std::string NormalizeLogDirectory(const std::string& log_dir) {
 }
 std::vector<spdlog::sink_ptr> Outputs(const std::string& directory,
                                     MiniRtcLogLevel level,
-                                    MiniRtcOnLog callback, void* user_data) {
+                                    MiniRtcOnLog callback, void* user_data,
+                                    bool& file_output) {
+  file_output = false;
   if (level == MiniRtcLogOff) return {};
   if (callback) return {std::make_shared<CallbackSink>(callback, user_data)};
-  return {std::make_shared<spdlog::sinks::stdout_color_sink_mt>(),
-          std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-              directory + "/minirtc.log", 5 * 1024 * 1024, 3)};
+  std::vector<spdlog::sink_ptr> sinks{
+      std::make_shared<spdlog::sinks::stdout_color_sink_mt>()};
+  try {
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    if (!ec) {
+      sinks.push_back(std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+          directory + "/minirtc.log", 5 * 1024 * 1024, 3));
+      file_output = true;
+    }
+  } catch (const std::exception&) {
+  }
+  return sinks;
 }
 int ConfigureLogging(MiniRtcLogLevel level, MiniRtcOnLog callback, void* user_data) {
   if (level < MiniRtcLogTrace || level > MiniRtcLogOff) return -1;
@@ -73,10 +87,12 @@ int ConfigureLogging(MiniRtcLogLevel level, MiniRtcOnLog callback, void* user_da
     lock.unlock();
     // Wait for in-flight output without holding the logger initialization lock.
     // The outer configuration lock serializes competing replacements.
-    auto sinks = Outputs(directory, level, callback, user_data);
+    bool file_output;
+    auto sinks = Outputs(directory, level, callback, user_data, file_output);
     output->set_sinks(sinks);
     logger->set_level(kLevels[level]);
     lock.lock();
+    g_file_output = file_output;
   }
   g_level = level;
   g_callback = callback;
@@ -86,10 +102,24 @@ int ConfigureLogging(MiniRtcLogLevel level, MiniRtcOnLog callback, void* user_da
 }  // namespace
 
 void InitLogger(const std::string& log_dir) {
+  if (g_in_callback) return;
   const auto directory = NormalizeLogDirectory(log_dir);
-  std::lock_guard<std::mutex> lock(g_logger_mutex);
+  std::lock_guard configuration_lock(g_configuration_mutex);
+  std::unique_lock lock(g_logger_mutex);
   if (g_logger) {
-    if (directory != g_log_dir) {
+    if (!g_file_output) {
+      g_log_dir = directory;
+      if (!g_callback && g_level != MiniRtcLogOff) {
+        const auto output = g_output;
+        const auto level = g_level;
+        lock.unlock();
+        bool file_output;
+        auto sinks = Outputs(directory, level, nullptr, nullptr, file_output);
+        output->set_sinks(sinks);
+        lock.lock();
+        g_file_output = file_output;
+      }
+    } else if (directory != g_log_dir) {
       g_logger->warn(
           "InitLogger called after logger initialized. Keeping existing log "
           "directory");
@@ -106,7 +136,8 @@ std::shared_ptr<spdlog::logger> get_logger() {
     std::lock_guard<std::mutex> lock(g_logger_mutex);
     g_log_dir = NormalizeLogDirectory(g_log_dir);
     auto output = std::make_shared<spdlog::sinks::dist_sink_mt>();
-    output->set_sinks(Outputs(g_log_dir, g_level, g_callback, g_callback_data));
+    output->set_sinks(Outputs(g_log_dir, g_level, g_callback, g_callback_data,
+                             g_file_output));
     g_log_pool = std::make_shared<spdlog::details::thread_pool>(8192, 1);
     auto logger = std::make_shared<spdlog::async_logger>(
         LOGGER_NAME, output, g_log_pool,
@@ -118,7 +149,9 @@ std::shared_ptr<spdlog::logger> get_logger() {
     g_logger = std::move(logger);
     if (!g_callback) {
       g_logger->info("Logger initialized");
-      SPDLOG_LOGGER_DEBUG(g_logger, "Log file: {}", g_log_dir + "/minirtc.log");
+      if (g_file_output) {
+        SPDLOG_LOGGER_DEBUG(g_logger, "Log file: {}", g_log_dir + "/minirtc.log");
+      }
     }
   });
   return g_logger;
