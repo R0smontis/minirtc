@@ -163,6 +163,47 @@ inline void NormalizeSdrNeon(uint8_t* nv12, int width, int height,
 #endif
 
 #if defined(_M_X64) || defined(__x86_64__)
+inline int16_t RoundQ14(double value) {
+  const double scaled = value * 16384.0;
+  return static_cast<int16_t>(scaled >= 0.0 ? scaled + 0.5 : scaled - 0.5);
+}
+
+inline uint8_t SdrCode(float value, float high) {
+  return static_cast<uint8_t>(std::clamp(value, 16.f, high) + .5f);
+}
+
+#ifndef _MSC_VER
+__attribute__((target("avx2")))
+#endif
+inline __m256i PackPairAvx2(int16_t a, int16_t b) {
+  const uint32_t packed =
+      (static_cast<uint32_t>(static_cast<uint16_t>(b)) << 16) |
+      static_cast<uint32_t>(static_cast<uint16_t>(a));
+  return _mm256_set1_epi32(static_cast<int>(packed));
+}
+
+#ifndef _MSC_VER
+__attribute__((target("avx2")))
+#endif
+inline void ProcessSdrY16Avx2(uint8_t* ptr, __m256i v_yq, __m256i dy_lo,
+                               __m256i dy_hi, __m256i v_16, __m256i v_235) {
+  const __m128i y8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
+  const __m256i y_a = _mm256_cvtepu8_epi32(y8);
+  const __m256i y_b = _mm256_cvtepu8_epi32(_mm_srli_si128(y8, 8));
+  const __m256i out_a = _mm256_srai_epi32(
+      _mm256_add_epi32(_mm256_mullo_epi32(y_a, v_yq), dy_lo), 14);
+  const __m256i out_b = _mm256_srai_epi32(
+      _mm256_add_epi32(_mm256_mullo_epi32(y_b, v_yq), dy_hi), 14);
+  __m256i out16 = _mm256_permute4x64_epi64(
+      _mm256_packs_epi32(out_a, out_b), 0xD8);
+  out16 = _mm256_max_epi16(out16, v_16);
+  out16 = _mm256_min_epi16(out16, v_235);
+  const __m256i out8 = _mm256_permute4x64_epi64(
+      _mm256_packus_epi16(out16, out16), 0xD8);
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(ptr),
+                    _mm256_castsi256_si128(out8));
+}
+
 #ifndef _MSC_VER
 __attribute__((target("avx2")))
 #endif
@@ -174,17 +215,6 @@ inline void NormalizeSdrAvx2(uint8_t* nv12, int width, int height,
   const double y_offset = full_range ? 16.0 : 0.0;
 
   // Compute Q14 coefficients using _mm256_madd_epi16 on (cb, cr) int16 pairs.
-  auto round_q14 = [](double v) -> int16_t {
-    const double scaled = v * 16384.0;
-    return static_cast<int16_t>(scaled >= 0.0 ? scaled + 0.5 : scaled - 0.5);
-  };
-  auto pack_pair = [](int16_t a, int16_t b) -> __m256i {
-    const uint32_t packed =
-        (static_cast<uint32_t>(static_cast<uint16_t>(b)) << 16) |
-        static_cast<uint32_t>(static_cast<uint16_t>(a));
-    return _mm256_set1_epi32(static_cast<int>(packed));
-  };
-
   const double dy_cb = bt709 ? 219.0 * 0.101579 * c_scale : 0.0;
   const double dy_cr = bt709 ? 219.0 * 0.196076 * c_scale : 0.0;
   const double cb_cb =
@@ -196,9 +226,9 @@ inline void NormalizeSdrAvx2(uint8_t* nv12, int width, int height,
   const double cr_cr =
       224.0 * c_scale * (bt709 ? (1.5748 - 0.196076) / 1.402 : 1.0);
 
-  const __m256i c_dy = pack_pair(round_q14(dy_cb), round_q14(dy_cr));
-  const __m256i c_cb = pack_pair(round_q14(cb_cb), round_q14(cb_cr));
-  const __m256i c_cr = pack_pair(round_q14(cr_cb), round_q14(cr_cr));
+  const __m256i c_dy = PackPairAvx2(RoundQ14(dy_cb), RoundQ14(dy_cr));
+  const __m256i c_cb = PackPairAvx2(RoundQ14(cb_cb), RoundQ14(cb_cr));
+  const __m256i c_cr = PackPairAvx2(RoundQ14(cr_cb), RoundQ14(cr_cr));
 
   const __m256i v_128_16 = _mm256_set1_epi16(128);
   const __m256i v_uv_bias = _mm256_set1_epi32((128 << 14) + 8192);
@@ -210,9 +240,6 @@ inline void NormalizeSdrAvx2(uint8_t* nv12, int width, int height,
   const __m256i idx_lo = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
   const __m256i idx_hi = _mm256_setr_epi32(4, 4, 5, 5, 6, 6, 7, 7);
 
-  auto code = [](float x, float hi) {
-    return static_cast<uint8_t>(std::clamp(x, 16.f, hi) + .5f);
-  };
   const float fy_scale = static_cast<float>(y_scale);
   const float fc_scale = static_cast<float>(c_scale);
   const float fy_offset = static_cast<float>(y_offset);
@@ -246,36 +273,19 @@ inline void NormalizeSdrAvx2(uint8_t* nv12, int width, int height,
       const __m256i dy_lo = _mm256_permutevar8x32_epi32(dy_plus_off, idx_lo);
       const __m256i dy_hi = _mm256_permutevar8x32_epi32(dy_plus_off, idx_hi);
 
-      auto process_y16 = [&](uint8_t* ptr) {
-        const __m128i y8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
-        const __m256i y_a = _mm256_cvtepu8_epi32(y8);
-        const __m256i y_b = _mm256_cvtepu8_epi32(_mm_srli_si128(y8, 8));
-        const __m256i out_a = _mm256_srai_epi32(
-            _mm256_add_epi32(_mm256_mullo_epi32(y_a, v_yq), dy_lo), 14);
-        const __m256i out_b = _mm256_srai_epi32(
-            _mm256_add_epi32(_mm256_mullo_epi32(y_b, v_yq), dy_hi), 14);
-        __m256i out16 = _mm256_permute4x64_epi64(
-            _mm256_packs_epi32(out_a, out_b), 0xD8);
-        out16 = _mm256_max_epi16(out16, v_16);
-        out16 = _mm256_min_epi16(out16, v_235);
-        const __m256i out8 = _mm256_permute4x64_epi64(
-            _mm256_packus_epi16(out16, out16), 0xD8);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(ptr),
-                         _mm256_castsi256_si128(out8));
-      };
-      process_y16(y_row0 + x);
-      process_y16(y_row1 + x);
+      ProcessSdrY16Avx2(y_row0 + x, v_yq, dy_lo, dy_hi, v_16, v_235);
+      ProcessSdrY16Avx2(y_row1 + x, v_yq, dy_lo, dy_hi, v_16, v_235);
     }
     for (; x < width; x += 2) {
       auto* c = uv_row + x;
       float cb = (c[0] - 128) * fc_scale, cr = (c[1] - 128) * fc_scale;
       float dy = bt709 ? .101579f * cb + .196076f * cr : 0.f;
-      c[0] = code(128 + 224 * (bt709 ? (1.8556f * cb - dy) / 1.772f : cb), 240);
-      c[1] = code(128 + 224 * (bt709 ? (1.5748f * cr - dy) / 1.402f : cr), 240);
-      y_row0[x] = code(y_row0[x] * fy_scale + fy_offset + 219 * dy, 235);
-      y_row0[x + 1] = code(y_row0[x + 1] * fy_scale + fy_offset + 219 * dy, 235);
-      y_row1[x] = code(y_row1[x] * fy_scale + fy_offset + 219 * dy, 235);
-      y_row1[x + 1] = code(y_row1[x + 1] * fy_scale + fy_offset + 219 * dy, 235);
+      c[0] = SdrCode(128 + 224 * (bt709 ? (1.8556f * cb - dy) / 1.772f : cb), 240);
+      c[1] = SdrCode(128 + 224 * (bt709 ? (1.5748f * cr - dy) / 1.402f : cr), 240);
+      y_row0[x] = SdrCode(y_row0[x] * fy_scale + fy_offset + 219 * dy, 235);
+      y_row0[x + 1] = SdrCode(y_row0[x + 1] * fy_scale + fy_offset + 219 * dy, 235);
+      y_row1[x] = SdrCode(y_row1[x] * fy_scale + fy_offset + 219 * dy, 235);
+      y_row1[x + 1] = SdrCode(y_row1[x + 1] * fy_scale + fy_offset + 219 * dy, 235);
     }
   }
 }

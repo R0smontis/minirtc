@@ -6,6 +6,9 @@
 #include "video_encoder_factory.h"
 #include "video_decoder_factory.h"
 #include "nlohmann/json.hpp"
+#if defined(__ANDROID__)
+#include "mediacodec/android_codec_support.h"
+#endif
 
 namespace minirtc {
 
@@ -27,6 +30,16 @@ MiniRtcConnection::MiniRtcConnection(std::shared_ptr<SystemClock> clock,
   const bool managed = !info_.direct_policy.enabled();
   const bool sends = managed || !media_stream_ids_.video.empty();
   const bool receives = managed || callbacks_.on_receive_video_frame;
+#if defined(__ANDROID__)
+  const bool android_hevc_decoder_available =
+      !FindAndroidCodecs(VideoCodecType::H265, false).empty() ||
+      !FindAndroidCodecs(VideoCodecType::H265, false, 0, 0, true).empty();
+  if (!callbacks_.on_receive_encoded_video && receives &&
+      android_hevc_decoder_available) {
+    video_payload_types_.push_back(rtp::H265);
+    if (info_.video_codec == MiniRtcVideoCodec::H265) preferred_video_pt_ = rtp::H265;
+  }
+#else
   if (!callbacks_.on_receive_encoded_video && info_.hardware_acceleration &&
       (sends || receives) &&
       (!sends || VideoEncoderFactory::CheckIsHardwareAccelerationSupported(VideoCodecType::H265)) &&
@@ -34,6 +47,7 @@ MiniRtcConnection::MiniRtcConnection(std::shared_ptr<SystemClock> clock,
     video_payload_types_.push_back(rtp::H265);
     if (info_.video_codec == MiniRtcVideoCodec::H265) preferred_video_pt_ = rtp::H265;
   }
+#endif
   if (info_.video_codec == MiniRtcVideoCodec::AV1) preferred_video_pt_ = rtp::AV1;
 }
 

@@ -30,9 +30,11 @@ struct AndroidCodecInfo {
   bool low_latency = false;
 };
 // A zero size queries availability; a concrete size also checks video limits.
+// software_only selects Android software components instead of hardware codecs.
 std::vector<AndroidCodecInfo> FindAndroidCodecs(VideoCodecType type,
                                                 bool encoder, int width = 0,
-                                                int height = 0);
+                                                int height = 0,
+                                                bool software_only = false);
 class AndroidSurface {
  public:
   AndroidSurface();

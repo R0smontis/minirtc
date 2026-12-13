@@ -22,7 +22,7 @@ class PunchRuntime {
   PunchRuntime(NiceAgent*, guint stream, bool offer, uint64_t epoch,
                const PunchConfig&, const punch::Keys&, punch::Id,
                PunchMappingSnapshot snapshot, int64_t deadline_ms,
-               uint64_t log_id, bool retry_enabled = false);
+               uint64_t log_id, uint32_t attempt_limit);
   ~PunchRuntime();
   bool Begin(int64_t now_ms);
   bool Tick(int64_t now_ms);
@@ -58,6 +58,11 @@ class PunchRuntime {
   bool DirectSelected();
   guint QueryBaseInterface();
   bool BaseAlive(bool refresh_interface = false);
+  uint32_t remote_sample_count_ = 0;
+  uint16_t peer_mapped_port_ = 0;
+  uint32_t peer_udp_candidates_ = 0, peer_host_candidates_ = 0;
+  uint32_t peer_srflx_candidates_ = 0, peer_predicted_candidates_ = 0;
+  uint32_t negative_send_errors_ = 0, short_send_errors_ = 0;
   uint32_t prepare_socket_count_ = 0;
   int64_t next_candidate_check_ms_ = 0;
   int64_t last_interface_query_us_ = 0;
@@ -65,7 +70,7 @@ class PunchRuntime {
   NiceAgent* agent_;
   guint stream_;
   bool offer_, pool_ = false, stopped_ = false, draining_ = false;
-  const bool retry_enabled_;
+  const uint32_t attempt_limit_;
   uint32_t attempt_ = 0;
   uint64_t epoch_;
   const uint64_t log_id_;
@@ -85,7 +90,7 @@ class PunchRuntime {
   std::string peer_ip_;
   std::vector<Endpoint> endpoints_;
   std::vector<uint16_t> ports_;
-  // Includes signalled peer ports and every sampled port across both attempts.
+  // Includes signalled peer ports and every sampled port across all attempts.
   std::set<uint16_t> excluded_ports_;
   std::map<std::string, Outstanding> outstanding_;
   std::deque<Ack> acks_;

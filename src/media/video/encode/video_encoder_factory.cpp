@@ -119,7 +119,7 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateVideoEncoder(
     }
   } else {
 #endif
-    return std::make_unique<OpenH264Encoder>(OpenH264Encoder(clock));
+    return std::make_unique<OpenH264Encoder>(clock);
 #if USE_CUDA
   }
 #endif

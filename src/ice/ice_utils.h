@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include "punch_config.h"
+
 namespace minirtc {
 
 inline constexpr char kRelayUpgradeAttribute[] = "a=x-minirtc-relay-upgrade:1";
@@ -28,10 +30,12 @@ inline constexpr char kSrtpKeyLayoutAttribute[] =
 inline constexpr char kAudioDataSrtpAttribute[] =
     "a=x-minirtc-audio-data-srtp:1";
 inline constexpr char kUdpPunchAttribute[] = "a=x-minirtc-udp-punch:1";
-// Enables the authenticated pool-wide-retry mode: at most two attempts on
-// the same sockets, sharing the original ICE deadline and replay state.
+// Enables the authenticated pool-wide retry mode on the same sockets, sharing
+// the original ICE deadline and replay state.
 inline constexpr char kUdpPunchRetryAttribute[] =
     "a=x-minirtc-udp-punch-retry:1";
+inline constexpr char kUdpPunchExtendedWindowAttribute[] =
+    "a=x-minirtc-udp-punch-window:60000";
 // A separate fingerprint advertises DTLS authentication without requesting
 // SRTP from peers that use the standard fingerprint as their media switch.
 inline constexpr char kUdpPunchFingerprintAttribute[] =
@@ -116,25 +120,49 @@ inline bool SupportsUdpPunchRetry(const std::string& sdp) {
          SupportsUniqueIceAttribute(
              sdp, "a=x-minirtc-udp-punch-retry:", kUdpPunchRetryAttribute);
 }
+inline bool SupportsUdpPunchExtendedWindow(const std::string& sdp) {
+  return SupportsUdpPunchRetry(sdp) &&
+         SupportsUniqueIceAttribute(sdp, "a=x-minirtc-udp-punch-window:",
+                                   kUdpPunchExtendedWindowAttribute);
+}
+
+struct RelayUpgradeLimits {
+  uint32_t window_ms = 0;
+  uint32_t attempts = 1;
+};
+inline RelayUpgradeLimits NegotiateRelayUpgrade(bool upgrade, bool punch,
+                                               const std::string& remote_sdp) {
+  if (!upgrade) return {};
+  if (!punch || !SupportsUdpPunchRetry(remote_sdp))
+    return {kLegacyPunchRelayUpgradeWindowMs, 1};
+  if (SupportsUdpPunchExtendedWindow(remote_sdp))
+    return {kPunchRelayUpgradeWindowMs, kPunchRetryAttempts};
+  return {kLegacyPunchRelayUpgradeWindowMs, 2};
+}
 
 inline std::string PreserveUdpPunchCapability(const std::string& full,
                                               const std::string& extracted) {
   if (full.find("a=x-minirtc-udp-punch:") == std::string::npos &&
       extracted.find("a=x-minirtc-udp-punch:") == std::string::npos &&
       full.find("a=x-minirtc-udp-punch-retry:") == std::string::npos &&
-      extracted.find("a=x-minirtc-udp-punch-retry:") == std::string::npos)
+      extracted.find("a=x-minirtc-udp-punch-retry:") == std::string::npos &&
+      full.find("a=x-minirtc-udp-punch-window:") == std::string::npos &&
+      extracted.find("a=x-minirtc-udp-punch-window:") == std::string::npos)
     return extracted;
   std::istringstream lines(extracted);
   std::string line, result;
   while (std::getline(lines, line)) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line.rfind("a=x-minirtc-udp-punch:", 0) != 0 &&
-        line.rfind("a=x-minirtc-udp-punch-retry:", 0) != 0)
+        line.rfind("a=x-minirtc-udp-punch-retry:", 0) != 0 &&
+        line.rfind("a=x-minirtc-udp-punch-window:", 0) != 0)
       result += line + "\n";
   }
   if (SupportsUdpPunch(full)) result += std::string(kUdpPunchAttribute) + "\n";
   if (SupportsUdpPunchRetry(full))
     result += std::string(kUdpPunchRetryAttribute) + "\n";
+  if (SupportsUdpPunchExtendedWindow(full))
+    result += std::string(kUdpPunchExtendedWindowAttribute) + "\n";
   return result;
 }
 

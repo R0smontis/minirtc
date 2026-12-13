@@ -233,7 +233,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
   punch_log_id_ = 0;
   punch_early_control_seen_ = false;
   punch_remote_supported_ = false;
-  punch_retry_supported_ = false;
+  punch_attempt_limit_ = 1;
   punch_negotiated_once_ = false;
   punch_mapping_updated_ = false;
   punch_attempted_ = false;
@@ -715,6 +715,7 @@ std::string IceAgent::GenerateLocalSdp() {
   if (CanAdvertiseUdpPunch()) {
     local_sdp_ += std::string(kUdpPunchAttribute) + "\r\n" +
                   kUdpPunchRetryAttribute + "\r\n" +
+                  kUdpPunchExtendedWindowAttribute + "\r\n" +
                   kUdpPunchFingerprintAttribute + "sha-256 " +
                   dtls_fingerprint_ + "\r\n";
   }
@@ -813,8 +814,14 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
       upgrade && SupportsP2pEnhancement(remote_sdp) &&
       g_object_class_find_property(G_OBJECT_GET_CLASS(agent_.load()),
                                    "stun-servers"));
+  const bool local_punch = CanAdvertiseUdpPunch();
+  const bool peer_punch = SupportsUdpPunch(remote_sdp);
+  const bool punch_enabled =
+      upgrade && local_punch && peer_punch && !remote_fingerprint_.empty() &&
+      (enable_srtp_ || !fingerprints->punch_fingerprint.empty());
+  const auto limits = NegotiateRelayUpgrade(upgrade, punch_enabled, remote_sdp);
   if (has_upgrade_extension) {
-    g_object_set(agent_.load(), "relay-upgrade-timeout", upgrade ? 30000u : 0u,
+    g_object_set(agent_.load(), "relay-upgrade-timeout", limits.window_ms,
                  nullptr);
   }
   // Hash the ordered ICE generation so both peers can correlate diagnostics.
@@ -824,24 +831,20 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
   for (size_t i = 0; i < sizeof(log_id); ++i)
     log_id = (log_id << 8) | generation[i];
   punch_log_id_ = log_id;
-  const bool local_punch = CanAdvertiseUdpPunch();
-  const bool peer_punch = SupportsUdpPunch(remote_sdp);
   // Parsing candidates can make ICE READY on its context immediately. Publish
   // the generation before DTLS can export keys, even with zero trigger delay.
   if (punch_remote_ufrag_.empty()) punch_remote_ufrag_ = remote_ufrag;
-  punch_remote_supported_ =
-      upgrade && local_punch && peer_punch && !remote_fingerprint_.empty() &&
-      (enable_srtp_ || !fingerprints->punch_fingerprint.empty());
-  punch_retry_supported_ =
-      punch_remote_supported_ && SupportsUdpPunchRetry(remote_sdp);
+  punch_attempt_limit_ = limits.attempts;
+  punch_remote_supported_ = punch_enabled;
   LOG_INFO(
       "ICE punch session={:016x} event=negotiated sdp_role={} "
       "upgrade_window_ms={} peer_upgrade={} forced_relay={} reliable={} "
-      "backend_abi={} local_support={} peer_support={} enabled={} retry={}",
-      log_id, punch_offer_peer_ ? "offer" : "answer", upgrade ? 30000 : 0,
+      "backend_abi={} local_support={} peer_support={} enabled={} retry={} "
+      "attempt_limit={}",
+      log_id, punch_offer_peer_ ? "offer" : "answer", limits.window_ms,
       SupportsRelayUpgrade(remote_sdp), IsTurnForced(turn_mode_),
       use_reliable_ice_, nice_agent_punch_get_v1_abi(), local_punch, peer_punch,
-      punch_remote_supported_.load(), punch_retry_supported_.load());
+      punch_enabled, limits.attempts > 1, limits.attempts);
   std::string sdp_for_nice = fingerprints->sdp;
   if (!direct_policy_.enabled()) {
     size_t filtered_inline = 0;
@@ -864,7 +867,7 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
     return 0;
   } else {
     punch_remote_supported_ = false;
-    punch_retry_supported_ = false;
+    punch_attempt_limit_ = 1;
     LOG_ERROR("Failed to parse remote SDP");
     return -1;
   }
@@ -1847,6 +1850,7 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
       punch::Id generation{};
       char selected_ip[NICE_ADDRESS_STRING_LEN] = {};
       uint16_t selected_port = 0;
+      bool require_selected_base = false;
       NiceCandidate *local = nullptr, *remote = nullptr;
       if (nice_agent_get_selected_pair(self->agent_, self->stream_id_, 1,
                                        &local, &remote) &&
@@ -1860,6 +1864,11 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
         if (nice_address_is_valid(&base)) {
           nice_address_to_string(&base, selected_ip);
           selected_port = nice_address_get_port(&base);
+          require_selected_base =
+              local->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE &&
+              local->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
+              nice_address_is_valid(&local->base_addr) &&
+              nice_address_ip_version(&base) == 4 && selected_port;
         }
       }
       std::vector<PunchMappingSnapshot> snapshots;
@@ -1871,7 +1880,7 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
       }
       auto chosen = SelectPunchMapping(
           snapshots, selected_ip, selected_port, self->punch_epoch_, now,
-          self->punch_config_.mapping_sample_max_age_ms);
+          self->punch_config_.mapping_sample_max_age_ms, require_selected_base);
       // An unusable snapshot can be superseded by a later STUN observation.
       // Leave the timer idle until then, within the same relay upgrade window.
       self->punch_attempted_ = deadline <= now || chosen.has_value();
@@ -1880,7 +1889,7 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
             self->agent_, self->stream_id_, self->punch_offer_peer_,
             self->punch_epoch_, self->punch_config_, keys, generation,
             std::move(*chosen), deadline, self->punch_log_id_.load(),
-            self->punch_retry_supported_.load());
+            self->punch_attempt_limit_.load());
         keep = self->punch_runtime_->Begin(now);
       } else {
         const char* reason = deadline <= now ? "upgrade-window-unavailable"

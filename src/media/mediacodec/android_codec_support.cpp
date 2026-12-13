@@ -58,9 +58,12 @@ void android::SetJavaVm(JavaVM* vm) { java_vm.store(vm); }
 
 std::vector<AndroidCodecInfo> FindAndroidCodecs(VideoCodecType type,
                                                 bool encoder, int width,
-                                                int height) {
+                                                int height,
+                                                bool software_only) {
   std::vector<AndroidCodecInfo> result;
-  if (type != VideoCodecType::H264 && type != VideoCodecType::AV1)
+  if ((type != VideoCodecType::H264 && type != VideoCodecType::H265 &&
+       type != VideoCodecType::AV1) ||
+      (type == VideoCodecType::H265 && encoder))
     return result;
   Env env;
   if (!env.Ok()) return result;
@@ -113,8 +116,10 @@ std::vector<AndroidCodecInfo> FindAndroidCodecs(VideoCodecType type,
   if (!list || !env.Ok()) return result;
   auto infos = static_cast<jobjectArray>(e->CallObjectMethod(list, infos_id));
   if (!infos || !env.Ok()) return result;
-  const std::string mime =
-      type == VideoCodecType::H264 ? "video/avc" : "video/av01";
+  const std::string mime = type == VideoCodecType::H264
+                               ? "video/avc"
+                               : type == VideoCodecType::H265 ? "video/hevc"
+                                                              : "video/av01";
   for (int i = 0; i < e->GetArrayLength(infos); ++i) {
     if (e->PushLocalFrame(32) != JNI_OK) break;
     [&] {
@@ -122,12 +127,18 @@ std::vector<AndroidCodecInfo> FindAndroidCodecs(VideoCodecType type,
       if (bool(e->CallBooleanMethod(info, encoder_id)) != encoder) return;
       auto name =
           String(e, static_cast<jstring>(e->CallObjectMethod(info, name_id)));
-      if (SoftwareName(name) || name.find(".secure") != std::string::npos)
+      if (name.find(".secure") != std::string::npos) return;
+      bool is_software = SoftwareName(name);
+      if (hw_id) {
+        const bool is_hardware = e->CallBooleanMethod(info, hw_id);
+        is_software |= e->CallBooleanMethod(info, sw_id);
+        const bool is_alias = e->CallBooleanMethod(info, alias_id);
+        if (!env.Ok() || is_alias ||
+            (software_only ? !is_software : (!is_hardware || is_software)))
+          return;
+      } else if (software_only ? !is_software : is_software) {
         return;
-      if (hw_id && (!e->CallBooleanMethod(info, hw_id) ||
-                    e->CallBooleanMethod(info, sw_id) ||
-                    e->CallBooleanMethod(info, alias_id)))
-        return;
+      }
       auto types =
           static_cast<jobjectArray>(e->CallObjectMethod(info, types_id));
       if (!env.Ok() || !types) return;

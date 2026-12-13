@@ -15,6 +15,12 @@ namespace minirtc {
 // Unsupported platforms or invalid budgets disable punching.
 enum class PunchMode { Off, PoolWide };
 
+// libnice caps relay-upgrade-timeout at 60 s. Older HELLO parsers reject any
+// remaining_ms above 30 s, so the longer window requires bilateral opt-in.
+constexpr uint32_t kPunchRelayUpgradeWindowMs = 60000;
+constexpr uint32_t kLegacyPunchRelayUpgradeWindowMs = 30000;
+constexpr uint32_t kPunchRetryAttempts = 5;
+
 // Copied into each connection, then held const. No public MiniRtcParams ABI change.
 struct PunchConfig {
   PunchMode mode = PunchMode::Off;
@@ -28,6 +34,7 @@ struct PunchConfig {
   uint32_t round_duration_ms = 10000;
   uint32_t ice_finish_reserve_ms = 3000;
   uint32_t probe_packet_budget = 1024;
+
   uint32_t control_packet_budget = 48;
   uint32_t promoted_endpoint_limit = 4;
   bool enabled() const { return mode != PunchMode::Off; }

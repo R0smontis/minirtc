@@ -9,6 +9,8 @@
 #include <set>
 #include <stdexcept>
 
+#include "punch_config.h"
+
 namespace minirtc::punch {
 namespace {
 constexpr uint8_t magic[] = {0xf3, 0x4d, 0x50, 0x31};
@@ -85,7 +87,8 @@ bool Schema(Kind kind, const Json& j) {
   switch (kind) {
     case Kind::Hello: {
       if (!Fields(j, {"base", "samples", "budget", "remaining_ms", "mode"}) ||
-          !Budget(j["budget"]) || !Number(j["remaining_ms"], 1, 30000) ||
+          !Budget(j["budget"]) ||
+          !Number(j["remaining_ms"], 1, kPunchRelayUpgradeWindowMs) ||
           (j["mode"] != "pool-wide" && j["mode"] != "pool-wide-retry"))
         return false;
       const auto& base = j["base"];

@@ -36,12 +36,16 @@ PunchMapping ClassifyPunchMapping(const PunchMappingSnapshot& s, uint64_t gen,
 std::optional<PunchMappingSnapshot> SelectPunchMapping(
     const std::vector<PunchMappingSnapshot>& snapshots,
     const std::string& selected_ip, uint16_t selected_port, uint64_t gen,
-    int64_t now, uint32_t age) {
+    int64_t now, uint32_t age, bool require_selected_base) {
   using Rank = std::tuple<int, int, int64_t, std::string, uint16_t, std::string,
                           uint64_t>;
   std::optional<Rank> best;
   std::optional<PunchMappingSnapshot> chosen;
-  for (auto snapshot : snapshots) {
+  for (const auto& source : snapshots) {
+    if (require_selected_base && (source.local_ip != selected_ip ||
+                                  source.local_port != selected_port))
+      continue;
+    auto snapshot = source;
     snapshot.samples.erase(
         std::remove_if(
             snapshot.samples.begin(), snapshot.samples.end(),
@@ -90,7 +94,8 @@ Json PunchBudgetJson(const PunchConfig& c) {
 std::optional<Json> PunchHello(const PunchMappingSnapshot& s,
                                const PunchConfig& c, uint64_t gen, int64_t now,
                                int64_t remaining, bool retry) {
-  if (!c.enabled() || !c.Validate() || remaining <= 0 || remaining > 30000 ||
+  if (!c.enabled() || !c.Validate() || remaining <= 0 ||
+      remaining > kPunchRelayUpgradeWindowMs ||
       ClassifyPunchMapping(s, gen, now, c.mapping_sample_max_age_ms) ==
           PunchMapping::Unknown)
     return {};
@@ -250,6 +255,26 @@ bool PunchTokenBucket::Take(int64_t now) {
   tokens_ -= 1000;
   return true;
 }
+PunchRoundRobin::PunchRoundRobin(const PunchConfig& config, bool pool,
+                                 size_t count, int64_t start_ms,
+                                 int64_t probe_deadline_ms)
+    : count_(count),
+      rounds_(pool ? config.pool_probe_rounds : 1),
+      round_start_(start_ms) {
+  if (rounds_ <= 1) return;
+  // The anchor can take ~8 s to reach high ports. Starting all three pool
+  // sweeps in the first 2 s leaves no reverse probe after a late matching
+  // filter opens. Keep the first sweep immediate and spread the rest across
+  // the anchor's send time, leaving a sweep plus dispatch slack at the end.
+  const auto send_time_ms = [&](int64_t packets) {
+    return (packets * 1000 + config.probe_pps - 1) / config.probe_pps;
+  };
+  const auto anchor_ms = send_time_ms(
+      std::min(config.target_port_count, config.probe_packet_budget));
+  const auto latest = probe_deadline_ms - start_ms - send_time_ms(count) - 500;
+  interval_ms_ = std::max(interval_ms_, std::min(anchor_ms, latest) /
+                                            (rounds_ - 1));
+}
 std::optional<size_t> PunchRoundRobin::Peek(int64_t now) {
   if (done() || now < round_start_) return {};
   return index_;
@@ -260,7 +285,7 @@ void PunchRoundRobin::Commit(int64_t now) {
   if (++index_ == count_) {
     index_ = 0;
     ++round_;
-    round_start_ = std::max(round_start_ + 1000, now);
+    round_start_ = std::max(round_start_ + interval_ms_, now);
   }
 }
 }  // namespace minirtc

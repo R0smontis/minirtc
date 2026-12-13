@@ -68,6 +68,11 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateVideoDecoder(
     return std::make_unique<HarmonyVideoDecoder>(clock, codec_type);
 #endif
 #if defined(__ANDROID__)
+  if (codec_type == VideoCodecType::H265) {
+    return std::make_unique<AndroidVideoDecoder>(clock, codec_type,
+                                                 native_video_output,
+                                                 hardware_acceleration);
+  }
   if (hardware_acceleration && (codec_type == VideoCodecType::H264 ||
                                 codec_type == VideoCodecType::AV1)) {
     return std::make_unique<AndroidVideoDecoder>(clock, codec_type,
@@ -194,6 +199,8 @@ bool VideoDecoderFactory::CheckIsHardwareAccelerationSupported(
     return D3D11VideoDecoder::IsSupported(codec_type);
 #elif defined(__APPLE__) && TARGET_OS_OSX
     return VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
+#elif defined(__ANDROID__)
+    return !FindAndroidCodecs(codec_type, false).empty();
 #else
     return false;
 #endif

@@ -7,6 +7,7 @@
 #ifndef _ANDROID_MEDIA_CODEC_H_
 #define _ANDROID_MEDIA_CODEC_H_
 
+#include <array>
 #include <condition_variable>
 
 #include "h264_bitstream_parser.h"
@@ -30,7 +31,8 @@ class AndroidMediaCodec final {
   };
 
   AndroidMediaCodec(std::shared_ptr<SystemClock> clock, VideoCodecType type,
-                    Mode mode, bool native_output = false);
+                    Mode mode, bool native_output = false,
+                    bool software_only = false);
   ~AndroidMediaCodec();
   int InitEncoder(const MediaCodecConfig& config);
   int InitDecoder();
@@ -53,7 +55,7 @@ class AndroidMediaCodec final {
   void StopCodec();
   std::shared_ptr<SystemClock> clock_;
   VideoCodecType type_;
-  const bool encoder_, native_output_;
+  const bool encoder_, native_output_, software_only_;
   MediaCodecConfig config_;
   mutable std::mutex mutex_;
   std::condition_variable wake_;
@@ -61,6 +63,8 @@ class AndroidMediaCodec final {
   std::thread drain_thread_;
   std::shared_ptr<AndroidCodecState> state_;
   H264BitstreamParser parser_;
+  std::array<std::vector<uint8_t>, 3> hevc_parameter_sets_;
+  int hevc_width_ = 0, hevc_height_ = 0;
   int width_ = 0, height_ = 0;
   int64_t next_pts_ = 0;
   uint64_t input_sequence_ = 0;

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "ice_server_config.h"
+#include "ice_utils.h"
 #include "nat_traversal.h"
 #include "nice/agent.h"
 #include "nice/punch.h"
@@ -91,6 +92,18 @@ void TestMappingEligibilityAndPrediction() {
                                           0, 7, 2000, 15000);
   CHECK(chosen && chosen->local_ip == dependent.local_ip);
 
+  // Trickle can arm the runtime before the selected socket has its second
+  // STUN response. Neither a different port nor another adapter may win.
+  auto other_port = stable;
+  ++other_port.local_port;
+  CHECK(!SelectPunchMapping({other_port, dependent}, stable.local_ip,
+                            stable.local_port, 7, 2000, 15000, true));
+  const auto exact = SelectPunchMapping({other_port, dependent, stable},
+                                         stable.local_ip, stable.local_port,
+                                         7, 2000, 15000, true);
+  CHECK(exact && exact->local_ip == stable.local_ip &&
+        exact->local_port == stable.local_port);
+
   // The peer trickles distinct srflx addresses in response order. Reordering
   // must not hide the next allocation in either direction for two linear NATs.
   std::vector<NatMappingSample> samples;
@@ -119,8 +132,10 @@ void TestMappingEligibilityAndPrediction() {
 
 void TestDelayedPeerHandshake(bool stable_offerer) {
   const auto config = ReadPunchConfig([](const char*) { return std::string(); }, true);
-  const auto a = PunchHello(Mapping(stable_offerer), config, 7, 2500, 28000, true);
-  const auto b = PunchHello(Mapping(!stable_offerer), config, 7, 6000, 24500, true);
+  const auto a = PunchHello(Mapping(stable_offerer), config, 7, 2500,
+                             kPunchRelayUpgradeWindowMs, true);
+  const auto b = PunchHello(Mapping(!stable_offerer), config, 7, 6000,
+                             kPunchRelayUpgradeWindowMs - 1000, true);
   CHECK(a && b);
   auto plan = MakePunchPlan(*a, *b);
   CHECK(plan && (*plan)["anchor"] == (stable_offerer ? "offer" : "answer"));
@@ -152,12 +167,14 @@ void TestDelayedPeerHandshake(bool stable_offerer) {
   };
   PunchNegotiation offer(true, generation, keys, hooks(true));
   PunchNegotiation answer(false, generation, keys, hooks(false));
-  CHECK(offer.Begin(*a, 2500, 30500));
+  CHECK(offer.Begin(*a, 2500,
+                    2500 + kPunchRelayUpgradeWindowMs));
   for (int now : {2700, 3100, 3900, 4700}) offer.Tick(now);
   // The answerer reached READY and received its second STUN response only
   // after all initial HELLOs were sent. It can still negotiate within the window.
   to_answer.clear();
-  CHECK(answer.Begin(*b, 6000, 30500));
+  CHECK(answer.Begin(*b, 6000,
+                     2500 + kPunchRelayUpgradeWindowMs));
   for (int i = 0; i < 12 && (!to_offer.empty() || !to_answer.empty()); ++i) {
     const bool incoming_offer = !to_offer.empty();
     auto& queue = incoming_offer ? to_offer : to_answer;
@@ -166,6 +183,82 @@ void TestDelayedPeerHandshake(bool stable_offerer) {
     queue.pop_front();
   }
   CHECK(started == 2);
+}
+
+void TestUdpPunchExtendedWindowCapability() {
+  const std::string legacy =
+      std::string(kUdpPunchAttribute) + "\r\n" + kUdpPunchRetryAttribute + "\r\n";
+  CHECK(!SupportsUdpPunchExtendedWindow(legacy));
+  const auto extended = legacy +
+                        kUdpPunchExtendedWindowAttribute + "\r\n";
+  CHECK(SupportsUdpPunchExtendedWindow(extended));
+  CHECK(!SupportsUdpPunchExtendedWindow(
+      extended + kUdpPunchExtendedWindowAttribute + "\r\n"));
+  CHECK(!SupportsUdpPunchExtendedWindow(
+      legacy + "a=x-minirtc-udp-punch-window:90000\r\n"));
+  const auto old = NegotiateRelayUpgrade(true, true, legacy);
+  CHECK(old.window_ms == 30000 && old.attempts == 2);
+  const auto current = NegotiateRelayUpgrade(true, true, extended);
+  CHECK(current.window_ms == kPunchRelayUpgradeWindowMs && current.attempts > 2);
+  const auto disabled = NegotiateRelayUpgrade(true, false, extended);
+  CHECK(disabled.window_ms == kLegacyPunchRelayUpgradeWindowMs &&
+        disabled.attempts == 1);
+  CHECK(NegotiateRelayUpgrade(false, true, extended).window_ms == 0);
+  const auto preserved = PreserveUdpPunchCapability(extended, "v=0\n");
+  CHECK(SupportsUdpPunchExtendedWindow(preserved));
+}
+
+void TestBoundedRelayRetryBudget() {
+  const auto config = ReadPunchConfig([](const char*) { return std::string(); },
+                                     true);
+  PunchProbeBudget budget(config, 1000, kPunchRetryAttempts, 32);
+  CHECK(budget.probe_limit() == PunchProbeBudget::ProbeLimit(config, 32));
+  for (uint32_t attempt = 1; attempt < kPunchRetryAttempts; ++attempt)
+    CHECK(budget.NextAttempt());
+  CHECK(!budget.NextAttempt());
+
+  const auto a = PunchHello(Mapping(true), config, 7, 2500,
+                            kPunchRelayUpgradeWindowMs, true);
+  const auto b = PunchHello(Mapping(false), config, 7, 3500,
+                            kPunchRelayUpgradeWindowMs - 1000, true);
+  CHECK(a && b && ControlPayload(Kind::Hello, *a).size() > 0);
+  auto beyond_window = *a;
+  beyond_window["remaining_ms"] = kPunchRelayUpgradeWindowMs + 1;
+  CHECK(ControlPayload(Kind::Hello, beyond_window).empty());
+  const auto plan = MakePunchPlan(*a, *b);
+  CHECK(plan && (*plan)["duration_ms"] == config.round_duration_ms);
+}
+
+void TestLateAnchorOpening() {
+  // A restricted home NAT does not let the pool send back until the anchor
+  // reaches the matching port near the end of its 992-packet sweep. Drop the
+  // original outbound packet and require a fresh reverse probe from socket 0.
+  const auto config = ReadPunchConfig([](const char*) { return std::string(); },
+                                      true);
+  const auto deadline = MakePunchDeadlines(0, kLegacyPunchRelayUpgradeWindowMs,
+                                            config.round_duration_ms,
+                                            config.ice_finish_reserve_ms);
+  PunchProbeBudget anchor_budget(config, 0, 1, 32), pool_budget(config, 0, 1, 32);
+  PunchRoundRobin anchor(config, false, anchor_budget.probe_limit(), 0,
+                         deadline.probe);
+  PunchRoundRobin pool(config, true, config.sockets(), 0, deadline.probe);
+  bool opened = false, received = false;
+  uint32_t sweeps = 0;
+  for (int64_t now = 0; now < deadline.probe; now += 10) {
+    while (anchor.Peek(now) && anchor_budget.Take(now)) {
+      anchor.Commit(now);
+      if (anchor.done()) opened = true;
+    }
+    while (const auto next = pool.Peek(now)) {
+      if (!pool_budget.Take(now)) break;
+      if (*next == 0) {
+        ++sweeps;
+        if (opened) received = true;
+      }
+      pool.Commit(now);
+    }
+  }
+  CHECK(received && sweeps == config.pool_probe_rounds && pool.done());
 }
 
 // An actual UDP forwarder keeps the initial relay address distinct from both
@@ -183,8 +276,8 @@ struct LoopbackPeer {
         NICE_AGENT_OPTION_SUPPORT_RENOMINATION | NICE_AGENT_OPTION_CONSENT_FRESHNESS);
     agent = nice_agent_new_full(context, NICE_COMPATIBILITY_RFC5245, flags);
     g_object_set(agent, "controlling-mode", controlling, "upnp", FALSE,
-                 "ice-tcp", FALSE, "relay-upgrade-timeout", 30000u,
-                 "stun-max-retransmissions", 5u, nullptr);
+                 "ice-tcp", FALSE, "stun-max-retransmissions", 5u,
+                 "relay-upgrade-timeout", kPunchRelayUpgradeWindowMs, nullptr);
     CHECK(nice_address_set_from_string(&address, "127.0.0.1"));
     CHECK(nice_agent_add_local_address(agent, &address));
     if (!stun_servers.empty())
@@ -396,6 +489,9 @@ int main() {
   TestMappingEligibilityAndPrediction();
   TestDelayedPeerHandshake(true);
   TestDelayedPeerHandshake(false);
+  TestBoundedRelayRetryBudget();
+  TestLateAnchorOpening();
+  TestUdpPunchExtendedWindowCapability();
   TestSameSocketStun();
   TestRelayThenDirect();
   std::puts("ice_relay_upgrade_test: ok");

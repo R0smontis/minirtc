@@ -57,6 +57,68 @@ std::vector<uint8_t> Av1Config(const uint8_t* p, size_t n) {
   if (dav1d_parse_sequence_header(&header, p, n) != 0) return {};
   return {p, p + n};
 }
+
+size_t FindStartCode(const uint8_t* data, size_t size, size_t from,
+                     size_t* code_size) {
+  for (size_t i = from; i + 3 <= size; ++i) {
+    if (data[i] || data[i + 1]) continue;
+    if (data[i + 2] == 1) {
+      *code_size = 3;
+      return i;
+    }
+    if (i + 4 <= size && !data[i + 2] && data[i + 3] == 1) {
+      *code_size = 4;
+      return i;
+    }
+  }
+  return size;
+}
+
+template <typename Visitor>
+bool VisitHevcNalus(const uint8_t* data, size_t size, Visitor&& visitor) {
+  if (!data || size < 2) return false;
+  size_t code_size = 0;
+  size_t start = FindStartCode(data, size, 0, &code_size);
+  if (start != size) {
+    while (start != size) {
+      const size_t nal_start = start + code_size;
+      size_t next_code_size = 0;
+      const size_t next = FindStartCode(data, size, nal_start, &next_code_size);
+      size_t nal_end = next == size ? size : next;
+      while (nal_end > nal_start && data[nal_end - 1] == 0) --nal_end;
+      if (nal_end - nal_start < 2) return false;
+      const uint8_t* nal = data + nal_start;
+      const size_t nal_size = nal_end - nal_start;
+      if ((nal[0] & 0x80) || !(nal[1] & 7) ||
+          !visitor(nal, nal_size, (nal[0] >> 1) & 63))
+        return false;
+      start = next;
+      code_size = next_code_size;
+    }
+    return true;
+  }
+
+  size_t offset = 0;
+  bool length_prefixed = true;
+  while (size - offset >= 4) {
+    const size_t length = (size_t(data[offset]) << 24) |
+                          (size_t(data[offset + 1]) << 16) |
+                          (size_t(data[offset + 2]) << 8) | data[offset + 3];
+    offset += 4;
+    if (length < 2 || length > size - offset) {
+      length_prefixed = false;
+      break;
+    }
+    const uint8_t* nal = data + offset;
+    if ((nal[0] & 0x80) || !(nal[1] & 7) ||
+        !visitor(nal, length, (nal[0] >> 1) & 63))
+      return false;
+    offset += length;
+  }
+  if (length_prefixed && offset == size) return true;
+  return (data[0] & 0x80) == 0 && (data[1] & 7) != 0 &&
+         visitor(data, size, (data[0] >> 1) & 63);
+}
 struct Pending {
   int64_t captured = 0, received = 0, decode_start = 0, submitted = 0;
   std::function<int(const EncodedFrame&)> encoded;
@@ -363,11 +425,12 @@ std::function<void()> DrainOne(const std::shared_ptr<AndroidCodecState>& state,
 
 AndroidMediaCodec::AndroidMediaCodec(std::shared_ptr<SystemClock> clock,
                                      VideoCodecType type, Mode mode,
-                                     bool native_output)
+                                     bool native_output, bool software_only)
     : clock_(std::move(clock)),
       type_(type),
       encoder_(mode == Mode::Encoder),
-      native_output_(native_output) {}
+      native_output_(native_output),
+      software_only_(software_only) {}
 AndroidMediaCodec::~AndroidMediaCodec() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -392,7 +455,7 @@ bool AndroidMediaCodec::IsValidSize(int w, int h) {
 int AndroidMediaCodec::InitDecoder() {
   std::lock_guard<std::mutex> lock(mutex_);
   if (encoder_ || drain_thread_.joinable()) return -1;
-  if (FindAndroidCodecs(type_, false).empty()) return -1;
+  if (FindAndroidCodecs(type_, false, 0, 0, software_only_).empty()) return -1;
   drain_thread_ = std::thread(&AndroidMediaCodec::DrainLoop, this);
   return 0;
 }
@@ -411,7 +474,8 @@ bool AndroidMediaCodec::Configure(int w, int h) {
   width_ = w;
   height_ = h;
   if (!AndroidMediaCodec::IsValidSize(w, h)) return false;
-  for (const auto& info : FindAndroidCodecs(type_, encoder_, w, h)) {
+  for (const auto& info :
+       FindAndroidCodecs(type_, encoder_, w, h, software_only_)) {
     if (!encoder_ && !native_output_ && !info.color) continue;
     if (encoder_ && config_.UseDesktopRealtimeRateControl() &&
         ConfigureCandidate(info, w, h, true)) return true;
@@ -441,7 +505,9 @@ bool AndroidMediaCodec::ConfigureCandidate(const AndroidCodecInfo& info, int w, 
   auto f = NewFormat();
   AMediaFormat_setString(
       f.get(), "mime",
-      type_ == VideoCodecType::H264 ? "video/avc" : "video/av01");
+      type_ == VideoCodecType::H264
+          ? "video/avc"
+          : type_ == VideoCodecType::H265 ? "video/hevc" : "video/av01");
   AMediaFormat_setInt32(f.get(), "width", w);
   AMediaFormat_setInt32(f.get(), "height", h);
   AMediaFormat_setInt32(f.get(), "priority", 0);  // Real-time.
@@ -609,9 +675,46 @@ AndroidMediaCodec::Result AndroidMediaCodec::Decode(
       frame.Size() > 8 * 1024 * 1024)
     return Result::InvalidInput;
   int w = width_, h = height_;
+  bool has_picture = true;
+  std::array<bool, 3> has_parameter_set{};
   if (type_ == VideoCodecType::H264) {
     parser_.ParseBitstream(frame.Buffer(), frame.Size());
     parser_.GetResolution(&w, &h);
+  } else if (type_ == VideoCodecType::H265) {
+    if (hevc_width_ > 0 && hevc_height_ > 0) {
+      w = hevc_width_;
+      h = hevc_height_;
+    }
+    has_picture = false;
+    const bool valid = VisitHevcNalus(
+        frame.Buffer(), frame.Size(), [&](const uint8_t* nal, size_t size,
+                                           unsigned type) {
+          if (type <= 31) has_picture = true;
+          if (type >= 32 && type <= 34) {
+            const size_t index = type - 32;
+            has_parameter_set[index] = true;
+            auto& cached = hevc_parameter_sets_[index];
+            if (cached.size() != size + 4 ||
+                std::memcmp(cached.data() + 4, nal, size) != 0) {
+              cached.clear();
+              cached.reserve(size + 4);
+              cached.insert(cached.end(), {0, 0, 0, 1});
+              cached.insert(cached.end(), nal, nal + size);
+            }
+          }
+          if (type == 33) {
+            const auto parsed = ParseHevcSpsChroma(nal, size);
+            if (parsed && parsed->width > 0 && parsed->height > 0) {
+              w = parsed->width;
+              h = parsed->height;
+              hevc_width_ = w;
+              hevc_height_ = h;
+            }
+          }
+          return true;
+        });
+    if (!valid) return Result::InvalidInput;
+    if (!has_picture) return Result::Ok;
   } else {
     Dav1dSequenceHeader header{};
     if (dav1d_parse_sequence_header(&header, frame.Buffer(), frame.Size()) ==
@@ -624,6 +727,30 @@ AndroidMediaCodec::Result AndroidMediaCodec::Decode(
   if ((!state_ || width_ != w || height_ != h) && !Configure(w, h)) {
     return Result::ConfigureFailed;
   }
+  std::vector<uint8_t> hevc_input;
+  const uint8_t* input_data = frame.Buffer();
+  size_t input_size = frame.Size();
+  if (type_ == VideoCodecType::H265) {
+    size_t prefix_size = 0;
+    for (size_t i = 0; i < hevc_parameter_sets_.size(); ++i)
+      if (!has_parameter_set[i]) prefix_size += hevc_parameter_sets_[i].size();
+    if (prefix_size) {
+      if (prefix_size > 8 * 1024 * 1024 - input_size)
+        return Result::InvalidInput;
+      hevc_input.reserve(prefix_size + input_size);
+      for (size_t i = 0; i < hevc_parameter_sets_.size(); ++i) {
+        if (!has_parameter_set[i]) {
+          const auto& parameter_set = hevc_parameter_sets_[i];
+          hevc_input.insert(hevc_input.end(), parameter_set.begin(),
+                            parameter_set.end());
+        }
+      }
+      hevc_input.insert(hevc_input.end(), frame.Buffer(),
+                        frame.Buffer() + frame.Size());
+      input_data = hevc_input.data();
+      input_size = hevc_input.size();
+    }
+  }
   bool success = false;
   {
     std::lock_guard<std::mutex> codec_lock(state_->mutex);
@@ -633,12 +760,12 @@ AndroidMediaCodec::Result AndroidMediaCodec::Decode(
       if (index >= 0) {
         size_t capacity = 0;
         auto* input = AMediaCodec_getInputBuffer(s.codec, index, &capacity);
-        if (input && capacity >= frame.Size()) {
-          std::memcpy(input, frame.Buffer(), frame.Size());
+        if (input && capacity >= input_size) {
+          std::memcpy(input, input_data, input_size);
           const int64_t pts = next_pts_ =
               std::max(next_pts_ + 1, clock_->CurrentTimeUs());
           success = AMediaCodec_queueInputBuffer(
-                        s.codec, index, 0, frame.Size(), pts, 0) == AMEDIA_OK;
+                        s.codec, index, 0, input_size, pts, 0) == AMEDIA_OK;
           if (success)
             s.pending.emplace(pts, Pending{frame.CapturedTimestamp(),
                                            frame.ReceivedTimestamp(),
@@ -687,7 +814,10 @@ int AndroidMediaCodec::GetResolution(int* w, int* h) const {
 std::string AndroidMediaCodec::GetName() const {
   std::lock_guard<std::mutex> lock(mutex_);
   // Vendor component names remain in the configuration/output logs.
-  return type_ == VideoCodecType::AV1 ? "MediaCodec (AV1)"
-                                    : "MediaCodec (H.264)";
+  if (type_ == VideoCodecType::AV1) return "MediaCodec (AV1)";
+  if (type_ == VideoCodecType::H265)
+    return software_only_ ? "MediaCodec (software H.265)"
+                          : "MediaCodec (H.265)";
+  return "MediaCodec (H.264)";
 }
 }  // namespace minirtc

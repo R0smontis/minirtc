@@ -32,13 +32,14 @@ enum class PunchMapping { Unknown, StableObserved, DependentObserved };
 PunchMapping ClassifyPunchMapping(const PunchMappingSnapshot&,
                                   uint64_t generation, int64_t now_ms,
                                   uint32_t max_age_ms = 15000);
-// Prefer the selected ICE base, then another UDP base on the same local IP.
-// With no usable observation on that path, prefer a stable mapping. Expired
-// samples are removed from the returned copy; source observations stay intact.
+// A selected IPv4 UDP srflx pair identifies the exact STUN base. Wait for
+// fresh observations there instead of committing to a different interface
+// before trickle gathering finishes. TURN bases may have no matching UDP host.
 std::optional<PunchMappingSnapshot> SelectPunchMapping(
     const std::vector<PunchMappingSnapshot>& snapshots,
     const std::string& selected_local_ip, uint16_t selected_local_port,
-    uint64_t generation, int64_t now_ms, uint32_t max_age_ms = 15000);
+    uint64_t generation, int64_t now_ms, uint32_t max_age_ms = 15000,
+    bool require_selected_base = false);
 punch::Json PunchBudgetJson(const PunchConfig&);
 std::optional<punch::Json> PunchHello(const PunchMappingSnapshot&,
                                       const PunchConfig&, uint64_t generation,
@@ -76,14 +77,14 @@ class PunchProbeBudget {
     return c.probe_packet_budget -
            std::min(ack_reserve, c.probe_packet_budget / 8);
   }
-  // Reserve ACK capacity inside each attempt's existing packet limit. The
-  // retry mode permits at most two such limits; rate tokens never reset.
-  PunchProbeBudget(const PunchConfig& c, int64_t now_ms, bool retry = false,
-                   uint32_t ack_reserve = 0)
+  // Each attempt reserves ACKs inside its packet limit. Retries never reset
+  // the rate tokens or extend the deadline negotiated for the relay.
+  PunchProbeBudget(const PunchConfig& c, int64_t now_ms, uint32_t attempt_limit,
+                   uint32_t ack_reserve)
       : bucket_(c.probe_pps, c.burst_packets, now_ms),
         limit_(c.probe_packet_budget),
         probe_limit_(ProbeLimit(c, ack_reserve)),
-        max_rounds_(retry ? 2 : 1) {}
+        max_rounds_(attempt_limit) {}
   bool Take(int64_t now_ms, bool ack = false) {
     if (!Ready(now_ms, ack) || !bucket_.Take(now_ms)) return false;
     ++attempts_;
@@ -114,8 +115,8 @@ class PunchProbeBudget {
 // probes.
 class PunchRoundRobin {
  public:
-  PunchRoundRobin(size_t count, uint32_t rounds, int64_t start_ms)
-      : count_(count), rounds_(rounds), round_start_(start_ms) {}
+  PunchRoundRobin(const PunchConfig& config, bool pool, size_t count,
+                  int64_t start_ms, int64_t probe_deadline_ms);
   std::optional<size_t> Peek(int64_t now_ms);
   void Commit(int64_t now_ms);
   bool done() const { return !count_ || round_ >= rounds_; }
@@ -123,7 +124,7 @@ class PunchRoundRobin {
  private:
   size_t count_, index_ = 0;
   uint32_t rounds_, round_ = 0;
-  int64_t round_start_;
+  int64_t round_start_, interval_ms_ = 1000;
 };
 }  // namespace minirtc
 

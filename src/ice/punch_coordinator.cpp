@@ -4,6 +4,8 @@
 
 #include <utility>
 
+#include "punch_config.h"
+
 namespace minirtc {
 using namespace punch;
 PunchNegotiation::PunchNegotiation(bool offer, Id generation, const Keys& keys,
@@ -50,7 +52,8 @@ void PunchNegotiation::Pending(Kind kind, const Bytes& bytes, int64_t now) {
   Emit(bytes);
 }
 bool PunchNegotiation::Begin(const Json& hello, int64_t now, int64_t deadline) {
-  if (state_ != State::Idle || deadline <= now || deadline - now > 30000 ||
+  if (state_ != State::Idle || deadline <= now ||
+      deadline - now > kPunchRelayUpgradeWindowMs ||
       !hooks_.plan || !hooks_.prepare || !hooks_.random_round ||
       ControlPayload(Kind::Hello, hello).empty())
     return false;
