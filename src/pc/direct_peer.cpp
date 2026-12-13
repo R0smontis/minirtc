@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <cstring>
+#include <string_view>
 #include <utility>
 
 #include "log.h"
@@ -6,6 +8,21 @@
 
 namespace minirtc {
 namespace {
+std::string SanitizeDirectDiagnostic(std::string_view value,
+                                     size_t max_len = 192) {
+  std::string out;
+  out.reserve(std::min(value.size(), max_len) + 3);
+  for (size_t i = 0; i < value.size() && out.size() < max_len; ++i) {
+    const unsigned char c = static_cast<unsigned char>(value[i]);
+    if (c == '\r') out += "\\r";
+    else if (c == '\n') out += "\\n";
+    else if (c < 0x20 || c >= 0x7f) out += '?';
+    else out.push_back(static_cast<char>(c));
+  }
+  if (value.size() > max_len) out += "...";
+  return out;
+}
+
 bool ValidIdentity(const char* value) {
   if (!value) return false;
   const size_t length = std::strlen(value);
@@ -128,9 +145,17 @@ void PeerConnection::ReportDirectError(MiniRtcDirectError error) {
 int PeerConnection::ReceiveDirect(const char* message, size_t size) {
   std::unique_lock lock(direct_mutex_);
   if (!direct_ || !direct_started_ || direct_closing_) return -1;
-  const auto fail = [&](const char* reason) {
-    LOG_WARN("ReceiveDirect rejected ({}): offerer={} remote={}",
-             reason, direct_offerer_, connection_info_.direct_policy.remote_address);
+  const auto fail = [&](const char* reason, std::string_view detail = {}) {
+    if (detail.empty()) {
+      LOG_WARN("ReceiveDirect rejected ({}): offerer={} remote={}",
+               reason, direct_offerer_,
+               connection_info_.direct_policy.remote_address);
+    } else {
+      LOG_WARN("ReceiveDirect rejected ({}): offerer={} remote={} detail=\"{}\"",
+               reason, direct_offerer_,
+               connection_info_.direct_policy.remote_address,
+               SanitizeDirectDiagnostic(detail));
+    }
     lock.unlock();
     ReportDirectError(MiniRtcDirectInvalidSignal);
     return -1;
@@ -153,12 +178,23 @@ int PeerConnection::ReceiveDirect(const char* message, size_t size) {
         !j.contains("sdp") || !j["sdp"].is_string())
       return fail("sdp_state");
     msg.remote_sdp = j["sdp"].get<std::string>();
-    std::string remote_ufrag;
+    std::string remote_ufrag, rewritten_sdp, rejected_line;
+    size_t rewritten_candidates = 0;
     if (!ValidateDirectSdp(msg.remote_sdp,
                            connection_info_.direct_policy.remote_address,
-                           &remote_ufrag, &direct_candidates_) ||
+                           &remote_ufrag, &direct_candidates_,
+                           /*allow_ip_rewrite=*/true, &rewritten_sdp,
+                           &rewritten_candidates, &rejected_line) ||
         (!direct_remote_ufrag_.empty() && remote_ufrag != direct_remote_ufrag_))
-      return fail("sdp_policy");
+      return fail("sdp_policy", rejected_line);
+    if (rewritten_candidates > 0) {
+      LOG_WARN(
+          "ReceiveDirect pinned {} remote SDP candidate(s) to peer {} "
+          "(offerer={})",
+          rewritten_candidates, connection_info_.direct_policy.remote_address,
+          direct_offerer_);
+    }
+    msg.remote_sdp = std::move(rewritten_sdp);
     direct_remote_ufrag_ = std::move(remote_ufrag);
     direct_remote_sdp_ = true;
     msg.type = type == "offer" ? IceWorkMsg::Offer : IceWorkMsg::Answer;
@@ -183,12 +219,22 @@ int PeerConnection::ReceiveDirect(const char* message, size_t size) {
     } else {
       if (!j.contains("candidate") || !j["candidate"].is_string())
         return fail("candidate_missing");
-      msg.new_candidate = j["candidate"].get<std::string>();
+      const auto raw_candidate = j["candidate"].get<std::string>();
+      bool ip_rewritten = false;
       const auto normalized = NormalizeDirectCandidate(
-          msg.new_candidate, connection_info_.direct_policy.remote_address);
-      if (!normalized) return fail("candidate_policy");
+          raw_candidate, connection_info_.direct_policy.remote_address,
+          /*allow_ip_rewrite=*/true, &ip_rewritten);
+      if (!normalized) return fail("candidate_policy", raw_candidate);
+      if (ip_rewritten) {
+        LOG_WARN(
+            "ReceiveDirect pinned remote candidate IP to peer {} "
+            "(offerer={}): original=\"{}\"",
+            connection_info_.direct_policy.remote_address, direct_offerer_,
+            SanitizeDirectDiagnostic(raw_candidate));
+      }
       if (!direct_candidates_.insert(*normalized).second) return 0;
       if (direct_candidates_.size() > 128) return fail("candidate_limit");
+      msg.new_candidate = "a=" + *normalized;
     }
     msg.type = IceWorkMsg::NewCandidate;
   } else

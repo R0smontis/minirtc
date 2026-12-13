@@ -35,7 +35,7 @@ class IceTransport {
     kVideoFrameDelta = 4,
   };
 
-  enum TraversalType { TP2P = 0, TRelay = 1, TUnknown = 2 };
+  enum TraversalType { TP2P = 0, TRelay = 1, TUnknown = 2, TLan = 3 };
 
  public:
   IceTransport(

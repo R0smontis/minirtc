@@ -470,14 +470,24 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
     }
 
     if (IsTurnEnabled(turn_mode_)) {
-      bool relay_registered = false;
+      size_t udp_relays = 0;
+      size_t tcp_relays = 0;
       for (const auto& server :
            ResolveTurnServerEndpoints(ice_config_, turn_mode_)) {
         const auto type =
             server.tcp ? NICE_RELAY_TYPE_TURN_TCP : NICE_RELAY_TYPE_TURN_UDP;
-        relay_registered |=
-            AddTurnRelay(agent, stream_id_, server.host, server.port,
-                         server.username, server.password, type);
+        if (AddTurnRelay(agent, stream_id_, server.host, server.port,
+                         server.username, server.password, type)) {
+          if (server.tcp)
+            ++tcp_relays;
+          else
+            ++udp_relays;
+        }
+      }
+      const bool relay_registered = (udp_relays + tcp_relays) > 0;
+      if (relay_registered) {
+        LOG_INFO("Registered TURN relays: udp={} tcp={}", udp_relays,
+                 tcp_relays);
       }
 
       if (!relay_registered || !ice_config_.Fresh()) {

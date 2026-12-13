@@ -97,8 +97,9 @@ enum MiniRtcSignalStatus {
 /// Observed transport path in a network report, not a requested TURN policy.
 enum MiniRtcTraversalMode {
   MiniRtcTraversalP2P = 0,
-  MiniRtcTraversalRelay,
-  MiniRtcTraversalUnknown
+  MiniRtcTraversalRelay = 1,
+  MiniRtcTraversalUnknown = 2,
+  MiniRtcTraversalLan = 3
 };
 
 /// ICE candidate policy; enabled relay modes still require valid TURN access.

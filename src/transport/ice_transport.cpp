@@ -63,6 +63,44 @@ std::string CandidateAddress(const NiceAddress& address) {
          std::to_string(nice_address_get_port(&address));
 }
 
+bool IsPrivateOrLinkLocalV4(const NiceAddress& address) {
+  const uint32_t ip = ntohl(address.s.ip4.sin_addr.s_addr);
+  const uint8_t a = static_cast<uint8_t>((ip >> 24) & 0xff);
+  const uint8_t b = static_cast<uint8_t>((ip >> 16) & 0xff);
+  return a == 10 || (a == 172 && b >= 16 && b <= 31) ||
+         (a == 192 && b == 168) || (a == 169 && b == 254) || a == 127;
+}
+
+bool IsPrivateOrLinkLocalV6(const uint8_t bytes[16]) {
+  const bool ula = (bytes[0] & 0xfe) == 0xfc;
+  const bool link_local = bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80;
+  bool loopback = bytes[15] == 1;
+  for (int i = 0; i < 15 && loopback; ++i) loopback = bytes[i] == 0;
+  return ula || link_local || loopback;
+}
+
+bool IsLanDirectPair(bool direct_policy_enabled, const NiceCandidate& local,
+                     const NiceCandidate& remote) {
+  if (direct_policy_enabled) return true;
+  if (local.type != NICE_CANDIDATE_TYPE_HOST ||
+      remote.type != NICE_CANDIDATE_TYPE_HOST)
+    return false;
+  const int local_ver = nice_address_ip_version(&local.addr);
+  const int remote_ver = nice_address_ip_version(&remote.addr);
+  if (local_ver != remote_ver) return false;
+  if (local_ver == 4) {
+    return IsPrivateOrLinkLocalV4(local.addr) &&
+           IsPrivateOrLinkLocalV4(remote.addr);
+  }
+  if (local_ver == 6) {
+    const uint8_t* lb = local.addr.s.ip6.sin6_addr.s6_addr;
+    const uint8_t* rb = remote.addr.s.ip6.sin6_addr.s6_addr;
+    return (IsPrivateOrLinkLocalV6(lb) && IsPrivateOrLinkLocalV6(rb)) ||
+           std::memcmp(lb, rb, 8) == 0;
+  }
+  return false;
+}
+
 std::string Trim(std::string value) {
   const auto is_space = [](unsigned char c) { return std::isspace(c); };
   value.erase(value.begin(),
@@ -598,11 +636,14 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
   LOG_DEBUG("Selected ICE addresses: local={} remote={}", local_address, remote_address);
   const bool relay = local->type == NICE_CANDIDATE_TYPE_RELAYED ||
                      remote->type == NICE_CANDIDATE_TYPE_RELAYED;
+  const bool lan = !relay && IsLanDirectPair(direct_policy_.enabled(), *local, *remote);
+  const TraversalType next =
+      relay ? TraversalType::TRelay : (lan ? TraversalType::TLan : TraversalType::TP2P);
   TraversalType previous;
   {
     std::lock_guard lock(selected_pair_mutex_);
     previous = traversal_type_;
-    traversal_type_ = relay ? TraversalType::TRelay : TraversalType::TP2P;
+    traversal_type_ = next;
     selected_forced_turn_ = 0;
     if (local->type == NICE_CANDIDATE_TYPE_RELAYED) {
       if (turn_mode_ == MiniRtcTurnForceUdp) selected_forced_turn_ = 1;
@@ -611,7 +652,9 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
     local_endpoint_ = relay ? "" : local_address;
     remote_endpoint_ = relay ? "" : remote_address;
   }
-  if (on_selected_route_ && previous != (relay ? TraversalType::TRelay : TraversalType::TP2P))
+  if (on_selected_route_ &&
+      (previous == TraversalType::TUnknown ||
+       (previous == TraversalType::TRelay) != relay))
     on_selected_route_(relay);
   if (relay) {
     LOG_INFO("Traversal using relay server");
@@ -628,9 +671,10 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
     }
   } else {
     if (previous == TraversalType::TRelay) {
-      LOG_INFO("ICE relay upgraded to P2P without restarting media");
+      LOG_INFO("ICE relay upgraded to {} without restarting media",
+               lan ? "LAN direct" : "P2P");
     }
-    LOG_INFO("Traversal using p2p");
+    LOG_INFO("Traversal using {}", lan ? "lan" : "p2p");
   }
   if (ice_transport_controller_) {
     // A selected-pair change can alter path asymmetry. Discard calibrations
@@ -642,6 +686,8 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
   MiniRtcNetTrafficStats net_traffic_stats{};
   net_traffic_stats.srtp_active = ice_transport_controller_ &&
                                 ice_transport_controller_->IsSrtpActive();
+  if (ice_transport_controller_)
+    ice_transport_controller_->PopulateVideoCodecStats(net_traffic_stats);
 
   ReportNetworkStats(net_traffic_stats);
 }

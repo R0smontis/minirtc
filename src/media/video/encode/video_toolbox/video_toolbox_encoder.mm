@@ -150,6 +150,7 @@ class VideoToolboxEncoder::Impl {
   std::atomic<int> verified_chroma_idc_{-1};
   std::atomic<bool> chroma_verification_logged_{false};
   int average_bitrate_ = MINIRTC_AVERAGE_BITRATE;
+  int applied_bitrate_ = 0;
   int max_bitrate_ = MaxEncoderBitrateCap();
   int keyframe_interval_ = 30;
   // Screen content switches the encoder to demand-driven keyframes: with
@@ -183,17 +184,14 @@ class VideoToolboxEncoder::Impl {
   // submission, and -1 means the hardware is using its normal budget.
   std::atomic<int> quality_refresh_pending_{0};
   int refresh_frames_remaining_ = -1;
-  // Steady-state quality requested for screen content. Quality is a
-  // session property: we restore it when the refresh window ends.
-  float baseline_quality_ = 0.75f;
-  static constexpr float kRefreshQuality = 0.95f;
+  // Cooldown between crisp-refresh pulses. Firing VTSessionSetProperty every
+  // 200-500 ms during intermittent interactive motion stalls Apple Silicon
+  // VideoToolbox's hardware rate controller and produces bursty stutter.
+  int64_t last_refresh_ms_ = 0;
+  static constexpr int64_t kRefreshCooldownMs = 3000;
   // Encode one frame boosted, then one follow-up frame at elevated budget
   // so the refinement propagates through the short GOP before restoring.
   static constexpr int kRefreshFrameCount = 2;
-  // Set to true when the live compression session accepted
-  // kVTCompressionPropertyKey_Quality; governs whether the refresh pulse
-  // touches the quality property or only the bitrate budget.
-  bool quality_supported_ = false;
 
   VTCompressionSessionRef session_ = nullptr;
   CVPixelBufferPoolRef upload_pool_ = nullptr;  // CPU NV12 input at the session's current size.
@@ -398,8 +396,16 @@ int VideoToolboxEncoder::Impl::TryCompressionSession(
     return -1;
   }
 
+  // High-pixel-rate Retina desktop capture (e.g. 3024x1964) needs VideoToolbox's
+  // fast real-time encoding path to stay under frame budgets and avoid
+  // kVTEncodeInfo_FrameDropped cascades on Apple Silicon.
+  const bool high_load_screen =
+      screen_content_ &&
+      (static_cast<int64_t>(width) * height >= 2560LL * 1440LL || max_fps_ >= 60);
+  const bool want_speed_priority =
+      require_speed || prioritize_encoding_speed_ || high_load_screen;
   const bool speed_priority_supported =
-      ApplyEncodingSpeedPriority(new_session, require_speed || prioritize_encoding_speed_) == 0;
+      ApplyEncodingSpeedPriority(new_session, want_speed_priority) == 0;
   if (require_speed && !speed_priority_supported) {
     VTCompressionSessionInvalidate(new_session);
     CFRelease(new_session);
@@ -476,22 +482,10 @@ int VideoToolboxEncoder::Impl::TryCompressionSession(
   VTSessionSetProperty(new_session, kVTCompressionPropertyKey_ExpectedFrameRate, fpsRef);
   CFRelease(fpsRef);
 
-  // Screen content benefits from a high baseline quality floor: without it,
-  // VideoToolbox's rate controller alone decides the quality/bitrate split
-  // and consistently chooses blockier QP on text during motion transients.
-  // 0.75 is deliberately below the crisp-refresh pulse (0.95) so the
-  // one-shot refresh still has headroom to improve a settled frame. When
-  // the property is unsupported (older macOS / software encoder) the
-  // failure is ignored — rate control behaves exactly as before, and the
-  // crisp-refresh pulse simply has no quality lever beyond bitrate.
-  CFNumberRef baseline_quality_ref =
-      CFNumberCreate(nullptr, kCFNumberFloat32Type, &baseline_quality_);
-  const OSStatus quality_status =
-      VTSessionSetProperty(new_session, kVTCompressionPropertyKey_Quality,
-                           baseline_quality_ref);
-  CFRelease(baseline_quality_ref);
-  const bool quality_supported = quality_status == noErr;
-
+  // Do not combine kVTCompressionPropertyKey_Quality with bitrate-targeted /
+  // low-latency rate control: on Apple Silicon VideoToolbox, Quality is
+  // rejected under EnableLowLatencyRateControl and conflicts with bitrate
+  // targets on standard RC (causing oversized frames and frame drops).
   if (ApplyBitrateProperties(new_session, average_bitrate_, low_latency) != 0) {
     VTCompressionSessionInvalidate(new_session);
     CFRelease(new_session);
@@ -531,11 +525,13 @@ int VideoToolboxEncoder::Impl::TryCompressionSession(
     return -1;
   }
 
-  quality_supported_ = quality_supported;
   low_latency_active_ = low_latency;
+  applied_bitrate_ = average_bitrate_;
   speed_priority_supported_.store(speed_priority_supported);
   *session_out = new_session;
-  LOG_INFO("{} session {}x{}: low_latency={}", GetEncoderName(), width, height, low_latency);
+  LOG_INFO("{} session {}x{}: low_latency={} speed_priority={}",
+           GetEncoderName(), width, height, low_latency,
+           speed_priority_supported && want_speed_priority);
   return 0;
 }
 
@@ -562,12 +558,11 @@ int VideoToolboxEncoder::Impl::ResetEncodeResolution(int width, int height) {
   }
 
   VTCompressionSessionRef new_session = nullptr;
-  // A spatial upgrade is judged within half a second. Configure the fast
-  // encoder before that trial when the session already prioritizes high FPS.
-  if (!retry_failed_session && screen_content_ && max_fps_ > 60 && prioritize_encoding_speed_) {
-    CreateCompressionSession(width, height, false, &new_session, /*require_speed=*/true);
-  }
-  if (!new_session && CreateCompressionSession(width, height, !retry_failed_session, &new_session) != 0) {
+  // Always prefer EnableLowLatencyRateControl on first attempt (with
+  // PrioritizeEncodingSpeedOverQuality already enabled for high-res/high-fps
+  // screen content). Disabling low-latency RC causes internal frame buffering,
+  // bursty output, and SCStream IOSurface pool starvation.
+  if (CreateCompressionSession(width, height, !retry_failed_session, &new_session) != 0) {
     next_recovery_attempt_ms_ = clock_->CurrentTimeMs() + 1000;
     return -1;
   }
@@ -589,8 +584,25 @@ int VideoToolboxEncoder::Impl::ResetEncodeResolution(int width, int height) {
 void VideoToolboxEncoder::Impl::TryThroughputSession() {
   if (!low_latency_active_ || throughput_trial_attempted_) return;
   throughput_trial_attempted_ = true;
-  // The low-latency encoder can accept a size but serialize frames too slowly.
-  // Prepare the replacement first: unsupported hardware keeps its live stream.
+  // First try enabling encoding speed priority in-place on the live
+  // low-latency session without tearing down EnableLowLatencyRateControl.
+  if (session_ && speed_priority_supported_.load() && !prioritize_encoding_speed_) {
+    if (ApplyEncodingSpeedPriority(session_, true) == 0) {
+      prioritize_encoding_speed_ = true;
+      LOG_INFO("{} enabled speed priority in-place after encoder overload at {}x{}@{}",
+               GetEncoderName(), width_, height_, max_fps_);
+      return;
+    }
+  }
+  // For screen content, never downgrade from EnableLowLatencyRateControl to
+  // standard buffered rate control: standard RC buffers frames internally,
+  // starves ScreenCaptureKit's IOSurface pool, and produces severe bursty
+  // stutter. Let transport resolution/FPS adaptation handle sustained load.
+  if (screen_content_) {
+    LOG_INFO("{} keeping low-latency rate control under overload at {}x{}@{}",
+             GetEncoderName(), width_, height_, max_fps_);
+    return;
+  }
   VTCompressionSessionRef replacement = nullptr;
   if (CreateCompressionSession(width_, height_, false, &replacement, /*require_speed=*/true) != 0)
     return;
@@ -661,7 +673,7 @@ int VideoToolboxEncoder::Impl::ApplyBitrateProperties(VTCompressionSessionRef se
   // escape hatch that omits the clamp on this path too, for A/B checks.
   OSStatus limit_status = noErr;
   const bool omit_data_rate_limits =
-      low_latency || DataRateLimitsDisabledFromEnv();
+      low_latency || screen_content_ || DataRateLimitsDisabledFromEnv();
   if (!omit_data_rate_limits) {
     // 1.5x average bitrate over a 0.5 s window = (bitrate / 8) * 1.5 * 0.5 = bitrate * 3 / 32.
     int data_rate_bytes = static_cast<int>(std::max<int64_t>(1, int64_t{bitrate} * 3 / 32));
@@ -754,17 +766,16 @@ void VideoToolboxEncoder::Impl::ApplyInputColorPropertiesLocked(
 
 void VideoToolboxEncoder::Impl::ApplyRefreshPropertiesLocked(
     VTCompressionSessionRef session, bool active) {
-  if (quality_supported_) {
-    const float quality = active ? kRefreshQuality : baseline_quality_;
-    CFNumberRef value = CFNumberCreate(nullptr, kCFNumberFloat32Type, &quality);
-    VTSessionSetProperty(session, kVTCompressionPropertyKey_Quality, value);
-    CFRelease(value);
-  }
   // Two frames at 1.5x spend at most one extra frame's target budget.
   // Use the current transport target even when it changed during the pulse.
+  // Never mutate kVTCompressionPropertyKey_Quality mid-stream on VideoToolbox:
+  // it causes frame-size spikes and hardware pipeline stalls on Apple Silicon.
   const int bitrate = active ? static_cast<int>(std::min<int64_t>(
       max_bitrate_, int64_t{average_bitrate_} * 3 / 2)) : average_bitrate_;
-  ApplyBitrateProperties(session, bitrate, low_latency_active_);
+  if (bitrate == applied_bitrate_) return;
+  if (ApplyBitrateProperties(session, bitrate, low_latency_active_) == 0) {
+    applied_bitrate_ = bitrate;
+  }
 }
 
 void VideoToolboxEncoder::Impl::ResetCodecState() {
@@ -773,6 +784,7 @@ void VideoToolboxEncoder::Impl::ResetCodecState() {
   seq_ = 0;
   force_idr_ = true;
   refresh_frames_remaining_ = -1;
+  last_refresh_ms_ = 0;
   {
     lock_guard<mutex> guard(callback_lock_);
     consecutive_dropped_outputs_ = 0;
@@ -917,20 +929,32 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
     }
   }
 
-  // Crisp-refresh pulse: apply the boosted quality/bitrate exactly once,
-  // on the first frame submitted after RequestQualityRefresh(). The pulse
-  // is consumed here on the encode queue under lock_, so a second request
-  // arriving mid-pulse simply re-arms the window without stacking.
-  if (quality_refresh_pending_.exchange(0, std::memory_order_acq_rel) != 0 &&
-      session_) {
-    ApplyRefreshPropertiesLocked(session_, true);
-    refresh_frames_remaining_ = kRefreshFrameCount;
-    LOG_INFO("{} crisp refresh pulse: quality={} boosted budget for {} frames",
-             GetEncoderName(), quality_supported_ ? kRefreshQuality : -1.0f,
-             kRefreshFrameCount);
-  } else if (refresh_frames_remaining_ == 0) {
+  // Crisp-refresh pulse: cooldown-gated so intermittent interactive motion
+  // never thrashes VTSessionSetProperty every 200-500 ms. Also skip boosting
+  // if the encoder recently dropped frames. Always restore a completed pulse
+  // before evaluating a new request so a cooldown-suppressed request can never
+  // leave the boosted bitrate stuck.
+  if (refresh_frames_remaining_ == 0 && session_) {
     ApplyRefreshPropertiesLocked(session_, false);
     refresh_frames_remaining_ = -1;
+  }
+  if (quality_refresh_pending_.exchange(0, std::memory_order_acq_rel) != 0 &&
+      session_) {
+    const int64_t now_ms = clock_->CurrentTimeMs();
+    int dropped_streak = 0;
+    {
+      lock_guard<mutex> cb_guard(callback_lock_);
+      dropped_streak = consecutive_dropped_outputs_;
+    }
+    const bool cooldown_elapsed =
+        last_refresh_ms_ == 0 || (now_ms - last_refresh_ms_) >= kRefreshCooldownMs;
+    if (cooldown_elapsed && dropped_streak == 0 && refresh_frames_remaining_ < 0) {
+      last_refresh_ms_ = now_ms;
+      ApplyRefreshPropertiesLocked(session_, true);
+      refresh_frames_remaining_ = kRefreshFrameCount;
+      LOG_INFO("{} crisp refresh pulse: boosted budget for {} frames",
+               GetEncoderName(), kRefreshFrameCount);
+    }
   }
 
 #ifdef SAVE_RECEIVED_NV12_STREAM
@@ -1323,9 +1347,20 @@ int VideoToolboxEncoder::Impl::SetTargetBitrate(int bitrate) {
              bitrate, max_bitrate_);
   }
   if (!session_) return -1;
+  // If a crisp-refresh pulse is active, defer applying the new baseline until
+  // the pulse restores so we don't thrash VTSessionSetProperty mid-pulse.
+  if (refresh_frames_remaining_ >= 0) return 0;
+  // Skip tiny (<5%) BWE jitter updates to avoid perturbing Apple Silicon's
+  // hardware rate controller with redundant VTSessionSetProperty calls.
+  if (applied_bitrate_ > 0 &&
+      std::abs(int64_t{average_bitrate_} - int64_t{applied_bitrate_}) * 20 <
+          int64_t{applied_bitrate_}) {
+    return 0;
+  }
   if (ApplyBitrateProperties(session_, average_bitrate_, low_latency_active_) != 0) {
     return -1;
   }
+  applied_bitrate_ = average_bitrate_;
   return 0;
 }
 
