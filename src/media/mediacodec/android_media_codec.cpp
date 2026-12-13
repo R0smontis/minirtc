@@ -14,6 +14,7 @@
 #include <map>
 
 #include "android_codec_support.h"
+#include "hevc_sps_chroma.h"
 
 namespace minirtc {
 namespace {
