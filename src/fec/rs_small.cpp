@@ -184,35 +184,44 @@ MINIRTC_TARGET_SSSE3 inline size_t MultiplyAddSsse3(uint8_t* dst,
   return i;
 }
 
+MINIRTC_TARGET_AVX2 inline __m256i BroadcastTableAvx2(const uint8_t* p) {
+  return _mm256_broadcastsi128_si256(
+      _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
+}
+
+MINIRTC_TARGET_AVX2 inline void AccumRowAvx2(uint8_t* dst, size_t offset,
+                                             const __m256i l, const __m256i h,
+                                             const __m256i lo,
+                                             const __m256i hi) {
+  const __m256i prod =
+      _mm256_xor_si256(_mm256_shuffle_epi8(l, lo), _mm256_shuffle_epi8(h, hi));
+  const __m256i d =
+      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + offset));
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + offset),
+                      _mm256_xor_si256(d, prod));
+}
+
 MINIRTC_TARGET_AVX2 inline size_t MultiplyAdd4Avx2(
     uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3,
     const uint8_t* src, size_t size, const uint8_t c[4], const Field& gf) {
-  auto bcast = [](const uint8_t* p) {
-    return _mm256_broadcastsi128_si256(
-        _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
-  };
-  const __m256i l0 = bcast(gf.low[c[0]].data()), h0 = bcast(gf.high[c[0]].data());
-  const __m256i l1 = bcast(gf.low[c[1]].data()), h1 = bcast(gf.high[c[1]].data());
-  const __m256i l2 = bcast(gf.low[c[2]].data()), h2 = bcast(gf.high[c[2]].data());
-  const __m256i l3 = bcast(gf.low[c[3]].data()), h3 = bcast(gf.high[c[3]].data());
+  const __m256i l0 = BroadcastTableAvx2(gf.low[c[0]].data());
+  const __m256i h0 = BroadcastTableAvx2(gf.high[c[0]].data());
+  const __m256i l1 = BroadcastTableAvx2(gf.low[c[1]].data());
+  const __m256i h1 = BroadcastTableAvx2(gf.high[c[1]].data());
+  const __m256i l2 = BroadcastTableAvx2(gf.low[c[2]].data());
+  const __m256i h2 = BroadcastTableAvx2(gf.high[c[2]].data());
+  const __m256i l3 = BroadcastTableAvx2(gf.low[c[3]].data());
+  const __m256i h3 = BroadcastTableAvx2(gf.high[c[3]].data());
   const __m256i mask = _mm256_set1_epi8(0x0f);
   size_t i = 0;
   for (; i + 32 <= size; i += 32) {
     const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
     const __m256i lo = _mm256_and_si256(v, mask);
     const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
-    auto accum = [&](uint8_t* dst, const __m256i l, const __m256i h) {
-      const __m256i prod =
-          _mm256_xor_si256(_mm256_shuffle_epi8(l, lo), _mm256_shuffle_epi8(h, hi));
-      const __m256i d =
-          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
-                          _mm256_xor_si256(d, prod));
-    };
-    accum(dst0, l0, h0);
-    accum(dst1, l1, h1);
-    accum(dst2, l2, h2);
-    accum(dst3, l3, h3);
+    AccumRowAvx2(dst0, i, l0, h0, lo, hi);
+    AccumRowAvx2(dst1, i, l1, h1, lo, hi);
+    AccumRowAvx2(dst2, i, l2, h2, lo, hi);
+    AccumRowAvx2(dst3, i, l3, h3, lo, hi);
   }
   return i;
 }
@@ -261,14 +270,14 @@ MINIRTC_TARGET_SSSE3 inline size_t ScaleSsse3(uint8_t* dst, size_t size,
 MINIRTC_TARGET_AVX2 inline size_t ScaleCopy4Avx2(
     uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3,
     const uint8_t* src, size_t size, const uint8_t c[4], const Field& gf) {
-  auto bcast = [](const uint8_t* p) {
-    return _mm256_broadcastsi128_si256(
-        _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
-  };
-  const __m256i l0 = bcast(gf.low[c[0]].data()), h0 = bcast(gf.high[c[0]].data());
-  const __m256i l1 = bcast(gf.low[c[1]].data()), h1 = bcast(gf.high[c[1]].data());
-  const __m256i l2 = bcast(gf.low[c[2]].data()), h2 = bcast(gf.high[c[2]].data());
-  const __m256i l3 = bcast(gf.low[c[3]].data()), h3 = bcast(gf.high[c[3]].data());
+  const __m256i l0 = BroadcastTableAvx2(gf.low[c[0]].data());
+  const __m256i h0 = BroadcastTableAvx2(gf.high[c[0]].data());
+  const __m256i l1 = BroadcastTableAvx2(gf.low[c[1]].data());
+  const __m256i h1 = BroadcastTableAvx2(gf.high[c[1]].data());
+  const __m256i l2 = BroadcastTableAvx2(gf.low[c[2]].data());
+  const __m256i h2 = BroadcastTableAvx2(gf.high[c[2]].data());
+  const __m256i l3 = BroadcastTableAvx2(gf.low[c[3]].data());
+  const __m256i h3 = BroadcastTableAvx2(gf.high[c[3]].data());
   const __m256i mask = _mm256_set1_epi8(0x0f);
   size_t i = 0;
   for (; i + 32 <= size; i += 32) {
