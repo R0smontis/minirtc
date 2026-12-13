@@ -74,6 +74,17 @@ struct IceServerConfiguration {
   int64_t expires_at = 0;
   std::vector<IceServerEndpoint> servers;
 
+  // libnice's multi-STUN property takes endpoints, without URL schemes.
+  std::string StunServerList() const {
+    std::string endpoints;
+    for (const auto& server : servers) {
+      if (server.turn) continue;
+      if (!endpoints.empty()) endpoints += ',';
+      endpoints += StunEndpoint{server.host, server.port}.ToString();
+    }
+    return endpoints;
+  }
+
   bool Fresh(int64_t now = IceUnixTime()) const {
     if (expires_at <= now + 5) return false;
     for (const auto& server : servers)

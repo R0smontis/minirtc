@@ -47,6 +47,7 @@ class PunchRuntime {
     punch::Bytes bytes;
   };
   bool Prepare(const punch::Json&);
+  bool PeerCandidateAvailable();
   PunchNegotiation::Preparation PrepareBatch();
   void Start(const punch::Id&, int64_t now_ms);
   void Drain();
@@ -58,6 +59,7 @@ class PunchRuntime {
   guint QueryBaseInterface();
   bool BaseAlive(bool refresh_interface = false);
   uint32_t prepare_socket_count_ = 0;
+  int64_t next_candidate_check_ms_ = 0;
   int64_t last_interface_query_us_ = 0;
   bool base_interface_alive_ = false;
   NiceAgent* agent_;

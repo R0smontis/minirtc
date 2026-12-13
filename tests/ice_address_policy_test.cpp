@@ -44,10 +44,7 @@ void TestLinkLocalOnlyFallbackPreserved() {
   assert(res.summary.ula_site_prefixes.empty());
 }
 
-void TestCrossNatUlaAndNat66GlobalRouting() {
-  // Mirrors real Mac (IPv4 + ULA fdbd:876e:aa3a:: behind NAT66) connecting
-  // across public Internet to GT3 (IPv4 + ULA fdd2:66be:68b1:: +
-  // Clash ULA fdfe:dcba:9876::1 + global 2408:8207:1917:541::).
+void TestIpv4AndUlaDoNotImplyGlobalRouting() {
   const auto local = FilterLocalIceAddresses({
       "192.168.1.107",
       "fdbd:876e:aa3a:0:83d:189b:b7a4:96b0",
@@ -59,12 +56,11 @@ void TestCrossNatUlaAndNat66GlobalRouting() {
   assert(!filter.ShouldAcceptAddress("fdd2:66be:68b1:0:ddd2:8fcd:1000:d776",
                                      "udp", true));
   assert(!filter.ShouldAcceptAddress("fdfe:dcba:9876::1", "udp", true));
-  // Global IPv6 is accepted when local ULA exists (NAT66-capable host),
-  // deduplicated to one host address per /64 per transport.
-  assert(filter.ShouldAcceptAddress("2408:8207:1917:541:9475:d05c:f3eb:f797",
-                                    "udp", true));
-  assert(!filter.ShouldAcceptAddress("2408:8207:1917:541:897f:18e6:d631:ee34",
-                                     "udp", true));
+  // Global addresses on different cellular prefixes are all unusable.
+  assert(!filter.ShouldAcceptAddress("2408:8509:5470:d0::1", "udp", true));
+  assert(!filter.ShouldAcceptAddress("240a:4280:a810:65ac::2", "udp", true));
+  assert(!filter.ShouldAcceptAddress("2408:8409:54a0:2767::3", "tcp-active", true));
+  assert(!filter.ShouldAcceptAddress("2001:db8::1", "udp", false));
   // RFC 2544 proxy TUN address (198.18.0.0/15) is dropped.
   assert(!filter.ShouldAcceptAddress("198.18.0.1", "udp", true));
   assert(!filter.ShouldAcceptAddress("198.19.255.1", "udp", true));
@@ -95,6 +91,7 @@ void TestDualGlobalIpv6AcceptedAndDeduplicatedPerSubnet() {
   const auto local = FilterLocalIceAddresses({
       "192.168.1.107",
       "2409:8a00:1234:5678::10",
+      "fdbd:876e:aa3a::1",
   });
   RemoteIceCandidateFilter filter;
   filter.Reset(local.summary);
@@ -106,6 +103,16 @@ void TestDualGlobalIpv6AcceptedAndDeduplicatedPerSubnet() {
                                      "udp", true));
   // Non-host (srflx/relay) is not deduplicated by /64.
   assert(filter.ShouldAcceptAddress("2408:8207:1917:541::99", "udp", false));
+  assert(filter.ShouldAcceptAddress("fdbd:876e:aa3a::2", "udp", true));
+}
+
+void TestUlaLanInBothDirections() {
+  RemoteIceCandidateFilter a, b;
+  a.Reset(FilterLocalIceAddresses({"192.168.1.2", "fc12:3456:789a::1"}).summary);
+  b.Reset(FilterLocalIceAddresses({"192.168.1.3", "fc12:3456:789a::2"}).summary);
+  assert(a.ShouldAcceptCandidateLine(
+      "a=candidate:1 1 UDP 2130706431 fc12:3456:789a::2 60100 typ host"));
+  assert(b.ShouldAcceptAddress("fc12:3456:789a::1", "udp", true));
 }
 
 void TestUlaOnlyNetworkFallbackAccepted() {
@@ -117,6 +124,7 @@ void TestUlaOnlyNetworkFallbackAccepted() {
 
   // Without IPv4 or global IPv6, routed corporate ULA networks remain reachable.
   assert(filter.ShouldAcceptAddress("fdd2:66be:68b1::2", "udp", true));
+  assert(!filter.ShouldAcceptAddress("3fff:ffff::1", "udp", true));
 }
 
 void TestInlineSdpFiltering() {
@@ -138,10 +146,10 @@ void TestInlineSdpFiltering() {
 
   size_t dropped = 0;
   const std::string out = filter.FilterRemoteSdp(sdp, &dropped);
-  assert(dropped == 2);
+  assert(dropped == 3);
   assert(out.find("a=ice-ufrag:abcd\r\n") != std::string::npos);
   assert(out.find("fdd2:66be:68b1::5") == std::string::npos);
-  assert(out.find("2408:8207:1917:541::7") != std::string::npos);
+  assert(out.find("2408:8207:1917:541::7") == std::string::npos);
   assert(out.find("fdbd:876e:aa3a::9") != std::string::npos);
   assert(out.find("fdbd:876e:aa3a::a") == std::string::npos);
   assert(out.find("114.249.18.155 19570 typ srflx") != std::string::npos);
@@ -152,7 +160,8 @@ void TestInlineSdpFiltering() {
 int main() {
   TestLocalDeduplicationAndLinkLocalExclusion();
   TestLinkLocalOnlyFallbackPreserved();
-  TestCrossNatUlaAndNat66GlobalRouting();
+  TestIpv4AndUlaDoNotImplyGlobalRouting();
+  TestUlaLanInBothDirections();
   TestDualGlobalIpv6AcceptedAndDeduplicatedPerSubnet();
   TestUlaOnlyNetworkFallbackAccepted();
   TestInlineSdpFiltering();

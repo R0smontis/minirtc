@@ -148,25 +148,6 @@ bool PunchRuntime::Prepare(const Json& p) {
   pool_ = (p["anchor"] == "offer") != offer_;
   anchor_ = Address(p["anchor_endpoint"]["ip"], p["anchor_endpoint"]["port"]);
   peer_ip_ = pool_ ? Ip(anchor_) : p["peer_ip"].get<std::string>();
-  // HELLO metadata cannot authorize a third party: require the agreed peer IP
-  // and anchor endpoint to exist in the current generation's ICE candidates.
-  bool known_ip = false, known_anchor = !pool_;
-  GSList* remote = nice_agent_get_remote_candidates(agent_, stream_, 1);
-  for (auto* i = remote; i; i = i->next) {
-    const auto* c = static_cast<NiceCandidate*>(i->data);
-    if (c->type == NICE_CANDIDATE_TYPE_RELAYED ||
-        c->transport != NICE_CANDIDATE_TRANSPORT_UDP)
-      continue;
-    if (Ip(c->addr) == peer_ip_) {
-      known_ip = true;
-      excluded_ports_.insert(nice_address_get_port(&c->addr));
-    }
-    if (nice_address_equal(&c->addr, &anchor_)) known_anchor = true;
-  }
-  g_slist_free_full(remote,
-                    reinterpret_cast<GDestroyNotify>(nice_candidate_free));
-  if (!known_ip) return reject("peer-ip-missing");
-  if (!known_anchor) return reject("anchor-candidate-missing");
   round_ = negotiation_->round();
   const auto& b = p["budget"];
   agreed_.pool_size = b["pool_size"];
@@ -184,25 +165,27 @@ bool PunchRuntime::Prepare(const Json& p) {
                           agreed_.ice_finish_reserve_ms)
            .probe)
     return reject("budget-or-window");
-  lease_ = std::make_unique<PunchRoundLease>(PunchProcessBudget::Shared());
-  if (!lease_->id()) return reject("process-budget");
-  if (!pool_) {
-    // Sample only what the PROBE allowance can send, before sorting. Cutting
-    // a sorted larger sample would systematically omit high-numbered ports.
-    const auto count =
-        std::min(agreed_.target_port_count,
-                 PunchProbeBudget::ProbeLimit(agreed_, kAckReserve));
-    ports_ = SamplePunchPorts(count, excluded_ports_, SecurePunchRandom);
-    if (ports_.size() != count) return reject("port-sampling");
-    excluded_ports_.insert(ports_.begin(), ports_.end());
-  }
   prepare_socket_count_ = pool_ ? agreed_.sockets() : 1;
-  LOG_DEBUG(
-      "ICE punch session={:016x} event=prepare role={} anchor={}:{} "
-      "socket_target={} sampled_ports={}",
-      log_id_, pool_ ? "pool" : "anchor", Ip(anchor_),
-      nice_address_get_port(&anchor_), prepare_socket_count_, ports_.size());
   return true;
+}
+bool PunchRuntime::PeerCandidateAvailable() {
+  // HELLO and PREPARE can beat trickle signaling over the working relay.
+  // Only an actual ICE candidate may authorize the peer IP/anchor endpoint.
+  bool known = false;
+  GSList* remote = nice_agent_get_remote_candidates(agent_, stream_, 1);
+  for (auto* i = remote; i; i = i->next) {
+    const auto* c = static_cast<NiceCandidate*>(i->data);
+    if (c->type == NICE_CANDIDATE_TYPE_RELAYED ||
+        c->transport != NICE_CANDIDATE_TRANSPORT_UDP || Ip(c->addr) != peer_ip_)
+      continue;
+    excluded_ports_.insert(nice_address_get_port(&c->addr));
+    if (!g_str_has_prefix(c->foundation, "px-") &&
+        (!pool_ || nice_address_equal(&c->addr, &anchor_)))
+      known = true;
+  }
+  g_slist_free_full(remote,
+                    reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  return known;
 }
 PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
   using Result = PunchNegotiation::Preparation;
@@ -231,6 +214,30 @@ PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
   if (nice_agent_get_component_state(agent_, stream_, 1) ==
       NICE_COMPONENT_STATE_CONNECTED)
     return Result::Pending;  // A normal recheck cannot authorize new sockets.
+  if (!lease_) {
+    if (now < next_candidate_check_ms_) return Result::Pending;
+    if (!PeerCandidateAvailable()) {
+      if (!next_candidate_check_ms_)
+        LOG_INFO("ICE punch session={:016x} event=waiting-peer-candidate", log_id_);
+      next_candidate_check_ms_ = now + 50;
+      return Result::Pending;
+    }
+    lease_ = std::make_unique<PunchRoundLease>(PunchProcessBudget::Shared());
+    if (!lease_->id()) return Result::Failed;
+    if (!pool_) {
+      // Sample only what the PROBE allowance can send, before sorting.
+      const auto count = std::min(agreed_.target_port_count,
+                                  PunchProbeBudget::ProbeLimit(agreed_, kAckReserve));
+      ports_ = SamplePunchPorts(count, excluded_ports_, SecurePunchRandom);
+      if (ports_.size() != count) return Result::Failed;
+      excluded_ports_.insert(ports_.begin(), ports_.end());
+    }
+    LOG_DEBUG(
+        "ICE punch session={:016x} event=prepare role={} anchor={}:{} "
+        "socket_target={} sampled_ports={}",
+        log_id_, pool_ ? "pool" : "anchor", Ip(anchor_),
+        nice_address_get_port(&anchor_), prepare_socket_count_, ports_.size());
+  }
   uint32_t opened = 0;
   while (endpoints_.size() < prepare_socket_count_ &&
          opened < kBatchSocketLimit) {
@@ -337,7 +344,7 @@ void PunchRuntime::Stop(const std::string& reason, bool notify) {
   if (stopped_) return;
   stopped_ = true;
   if (negotiation_) negotiation_->Stop(reason, notify);
-  LOG_DEBUG(
+  LOG_INFO(
       "ICE punch session={:016x} event=stop reason={} attempt={} sockets={} "
       "control_tx_attempts={} control_tx_errors={} control_rx={} direct_rx={} "
       "probes_tx={} probes_rx={} acks_tx={} acks_matched={} "

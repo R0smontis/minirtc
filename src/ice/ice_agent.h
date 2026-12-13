@@ -226,7 +226,7 @@ class IceAgent {
   std::unique_ptr<PunchRuntime> punch_runtime_;
   GSource* punch_source_ = nullptr;
   gulong punch_packet_handler_ = 0;
-  std::atomic<int64_t> punch_relay_ready_ms_{0};
+  // The backend exposes the fixed deadline only for a nominated, READY relay.
   int64_t punch_original_deadline_ms_ = 0;
   bool punch_mapping_updated_ = false;
   bool punch_attempted_ = false;

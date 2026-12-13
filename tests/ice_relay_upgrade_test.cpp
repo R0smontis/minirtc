@@ -1,0 +1,402 @@
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "ice_server_config.h"
+#include "nat_traversal.h"
+#include "nice/agent.h"
+#include "nice/punch.h"
+#include "punch_coordinator.h"
+#include "punch_scheduler.h"
+#include "stun/stunagent.h"
+
+namespace {
+using namespace minirtc;
+using namespace minirtc::punch;
+
+// Keep checks and their side effects enabled in release builds.
+#define CHECK(expr)                                                          \
+  do {                                                                       \
+    if (!(expr)) {                                                           \
+      std::fprintf(stderr, "%s:%d: failed: %s\n", __FILE__, __LINE__, #expr); \
+      std::abort();                                                          \
+    }                                                                        \
+  } while (false)
+
+void TestSignaledIceConfig() {
+  const auto expires = IceUnixTime() + 3600;
+  const Json ice = {
+      {"version", 1}, {"id", "0123456789abcdef0123456789abcdef"},
+      {"expires_at", expires},
+      {"servers", Json::array({
+          {{"urls", {"stun:turn.example:3478", "stun:stun-a.example:19302",
+                     "stun:stun-b.example", "stun:STUN-B.EXAMPLE:3478"}}},
+          {{"urls", {"turn:turn.example:3478?transport=udp",
+                     "turn:turn.example:3478?transport=tcp"}},
+           {"username", "user"}, {"credential", "password"},
+           {"expires_at", expires}}})}};
+  IceServerConfiguration config;
+  CHECK(ParseIceServerConfiguration(ice, config));
+  CHECK(config.StunServerList() ==
+        "turn.example:3478,stun-a.example:19302,stun-b.example:3478");
+  CHECK(config.servers.size() == 5 && config.servers[3].turn &&
+        !config.servers[3].tcp && config.servers[4].tcp);
+  const auto punch = ReadPunchConfig([](const char*) { return std::string(); },
+                                     PunchPlatformSupported());
+  CHECK(PunchEligible(punch, PunchPlatformSupported(),
+                      nice_agent_punch_get_v1_abi(), false, true, 1));
+  CHECK(!PunchEligible(punch, true, 2, false, false, 1));
+}
+
+PunchMappingSnapshot Mapping(bool stable) {
+  PunchMappingSnapshot snapshot;
+  snapshot.socket = 1;
+  snapshot.generation = 7;
+  snapshot.local_ip = stable ? "192.168.1.183" : "100.64.1.2";
+  snapshot.local_port = 49257;
+  snapshot.foundation = "1";
+  for (uint32_t i : {2u, 1u, 3u}) {
+    snapshot.samples.push_back(
+        {1, 7, "192.0.2." + std::to_string(i),
+         stable ? "198.51.100.5" : "203.0.113.7", 3478,
+         static_cast<uint16_t>(stable ? 19934 : 40000 + i * 96),
+         1000 + i, i});
+  }
+  return snapshot;
+}
+
+void TestMappingEligibilityAndPrediction() {
+  const auto stable = Mapping(true);
+  auto dependent = Mapping(false);
+  auto single = stable;
+  single.samples.resize(1);
+  CHECK(ClassifyPunchMapping(single, 7, 2000) == PunchMapping::Unknown);
+  auto same_ip = single.samples.front();
+  ++same_ip.server_port;
+  single.samples.push_back(same_ip);
+  CHECK(ClassifyPunchMapping(single, 7, 2000) == PunchMapping::Unknown);
+  CHECK(ClassifyPunchMapping(stable, 7, 2000) == PunchMapping::StableObserved);
+  CHECK(ClassifyPunchMapping(dependent, 7, 2000) ==
+        PunchMapping::DependentObserved);
+  CHECK(!SelectPunchMapping({stable}, stable.local_ip, stable.local_port, 8,
+                            2000, 15000));
+  CHECK(!SelectPunchMapping({stable}, stable.local_ip, stable.local_port, 7,
+                            17000, 15000));
+  const auto chosen = SelectPunchMapping({stable, dependent}, dependent.local_ip,
+                                          0, 7, 2000, 15000);
+  CHECK(chosen && chosen->local_ip == dependent.local_ip);
+
+  // The peer trickles distinct srflx addresses in response order. Reordering
+  // must not hide the next allocation in either direction for two linear NATs.
+  std::vector<NatMappingSample> samples;
+  RemotePortPredictor predictor;
+  std::vector<uint16_t> predicted;
+  for (const auto& sample : dependent.samples) {
+    samples.push_back({sample.server_ip, sample.server_port, sample.mapped_ip,
+                       sample.mapped_port, sample.sequence});
+    auto ports = predictor.Observe("peer/base:49257", sample.mapped_port);
+    CHECK(ports.size() <= 8);
+    if (samples.size() == 2) {
+      CHECK(AnalyzeNatMappings(samples).port_pattern == "unknown");
+      CHECK(std::find(ports.begin(), ports.end(), 40288) != ports.end());
+      CHECK(std::find(ports.begin(), ports.end(), 40000) != ports.end());
+    }
+    predicted.insert(predicted.end(), ports.begin(), ports.end());
+  }
+  const auto analysis = AnalyzeNatMappings(samples);
+  CHECK(analysis.mapping == "destination-dependent" && analysis.port_step == 96);
+  for (const int next : {39904, 40384})
+    CHECK(std::find(predicted.begin(), predicted.end(), next) != predicted.end());
+  CHECK(predictor.Observe("other/base:49257", 40096).empty());
+  CHECK(predictor.Observe("peer/base:49257", 40096).empty());
+  CHECK(predictor.predictions() <= RemotePortPredictor::kMaxPredictions);
+}
+
+void TestDelayedPeerHandshake(bool stable_offerer) {
+  const auto config = ReadPunchConfig([](const char*) { return std::string(); }, true);
+  const auto a = PunchHello(Mapping(stable_offerer), config, 7, 2500, 28000, true);
+  const auto b = PunchHello(Mapping(!stable_offerer), config, 7, 6000, 24500, true);
+  CHECK(a && b);
+  auto plan = MakePunchPlan(*a, *b);
+  CHECK(plan && (*plan)["anchor"] == (stable_offerer ? "offer" : "answer"));
+  CHECK((*plan)["anchor_endpoint"]["port"] == 19934);
+  CHECK((*plan)["peer_ip"] == "203.0.113.7");
+  CHECK(!MakePunchPlan(*a, *a));  // No stable/dependent combination.
+
+  Keys keys;
+  keys.offer_control.fill(17);
+  keys.answer_control.fill(29);
+  const auto generation = GenerationId(GenerationContext("offer", "answer"));
+  std::deque<Bytes> to_offer, to_answer;
+  int started = 0;
+  auto hooks = [&](bool offer) {
+    PunchNegotiation::Hooks h;
+    h.send = [&, offer](const Bytes& bytes) {
+      (offer ? to_answer : to_offer).push_back(bytes);
+    };
+    h.plan = [offer](const Json& local, const Json& remote) {
+      return offer ? MakePunchPlan(local, remote) : MakePunchPlan(remote, local);
+    };
+    h.random_round = [](Id& id) { id.fill(3); return true; };
+    h.prepare = [&](const Json& value) { return value == *plan; };
+    h.start = [&](const Id&, const Json& value, int64_t) {
+      CHECK(value == *plan);
+      ++started;
+    };
+    return h;
+  };
+  PunchNegotiation offer(true, generation, keys, hooks(true));
+  PunchNegotiation answer(false, generation, keys, hooks(false));
+  CHECK(offer.Begin(*a, 2500, 30500));
+  for (int now : {2700, 3100, 3900, 4700}) offer.Tick(now);
+  // The answerer reached READY and received its second STUN response only
+  // after all initial HELLOs were sent. It can still negotiate within the window.
+  to_answer.clear();
+  CHECK(answer.Begin(*b, 6000, 30500));
+  for (int i = 0; i < 12 && (!to_offer.empty() || !to_answer.empty()); ++i) {
+    const bool incoming_offer = !to_offer.empty();
+    auto& queue = incoming_offer ? to_offer : to_answer;
+    auto& peer = incoming_offer ? offer : answer;
+    peer.Receive(queue.front().data(), queue.front().size(), 6010 + i);
+    queue.pop_front();
+  }
+  CHECK(started == 2);
+}
+
+// An actual UDP forwarder keeps the initial relay address distinct from both
+// host sockets. A second bound socket silently drops early direct checks.
+struct LoopbackPeer {
+  NiceAgent* agent;
+  guint stream;
+  NiceAddress address{};
+  bool received = false;
+
+  LoopbackPeer(GMainContext* context, bool controlling,
+               const std::string& stun_servers = {}) {
+    const auto flags = static_cast<NiceAgentOption>(
+        NICE_AGENT_OPTION_REGULAR_NOMINATION | NICE_AGENT_OPTION_ICE_TRICKLE |
+        NICE_AGENT_OPTION_SUPPORT_RENOMINATION | NICE_AGENT_OPTION_CONSENT_FRESHNESS);
+    agent = nice_agent_new_full(context, NICE_COMPATIBILITY_RFC5245, flags);
+    g_object_set(agent, "controlling-mode", controlling, "upnp", FALSE,
+                 "ice-tcp", FALSE, "relay-upgrade-timeout", 30000u,
+                 "stun-max-retransmissions", 5u, nullptr);
+    CHECK(nice_address_set_from_string(&address, "127.0.0.1"));
+    CHECK(nice_agent_add_local_address(agent, &address));
+    if (!stun_servers.empty())
+      g_object_set(agent, "stun-servers", stun_servers.c_str(), nullptr);
+    stream = nice_agent_add_stream(agent, 1);
+    CHECK(nice_agent_gather_candidates(agent, stream));
+    CHECK(nice_agent_attach_recv(agent, stream, 1, context,
+        [](NiceAgent*, guint, guint, guint n, gchar* data, gpointer user) {
+          static_cast<LoopbackPeer*>(user)->received = n == 1 && data[0] == 'm';
+        }, this));
+    auto* hosts = nice_agent_get_local_candidates(agent, stream, 1);
+    CHECK(hosts && !hosts->next);
+    address = static_cast<NiceCandidate*>(hosts->data)->addr;
+    g_slist_free_full(hosts, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  }
+  ~LoopbackPeer() {
+    nice_agent_remove_stream(agent, stream);
+    g_object_unref(agent);
+  }
+  void SetCredentials(const LoopbackPeer& peer) {
+    gchar *ufrag = nullptr, *password = nullptr;
+    CHECK(nice_agent_get_local_credentials(peer.agent, peer.stream, &ufrag, &password));
+    CHECK(nice_agent_set_remote_credentials(agent, stream, ufrag, password));
+    g_free(ufrag);
+    g_free(password);
+  }
+  void Add(const NiceAddress& addr, NiceCandidateType type, guint32 priority) {
+    auto* c = nice_candidate_new(type);
+    c->stream_id = stream;
+    c->component_id = 1;
+    c->transport = NICE_CANDIDATE_TRANSPORT_UDP;
+    c->addr = c->base_addr = addr;
+    c->priority = priority;
+    g_snprintf(c->foundation, sizeof(c->foundation), "%u", nice_address_get_port(&addr));
+    GSList list{c, nullptr};
+    CHECK(nice_agent_set_remote_candidates(agent, stream, 1, &list) == 1);
+    nice_candidate_free(c);
+  }
+  bool ReadyOn(bool relay) const {
+    NiceCandidate *local = nullptr, *remote = nullptr;
+    return nice_agent_get_component_state(agent, stream, 1) == NICE_COMPONENT_STATE_READY &&
+           nice_agent_get_selected_pair(agent, stream, 1, &local, &remote) &&
+           (remote->type == NICE_CANDIDATE_TYPE_RELAYED) == relay;
+  }
+};
+
+struct LoopbackSocket {
+  GSocket* socket = g_socket_new(G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_DATAGRAM,
+                                 G_SOCKET_PROTOCOL_UDP, nullptr);
+  NiceAddress address{};
+  LoopbackSocket() {
+    auto* local = g_inet_socket_address_new_from_string("127.0.0.1", 0);
+    CHECK(socket && g_socket_bind(socket, local, FALSE, nullptr));
+    g_object_unref(local);
+    local = g_socket_get_local_address(socket, nullptr);
+    CHECK(nice_address_set_from_string(&address, "127.0.0.1"));
+    nice_address_set_port(&address, g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(local)));
+    g_object_unref(local);
+  }
+  ~LoopbackSocket() { g_object_unref(socket); }
+};
+
+// Two local RFC 5389 endpoints report the same observed address. libnice
+// must deliver both samples before deduplicating the resulting candidate.
+void TestSameSocketStun() {
+  auto* context = g_main_context_new();
+  g_main_context_push_thread_default(context);
+  {
+    std::array<LoopbackSocket, 2> servers;
+    IceServerConfiguration config;
+    std::array<GSource*, 2> sources{};
+    StunAgent responder;
+    stun_agent_init(&responder, STUN_ALL_KNOWN_ATTRIBUTES,
+                    STUN_COMPATIBILITY_RFC5389, STUN_AGENT_USAGE_IGNORE_CREDENTIALS);
+    auto respond = [](GSocket* socket, GIOCondition, gpointer user) -> gboolean {
+      auto* stun = static_cast<StunAgent*>(user);
+      GSocketAddress* from = nullptr;
+      uint8_t buffer[512], reply[512];
+      const auto n = g_socket_receive_from(socket, &from,
+          reinterpret_cast<gchar*>(buffer), sizeof(buffer), nullptr, nullptr);
+      CHECK(n > 0);
+      StunMessage request, response;
+      CHECK(stun_agent_validate(stun, &request, buffer, static_cast<size_t>(n),
+                                nullptr, nullptr) == STUN_VALIDATION_SUCCESS);
+      CHECK(stun_agent_init_response(stun, &response, reply, sizeof(reply), &request));
+      sockaddr_storage observed{};
+      CHECK(g_socket_address_to_native(from, &observed, sizeof(observed), nullptr));
+      CHECK(stun_message_append_xor_addr(&response, STUN_ATTRIBUTE_XOR_MAPPED_ADDRESS,
+                                        &observed, sizeof(sockaddr_in)) ==
+            STUN_MESSAGE_RETURN_SUCCESS);
+      const auto len = stun_agent_finish_message(stun, &response, nullptr, 0);
+      CHECK(len && g_socket_send_to(socket, from, reinterpret_cast<gchar*>(reply),
+                                    len, nullptr, nullptr) == static_cast<gssize>(len));
+      g_object_unref(from);
+      return G_SOURCE_CONTINUE;
+    };
+    for (size_t i = 0; i < servers.size(); ++i) {
+      IceServerEndpoint endpoint;
+      endpoint.host = "127.0.0.1";
+      endpoint.port = static_cast<uint16_t>(nice_address_get_port(&servers[i].address));
+      config.servers.push_back(endpoint);
+      sources[i] = g_socket_create_source(servers[i].socket, G_IO_IN, nullptr);
+      g_source_set_callback(sources[i], G_SOURCE_FUNC(+respond), &responder, nullptr);
+      g_source_attach(sources[i], context);
+    }
+    LoopbackPeer peer(context, true, config.StunServerList());
+    struct Observations {
+      NiceAddress base;
+      std::set<guint> ports, sequences;
+    } observations{peer.address, {}, {}};
+    auto record = [](NiceAgent*, NiceCandidate* sample, const gchar*, guint port,
+                     guint sequence, gpointer user) {
+      auto& obs = *static_cast<Observations*>(user);
+      CHECK(nice_address_equal(&obs.base, &sample->base_addr));
+      CHECK(nice_address_equal(&obs.base, &sample->addr));
+      obs.ports.insert(port);
+      obs.sequences.insert(sequence);
+    };
+    g_signal_connect(peer.agent, "stun-mapping", G_CALLBACK(+record), &observations);
+    auto* timeout = g_timeout_source_new(2000);
+    g_source_set_callback(timeout, [](gpointer) -> gboolean {
+      std::fprintf(stderr, "Timed out gathering same-socket STUN samples\n");
+      std::abort();
+    }, nullptr, nullptr);
+    g_source_attach(timeout, context);
+    while (observations.ports.size() < servers.size())
+      g_main_context_iteration(context, TRUE);
+    CHECK(observations.sequences.size() == 2);
+    for (auto* source : sources) {
+      g_source_destroy(source);
+      g_source_unref(source);
+    }
+    g_source_destroy(timeout);
+    g_source_unref(timeout);
+  }
+  g_main_context_pop_thread_default(context);
+  g_main_context_unref(context);
+}
+
+void TestRelayThenDirect() {
+  auto* context = g_main_context_new();
+  g_main_context_push_thread_default(context);
+  {
+    LoopbackPeer a(context, true), b(context, false);
+    a.SetCredentials(b);
+    b.SetCredentials(a);
+    LoopbackSocket relay, blocked;
+    std::array<guint, 2> ports{nice_address_get_port(&a.address),
+                               nice_address_get_port(&b.address)};
+    auto* source = g_socket_create_source(relay.socket, G_IO_IN, nullptr);
+    auto forward = [](GSocket* socket, GIOCondition, gpointer user) -> gboolean {
+      const auto& peers = *static_cast<std::array<guint, 2>*>(user);
+      GSocketAddress* from = nullptr;
+      gchar data[2048];
+      const auto size = g_socket_receive_from(socket, &from, data, sizeof(data), nullptr, nullptr);
+      CHECK(size > 0);
+      const auto sender = g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(from));
+      g_object_unref(from);
+      CHECK(sender == peers[0] || sender == peers[1]);
+      auto* dest = g_inet_socket_address_new_from_string(
+          "127.0.0.1", static_cast<guint16>(peers[sender == peers[0] ? 1 : 0]));
+      CHECK(g_socket_send_to(socket, dest, data, static_cast<gsize>(size),
+                             nullptr, nullptr) == size);
+      g_object_unref(dest);
+      return G_SOURCE_CONTINUE;
+    };
+    g_source_set_callback(source, G_SOURCE_FUNC(+forward), &ports, nullptr);
+    g_source_attach(source, context);
+    auto* timeout = g_timeout_source_new(2000);
+    g_source_set_callback(timeout, [](gpointer) -> gboolean {
+      std::fprintf(stderr, "ICE relay nomination or direct upgrade timed out\n");
+      std::abort();
+    }, nullptr, nullptr);
+    g_source_attach(timeout, context);
+    for (auto* peer : {&a, &b}) {
+      peer->Add(blocked.address, NICE_CANDIDATE_TYPE_HOST, 2000000000);
+      peer->Add(relay.address, NICE_CANDIDATE_TYPE_RELAYED, 500000000);
+    }
+    while (!a.ReadyOn(true) || !b.ReadyOn(true)) g_main_context_iteration(context, TRUE);
+    const auto deadline = nice_agent_punch_get_deadline(a.agent, a.stream, 1);
+    CHECK(deadline > g_get_monotonic_time());
+    CHECK(nice_agent_send(a.agent, a.stream, 1, 1, "m") == 1);
+    while (!b.received) g_main_context_iteration(context, TRUE);
+    b.received = false;
+    a.Add(b.address, NICE_CANDIDATE_TYPE_HOST, 2000000000);
+    CHECK(a.ReadyOn(true));
+    CHECK(nice_agent_punch_get_deadline(a.agent, a.stream, 1) == deadline);
+    NiceAddress extra{};
+    const auto handle = nice_agent_punch_open_v1(a.agent, a.stream, 1, 7,
+                                                  &a.address, TRUE, &extra);
+    CHECK(handle && nice_agent_punch_promote(a.agent, a.stream, 1, 7, handle,
+                                            &b.address));
+    while (!a.ReadyOn(false) || !b.ReadyOn(false)) g_main_context_iteration(context, TRUE);
+    CHECK(!nice_agent_punch_get_deadline(a.agent, a.stream, 1));
+    g_source_destroy(source);
+    g_source_unref(source);
+    CHECK(nice_agent_send(a.agent, a.stream, 1, 1, "m") == 1);
+    while (!b.received) g_main_context_iteration(context, TRUE);
+    g_source_destroy(timeout);
+    g_source_unref(timeout);
+  }
+  g_main_context_pop_thread_default(context);
+  g_main_context_unref(context);
+}
+}  // namespace
+
+int main() {
+  TestSignaledIceConfig();
+  TestMappingEligibilityAndPrediction();
+  TestDelayedPeerHandshake(true);
+  TestDelayedPeerHandshake(false);
+  TestSameSocketStun();
+  TestRelayThenDirect();
+  std::puts("ice_relay_upgrade_test: ok");
+}

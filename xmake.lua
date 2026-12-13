@@ -897,6 +897,16 @@ target("ice_address_policy_test")
     add_packages("asio")
 target_end()
 
+target("ice_relay_upgrade_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/ice_relay_upgrade_test.cpp", "src/ice/punch_config.cpp",
+        "src/ice/punch_protocol.cpp", "src/ice/punch_scheduler.cpp",
+        "src/ice/punch_coordinator.cpp")
+    add_includedirs("src/ice", "src/api")
+    add_packages("libnice", "nlohmann_json")
+target_end()
+
 target("rtp_cow_and_fec_bench_test")
     set_kind("binary")
     set_default(false)

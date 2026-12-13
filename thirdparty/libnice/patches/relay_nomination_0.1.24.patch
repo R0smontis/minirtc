@@ -1,0 +1,115 @@
+--- a/agent/conncheck.c
++++ b/agent/conncheck.c
+@@ -805,6 +805,17 @@
+       component->relay_upgrade_deadline > g_get_monotonic_time ();
+ }
+ 
++/* A late trickle or triggered check is background work, including before
++ * the first punch socket opens. The punch backend requires READY. */
++static gboolean
++priv_relay_upgrade_keeps_ready (NiceAgent *agent, NiceComponent *component)
++{
++  return component->state == NICE_COMPONENT_STATE_READY &&
++      !agent->reliable && component->have_local_consent &&
++      component->selected_pair.remote_consent.have &&
++      priv_relay_upgrade_active (agent, component);
++}
++
+ static gboolean
+ priv_is_direct_upgrade (NiceComponent *component, CandidateCheckPair *pair)
+ {
+@@ -1206,6 +1217,17 @@
+             stopping_criterion = TRUE;
+             nice_debug ("Agent %p : stopping criterion: "
+                 "valid direct UDP pair", agent);
++          } else if (first_nomination && !agent->reliable &&
++              !agent->force_relay && agent->relay_upgrade_timeout > 0 &&
++              (this_component_pair->local->type == NICE_CANDIDATE_TYPE_RELAYED ||
++               this_component_pair->remote->type == NICE_CANDIDATE_TYPE_RELAYED)) {
++            /* Both peers negotiated background checks. Nominate the best
++             * validated pair now, even if this relay is the only success.
++             * Waiting for a second valid pair can otherwise cost a full
++             * retransmission cycle before the upgrade window even starts. */
++            stopping_criterion = TRUE;
++            nice_debug ("Agent %p : stopping criterion: "
++                "valid relay with background upgrades", agent);
+           } else if (first_nomination &&
+               p_valid >= NICE_MIN_NUMBER_OF_VALID_PAIRS) {
+             stopping_criterion = TRUE;
+@@ -2729,8 +2751,7 @@
+ 
+   pair = priv_add_new_check_pair (agent, stream_id, component,
+       (NiceCandidateImpl *) local, (NiceCandidateImpl *) remote, initial_state);
+-  if (pair && !(component->punch_endpoints && component->state == NICE_COMPONENT_STATE_READY &&
+-      priv_relay_upgrade_active (agent, component))) {
++  if (pair && !priv_relay_upgrade_keeps_ready (agent, component)) {
+     if (component->state == NICE_COMPONENT_STATE_CONNECTED ||
+         component->state == NICE_COMPONENT_STATE_READY) {
+       agent_signal_component_state_change (agent,
+@@ -2763,6 +2784,21 @@
+   g_assert (local != NULL);
+   g_assert (remote != NULL);
+ 
++  /* When a host has both ULA and global addresses, keep both sets of
++   * candidates but never cross their source/destination scopes. Pinned
++   * peers have their own explicit routing policy. */
++  if (!agent->direct_peer_ip && local->type == NICE_CANDIDATE_TYPE_HOST &&
++      remote->type == NICE_CANDIDATE_TYPE_HOST &&
++      nice_address_ip_version (&local->addr) == 6 &&
++      nice_address_ip_version (&remote->addr) == 6) {
++    const guint8 l = local->addr.s.ip6.sin6_addr.s6_addr[0];
++    const guint8 r = remote->addr.s.ip6.sin6_addr.s6_addr[0];
++
++    if (((l & 0xfe) == 0xfc && (r & 0xe0) == 0x20) ||
++        ((r & 0xfe) == 0xfc && (l & 0xe0) == 0x20))
++      return FALSE;
++  }
++
+   /* note: do not create pairs where the local candidate is a srv-reflexive
+    * or peer-reflexive (ICE 6.1.2.4. "Pruning the pairs" RFC 8445)
+    */
+@@ -3449,7 +3485,8 @@
+          * use the parent succeeded pair instead */
+ 
+         if (p->succeeded_pair != NULL) {
+-          g_assert (p->state == NICE_CHECK_DISCOVERED);
++          g_assert (p->state == NICE_CHECK_DISCOVERED ||
++              p->state == NICE_CHECK_FAILED);
+           p = p->succeeded_pair;
+         }
+ 
+@@ -3496,7 +3533,8 @@
+                  * than the nominated pair requires to pursue the
+                  * conncheck
+                  */
+-                else if (component->state == NICE_COMPONENT_STATE_READY)
++                else if (component->state == NICE_COMPONENT_STATE_READY &&
++                    !priv_relay_upgrade_keeps_ready (agent, component))
+                   agent_signal_component_state_change (agent, stream->id,
+                       component->id, NICE_COMPONENT_STATE_CONNECTED);
+             }
+@@ -3799,19 +3837,11 @@
+   }
+ 
+   if (new_pair) {
+-    /* note: when new_pair is distinct from p, it means new_pair is a
+-     * previously discovered peer-reflexive candidate pair, so we don't
+-     * set the valid flag on p in this case, because the valid flag is
+-     * already set on the discovered pair.
+-     */
+-    if (new_pair == p)
+-      p->valid = TRUE;
+-    else
+-      /* this new_pair distinct from p may also be in state failed (if
+-       * the related succeeded pair p was in state failed previously, but
+-       * retriggered a successful check a bit later), so we force its
+-       * state back to discovered there.
+-       */
++    /* Retrying a failed nomination invalidates its discovered pair too.
++     * A successful authenticated recheck restores validity on the actual
++     * mapped pair, which may be distinct from the parent check. */
++    new_pair->valid = TRUE;
++    if (new_pair != p)
+       SET_PAIR_STATE (agent, new_pair, NICE_CHECK_DISCOVERED);
+ 
+     SET_PAIR_STATE (agent, p, NICE_CHECK_SUCCEEDED);

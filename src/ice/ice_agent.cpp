@@ -237,7 +237,6 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
   punch_negotiated_once_ = false;
   punch_mapping_updated_ = false;
   punch_attempted_ = false;
-  punch_relay_ready_ms_ = 0;
   punch_original_deadline_ms_ = 0;
   ++punch_epoch_;  // Invalidates all observation/handle work from an earlier
                    // Create.
@@ -392,31 +391,27 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
       LOG_WARN("libnice has no relay upgrade extension; rebuild dependencies");
     }
 
-    std::vector<StunEndpoint> stun_endpoints;
-    for (const auto& server : ice_config_.servers) {
-      if (!server.turn) stun_endpoints.push_back({server.host, server.port});
-    }
-    if (!direct_policy_.enabled() && !stun_endpoints.empty() &&
-        !IsTurnForced(turn_mode_)) {
+    if (!direct_policy_.enabled() && !IsTurnForced(turn_mode_)) {
       if (g_object_class_find_property(G_OBJECT_GET_CLASS(agent),
                                        "stun-servers")) {
-        std::string endpoints;
-        for (const auto& endpoint : stun_endpoints) {
-          if (!endpoints.empty()) endpoints += ',';
-          endpoints += endpoint.ToString();
+        const auto endpoints = ice_config_.StunServerList();
+        if (!endpoints.empty()) {
+          g_object_set(agent, "stun-servers", endpoints.c_str(), nullptr);
+          g_signal_connect(agent, "stun-mapping", G_CALLBACK(OnStunMappingStatic),
+                           this);
+          LOG_INFO("ICE same-socket STUN endpoints [{}]", endpoints);
         }
-        g_object_set(agent, "stun-servers", endpoints.c_str(), nullptr);
-        g_signal_connect(agent, "stun-mapping", G_CALLBACK(OnStunMappingStatic),
-                         this);
-        LOG_DEBUG("ICE same-socket STUN endpoints [{}]", endpoints);
       } else {
-        const auto& endpoint = stun_endpoints.front();
-        g_object_set(agent, "stun-server", endpoint.host.c_str(),
-                     "stun-server-port", static_cast<guint>(endpoint.port),
-                     nullptr);
-        LOG_WARN(
-            "libnice lacks multi-STUN support; using first endpoint; rebuild "
-            "dependencies");
+        for (const auto& endpoint : ice_config_.servers) {
+          if (endpoint.turn) continue;
+          g_object_set(agent, "stun-server", endpoint.host.c_str(),
+                       "stun-server-port", static_cast<guint>(endpoint.port),
+                       nullptr);
+          LOG_WARN(
+              "libnice lacks multi-STUN support; using first endpoint; rebuild "
+              "dependencies");
+          break;
+        }
       }
     }
     g_object_set(agent, "controlling-mode", controlling_, nullptr);
@@ -832,19 +827,20 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
   const bool local_punch = CanAdvertiseUdpPunch();
   const bool peer_punch = SupportsUdpPunch(remote_sdp);
   // Parsing candidates can make ICE READY on its context immediately. Publish
-  // the independent DTLS requirement before that callback can run.
+  // the generation before DTLS can export keys, even with zero trigger delay.
+  if (punch_remote_ufrag_.empty()) punch_remote_ufrag_ = remote_ufrag;
   punch_remote_supported_ =
       upgrade && local_punch && peer_punch && !remote_fingerprint_.empty() &&
       (enable_srtp_ || !fingerprints->punch_fingerprint.empty());
   punch_retry_supported_ =
       punch_remote_supported_ && SupportsUdpPunchRetry(remote_sdp);
-  LOG_DEBUG(
+  LOG_INFO(
       "ICE punch session={:016x} event=negotiated sdp_role={} "
       "upgrade_window_ms={} peer_upgrade={} forced_relay={} reliable={} "
-      "local_support={} peer_support={} enabled={} retry={}",
+      "backend_abi={} local_support={} peer_support={} enabled={} retry={}",
       log_id, punch_offer_peer_ ? "offer" : "answer", upgrade ? 30000 : 0,
       SupportsRelayUpgrade(remote_sdp), IsTurnForced(turn_mode_),
-      use_reliable_ice_, local_punch, peer_punch,
+      use_reliable_ice_, nice_agent_punch_get_v1_abi(), local_punch, peer_punch,
       punch_remote_supported_.load(), punch_retry_supported_.load());
   std::string sdp_for_nice = fingerprints->sdp;
   if (!direct_policy_.enabled()) {
@@ -863,7 +859,6 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
   }
   int ret = nice_agent_parse_remote_sdp(agent_, sdp_for_nice.c_str());
   if (ret >= 0) {
-    if (punch_remote_ufrag_.empty()) punch_remote_ufrag_ = remote_ufrag;
     if (punch_remote_supported_) punch_negotiated_once_ = true;
     ProbePredictedRemoteCandidates();
     return 0;
@@ -1542,7 +1537,6 @@ void IceAgent::OnNiceRecv(NiceAgent* agent, guint stream_id, guint component_id,
   if (file_in_) fwrite(buffer, 1, size, file_in_);
 #endif
 
-  if (punch_remote_supported_ && dtls_peer_verified_) MaybeStartPunch();
   if (punch_negotiated_once_ &&
       punch::IsMagic(reinterpret_cast<uint8_t*>(buffer), size)) {
     if (punch_runtime_ && !send_disabled_) {
@@ -1695,18 +1689,6 @@ void IceAgent::OnNiceStateChanged(guint stream_id, guint component_id,
   if (stream_id != stream_id_ || component_id != NICE_COMPONENT_TYPE_RTP) {
     return;
   }
-  if (state == NICE_COMPONENT_STATE_READY) {
-    int64_t no_ready = 0;
-    punch_relay_ready_ms_.compare_exchange_strong(
-        no_ready, g_get_monotonic_time() / 1000);
-    // The backend's deadline query is READY-only. Remember its actual deadline
-    // before late candidates can temporarily return ICE to CONNECTED; never
-    // derive a fresh window from the time at which READY is restored.
-    if (CanAdvertiseUdpPunch() && punch_remote_supported_ &&
-        !punch_original_deadline_ms_)
-      punch_original_deadline_ms_ =
-          nice_agent_punch_get_deadline(agent_, stream_id_, 1) / 1000;
-  }
   if (state == NICE_COMPONENT_STATE_CONNECTED ||
       state == NICE_COMPONENT_STATE_READY) {
     ConfigureStreamSocketBuffers(agent_, stream_id_, component_id);
@@ -1771,6 +1753,7 @@ void IceAgent::OnNiceSelectedPairStatic(NiceAgent* agent, guint stream,
             self->relay_selected_ms_ = g_get_monotonic_time() / 1000;
           }
           self->MaybeStartDtls();
+          self->MaybeStartPunch();
           ConfigureStreamSocketBuffers(agent, stream, component);
         }
         if (self->on_new_selected_pair_)
@@ -1781,12 +1764,18 @@ void IceAgent::OnNiceSelectedPairStatic(NiceAgent* agent, guint stream,
 
 void IceAgent::MaybeStartPunch() {
   if (!gcontext_ || !g_main_context_is_owner(gcontext_)) return;
-  if (punch_attempted_ || !punch_mapping_updated_ || punch_source_ ||
-      !punch_relay_ready_ms_ || !punch_remote_supported_ ||
-      !dtls_peer_verified_ || send_disabled_ || !CanAdvertiseUdpPunch())
+  // Relay selection, READY, DTLS verification and STUN mappings may arrive
+  // in any order. Each event calls here, including on a receive-only peer.
+  if (punch_attempted_ || punch_source_ || !relay_selected_ms_ ||
+      !punch_remote_supported_ || send_disabled_ || destroyed_)
     return;
-  if (punch_original_deadline_ms_ &&
-      g_get_monotonic_time() / 1000 >= punch_original_deadline_ms_) {
+  if (!punch_original_deadline_ms_) {
+    punch_original_deadline_ms_ =
+        nice_agent_punch_get_deadline(agent_, stream_id_, 1) / 1000;
+    if (!punch_original_deadline_ms_) return;  // Wait for READY on a relay.
+  }
+  if (!punch_mapping_updated_ || !dtls_peer_verified_) return;
+  if (g_get_monotonic_time() / 1000 >= punch_original_deadline_ms_) {
     LOG_DEBUG(
         "ICE punch session={:016x} event=skipped reason=upgrade-window-expired",
         punch_log_id_.load());
@@ -1800,7 +1789,7 @@ void IceAgent::MaybeStartPunch() {
        remote->type != NICE_CANDIDATE_TYPE_RELAYED)) {
     return;
   }
-  LOG_DEBUG("ICE punch session={:016x} event=armed trigger_delay_ms={}",
+  LOG_INFO("ICE punch session={:016x} event=armed trigger_delay_ms={}",
            punch_log_id_.load(), punch_config_.trigger_delay_ms);
   punch_packet_handler_ = g_signal_connect(
       agent_, "punch-packet", G_CALLBACK(OnPunchPacketStatic), this);
@@ -1810,11 +1799,11 @@ void IceAgent::MaybeStartPunch() {
 }
 void IceAgent::StopPunch() {
   if (relay_selected_ms_ && !punch_runtime_) {
-    LOG_DEBUG(
+    LOG_INFO(
         "ICE punch session={:016x} event=closed-before-start enabled={} "
-        "mapping_updated={} ice_ready={} dtls_verified={} attempted={}",
+        "mapping_updated={} relay_ready={} dtls_verified={} attempted={}",
         punch_log_id_.load(), punch_remote_supported_.load(),
-        punch_mapping_updated_, punch_relay_ready_ms_.load() != 0,
+        punch_mapping_updated_, punch_original_deadline_ms_ != 0,
         dtls_peer_verified_.load(), punch_attempted_);
   }
   punch_attempted_ = true;
@@ -1840,14 +1829,12 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
       self->dtls_peer_verified_ && self->punch_remote_supported_) {
     if (self->punch_runtime_)
       keep = self->punch_runtime_->Tick(now);
-    else if (!self->relay_selected_ms_ ||
-             now - self->relay_selected_ms_ <
-                 self->punch_config_.trigger_delay_ms)
-      keep = true;
     else if (now < self->punch_original_deadline_ms_ &&
-             nice_agent_get_component_state(self->agent_, self->stream_id_,
-                                            1) ==
-                 NICE_COMPONENT_STATE_CONNECTED) {
+             (now - self->relay_selected_ms_ <
+                  self->punch_config_.trigger_delay_ms ||
+              nice_agent_get_component_state(self->agent_, self->stream_id_,
+                                             1) ==
+                  NICE_COMPONENT_STATE_CONNECTED)) {
       // An established relay can remain usable during a normal ICE recheck.
       // Wait only within the original window; no probing/opening is permitted
       // until the backend is READY again and validates that window itself.
@@ -1899,11 +1886,11 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
         const char* reason = deadline <= now ? "upgrade-window-unavailable"
                              : !chosen       ? "no-eligible-mapping"
                                              : "key-export-failed";
-        LOG_DEBUG(
+        LOG_INFO(
             "ICE punch session={:016x} event=skipped reason={} "
-            "selected_base={}:{} snapshots={} remaining_ms={}",
-            self->punch_log_id_.load(), reason, selected_ip, selected_port,
-            snapshots.size(), std::max<int64_t>(0, deadline - now));
+            "snapshots={} remaining_ms={}",
+            self->punch_log_id_.load(), reason, snapshots.size(),
+            std::max<int64_t>(0, deadline - now));
       }
     }
   }

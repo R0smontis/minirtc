@@ -116,28 +116,38 @@ class RemotePortPredictor {
       return {};
     state.observed.push_back(port);
     if (state.observed.size() < 2 || predictions_ >= kMaxPredictions) return {};
-    int step = 0;
-    const auto& observed = state.observed;
-    if (observed.size() >= 3) {
-      step = int(observed[1]) - int(observed[0]);
-      for (size_t i = 2; i < observed.size(); ++i)
-        if (int(observed[i]) - int(observed[i - 1]) != step) {
-          step = 0;
-          break;
-        }
-      if (step < -64 || step > 64) step = 0;
-    }
+    // ICE trickles srflx candidates in response order. The STUN send
+    // sequence is local to the peer and cannot be inferred from that order.
+    // Extend evenly spaced observations in both directions. This also works
+    // when both NATs depend on the destination and neither can be an anchor.
+    auto& observed = state.observed;
+    std::sort(observed.begin(), observed.end());
+    const int gap = int(observed[1]) - observed.front();
+    bool evenly_spaced = gap <= 1024;
+    for (size_t i = 2; evenly_spaced && i < observed.size(); ++i)
+      evenly_spaced = int(observed[i]) - observed[i - 1] == gap;
+
     std::vector<uint16_t> result;
-    for (int i = 1; i <= 8 && predictions_ < kMaxPredictions; ++i) {
-      const int offset = step ? step * i : ((i + 1) / 2) * (i % 2 ? 1 : -1);
-      const int candidate = int(port) + offset;
-      if (candidate < 1024 || candidate > 65535 ||
-          std::find(observed.begin(), observed.end(), candidate) !=
-              observed.end() ||
+    const auto predict = [&](int candidate) {
+      if (result.size() >= 8 || predictions_ >= kMaxPredictions ||
+          candidate < 1024 || candidate > 65535 ||
+          std::binary_search(observed.begin(), observed.end(), candidate) ||
           !state.predicted.insert(static_cast<uint16_t>(candidate)).second)
-        continue;
+        return;
       result.push_back(static_cast<uint16_t>(candidate));
       ++predictions_;
+    };
+    // Two points only justify a single speculative step, not a linear
+    // classification. Use the rest of the same eight-check budget nearby.
+    if (evenly_spaced && observed.size() == 2 && gap > 1) {
+      predict(observed.back() + gap);
+      predict(observed.front() - gap);
+    }
+    const int step = evenly_spaced && observed.size() >= 3 ? gap : 1;
+    for (int i = 1; i <= 8 && result.size() < 8 &&
+                    predictions_ < kMaxPredictions; ++i) {
+      predict((evenly_spaced ? observed.back() : port) + step * i);
+      predict((evenly_spaced ? observed.front() : port) - step * i);
     }
     return result;
   }

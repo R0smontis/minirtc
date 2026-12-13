@@ -179,15 +179,11 @@ class RemoteIceCandidateFilter {
       if (!same_site_ula && !ula_only_host) {
         return false;
       }
-    } else if (scope == IceIpv6Scope::kGlobal) {
-      // Drop remote global IPv6 on IPv4-only hosts (no local IPv6 at all).
-      // Hosts with a local ULA may still reach remote global IPv6 through
-      // NAT66 gateways (e.g. OpenWrt/campus routers without PD); remote host
-      // IPv6 remains deduplicated to one address per /64 per transport below.
-      if (!local_summary_.has_global_ipv6 &&
-          local_summary_.ula_site_prefixes.empty()) {
-        return false;
-      }
+    } else if (scope == IceIpv6Scope::kGlobal &&
+               !local_summary_.has_global_ipv6) {
+      // A ULA is useful on the LAN, but does not imply a global route.
+      // Keep the same scope policy for inline and trickled candidates.
+      return false;
     }
 
     if (is_host_candidate) {
