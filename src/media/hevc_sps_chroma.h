@@ -182,6 +182,23 @@ inline std::optional<HevcSpsChromaInfo> ParseHevcSpsChroma(const uint8_t* sps,
   return info;
 }
 
+// Look only at the parameter sets preceding the first slice. Delta pictures
+// need just the first start code, regardless of their compressed size.
+inline std::optional<HevcSpsChromaInfo> HevcAccessUnitChroma(const uint8_t* data,
+                                                            size_t size) {
+  if (!data) return std::nullopt;
+  size_t sps = size;
+  for (size_t i = 0; i + 4 < size; ++i) {
+    if (data[i] || data[i + 1] || data[i + 2] != 1) continue;
+    if (sps != size) return ParseHevcSpsChroma(data + sps, i - sps);
+    i += 3;
+    const unsigned type = (data[i] >> 1) & 63;
+    if (type <= 31) break;
+    if (type == 33) sps = i;
+  }
+  return sps == size ? std::nullopt : ParseHevcSpsChroma(data + sps, size - sps);
+}
+
 }  // namespace minirtc
 
 #endif

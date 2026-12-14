@@ -1,4 +1,7 @@
 #include "video_decoder_factory.h"
+#if defined(MINIRTC_DESKTOP_HEVC)
+#include "video/hevc/desktop_hevc.h"
+#endif
 
 #include <exception>
 
@@ -153,6 +156,13 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateVideoDecoder(
 std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateInitializedVideoDecoder(
     std::shared_ptr<SystemClock> clock, bool hardware_acceleration,
     VideoCodecType codec_type, bool native_video_output) {
+#if defined(MINIRTC_DESKTOP_HEVC)
+  if (codec_type == VideoCodecType::H265) {
+    auto hardware = TryInitDecoder(CreateVideoDecoder(clock, hardware_acceleration,
+                                                      codec_type, native_video_output));
+    return TryInitDecoder(CreateDesktopHevcDecoder(clock, std::move(hardware)));
+  }
+#endif
 #if defined(_WIN32) || defined(_WIN64)
   if (codec_type == VideoCodecType::H264 ||
       codec_type == VideoCodecType::H265) {

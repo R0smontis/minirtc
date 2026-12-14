@@ -61,8 +61,7 @@ inline bool SupportsAudioStereo(const std::string& audio_media_section) {
 // HEVC 4:4:4 true-color video. Both the offer and the answer carry this in
 // their video media section when the local configuration enables true color;
 // negotiated 4:4:4 requires BOTH sides to advertise it AND the negotiated
-// codec to be H.265 (hardware HEVC 4:4:4 is verified on Apple Silicon
-// VideoToolbox; H.264 4:4:4 does not exist there). Peers without the
+// codec to be H.265. Peers without the
 // attribute keep the standard 4:2:0 pipeline with zero behavior change.
 inline constexpr char kVideo444Attribute[] = "a=x-minirtc-video-444:1";
 inline bool SupportsVideo444(const std::string& video_media_section) {

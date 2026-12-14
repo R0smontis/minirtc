@@ -500,9 +500,15 @@ std::optional<int> VideoToolboxDecoder::Impl::DecodeLocked(
                                     std::move(on_decoded)});
     }
   }
+  // Decode the RExt synchronization picture synchronously so a rejected
+  // bitstream can be replayed through FFmpeg before losing its references.
+  const bool verify_444 = is_keyframe && hevc_ &&
+      (output_pixel_format_ == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange ||
+       output_pixel_format_ == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange);
+  const auto before = decoded_frame_count_.load();
   VTDecodeInfoFlags decode_flags = 0;
   status = VTDecompressionSessionDecodeFrame(decompression_session_, sample_buffer,
-                                             kVTDecodeFrame_EnableAsynchronousDecompression,
+                                             verify_444 ? 0 : kVTDecodeFrame_EnableAsynchronousDecompression,
                                              reinterpret_cast<void*>(frame_id), &decode_flags);
   if (status != noErr || (decode_flags & kVTDecodeInfo_FrameDropped)) {
     std::lock_guard lock(timestamps_mutex_);
@@ -526,6 +532,8 @@ std::optional<int> VideoToolboxDecoder::Impl::DecodeLocked(
                frame_count, sample_size, is_keyframe);
     }
   }
+  if (verify_444 && (session_needs_recovery_.load() || decoded_frame_count_.load() == before))
+    return -1;
   return (status == noErr) ? 0 : -1;
 }
 
@@ -574,13 +582,13 @@ bool VideoToolboxDecoder::Impl::ConfigureAtKeyFrame() {
         // bitstream's VUI says otherwise, so full-range is the safe default.
         pixel_format = ten_bit
             ? kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
-            : kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange;
+            : kCVPixelFormatType_444YpCbCr8BiPlanarFullRange;
         if (!chroma_mode_logged_) {
           chroma_mode_logged_ = true;
           LOG_INFO(
               "VideoToolbox decoder true-color output: chroma_format_idc=3, "
               "bit_depth={}, requesting {}",
-              chroma->bit_depth_luma_minus8 + 8, ten_bit ? "xf44" : "444v");
+              chroma->bit_depth_luma_minus8 + 8, ten_bit ? "xf44" : "444f");
         }
       } else if (native_video_range && chroma->chroma_format_idc == 1 &&
                  chroma->bit_depth_luma_minus8 == 0 && chroma->bit_depth_chroma_minus8 == 0) {
@@ -746,6 +754,12 @@ void VideoToolboxDecoder::Impl::DecodeCallback(void* decompression_output_ref_co
 
   CVPixelBufferRef pixel_buffer = static_cast<CVPixelBufferRef>(image_buffer);
   const OSType pixel_format = CVPixelBufferGetPixelFormatType(pixel_buffer);
+  const bool true_color = impl->output_pixel_format_ == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange ||
+                          impl->output_pixel_format_ == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange;
+  if (true_color && pixel_format != static_cast<OSType>(impl->output_pixel_format_)) {
+    impl->session_needs_recovery_.store(true);
+    return;
+  }
   if (!CVPixelBufferIsPlanar(pixel_buffer) ||
       CVPixelBufferGetPlaneCount(pixel_buffer) < 2 ||
       (pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
@@ -766,7 +780,7 @@ void VideoToolboxDecoder::Impl::DecodeCallback(void* decompression_output_ref_co
   if (!GetNv12FrameSize(width, height, &frame_size)) return;
   DecodedFrame decoded_frame;
   MiniRtcNativeVideoFrame native_frame{};
-  if (impl->native_video_output_) {
+  if (true_color || impl->native_video_output_) {
     // All Apple consumers can present the IOSurface-backed image directly.
     // The descriptor remains borrowed and is valid only during this callback.
     native_frame.struct_size = sizeof(native_frame);

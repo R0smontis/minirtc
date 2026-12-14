@@ -1396,7 +1396,7 @@ int IceTransport::AppendLocalCapabilitiesToOffer() {
   video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n" +
                       "a=rtpmap:122 x-minirtc-rs/90000\r\n" +
                       std::string(kFecWideSdpAttribute) + "\r\n";
-  if (video_chroma_format_ == MiniRtcVideoChromaFormat::Yuv444)
+  if (offer_hevc && video_chroma_format_ == MiniRtcVideoChromaFormat::Yuv444)
     video_ssrc_lines += std::string(kVideo444Attribute) + "\r\n";
   audio_ssrc_lines += "a=fmtp:111 useinbandfec=1\r\n";
   audio_ssrc_lines += std::string(kAudioStereoAttribute) + "\r\n";
@@ -1460,7 +1460,8 @@ int IceTransport::AppendLocalCapabilitiesToAnswer() {
                                   : std::string());
   // True color is negotiated, not merely declared: the answer carries the
   // attribute only when the offer did and the local configuration opts in.
-  if (video_chroma_format_ == MiniRtcVideoChromaFormat::Yuv444 &&
+  if (negotiated_video_pt_ == rtp::H265 &&
+      video_chroma_format_ == MiniRtcVideoChromaFormat::Yuv444 &&
       SupportsVideo444(GetMediaSection(remote_sdp_, "video")))
     video_ssrc_lines += std::string(kVideo444Attribute) + "\r\n";
   audio_ssrc_lines += "a=fmtp:111 useinbandfec=1\r\n";
@@ -1847,10 +1848,12 @@ bool IceTransport::NegotiateVideoPayloadType(const std::string& remote_sdp) {
       "a=rtpmap:" + std::to_string(rtp::H265) + " H265/90000";
   bool mapped_hevc = false;
   bool remote_prefers_hevc = false;
+  bool remote_true_color = false;
   while (std::getline(section, line)) {
     line = Trim(line);
     mapped_hevc |= line == hevc_mapping;
     remote_prefers_hevc |= line == "a=x-minirtc-prefer-h265";
+    remote_true_color |= line == kVideo444Attribute;
   }
 
   std::vector<int> common;
@@ -1868,6 +1871,7 @@ bool IceTransport::NegotiateVideoPayloadType(const std::string& remote_sdp) {
     return false;
   }
   const bool prefer_hevc =
+      (remote_true_color && video_chroma_format_ == MiniRtcVideoChromaFormat::Yuv444) ||
       remote_prefers_hevc ||
       (prefered_video_payload_type_ == rtp::H265 && common.front() != rtp::AV1);
   negotiated_video_pt_ = static_cast<rtp::PAYLOAD_TYPE>(common.front());

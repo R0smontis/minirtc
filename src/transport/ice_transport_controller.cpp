@@ -12,6 +12,9 @@
 
 #include "data_channel_send.h"
 #include "native_video_frame.h"
+#if defined(MINIRTC_DESKTOP_HEVC)
+#include "i444_scaler.h"
+#endif
 #include "resolution_adapter.h"
 #include "video_adaptation_policy.h"
 #include "video_recovery_timing.h"
@@ -1603,6 +1606,16 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
             self->cv_pixel_buffer_scaler_->TryScale(
                 frame, static_cast<uint32_t>(target_width),
                 static_cast<uint32_t>(target_height))) {
+          needs_scaling = false;
+        }
+#endif
+#if defined(MINIRTC_DESKTOP_HEVC)
+        if (needs_scaling && context->codec->SupportsNativeFrameInput(MiniRtcNativeVideoFrameCpuI444)) {
+          if (!ScaleI444(frame, target_width, target_height, context->scaled_i444)) {
+            context->video_stage_drop_scale_total.fetch_add(1, std::memory_order_relaxed);
+            if (force_i_frame) self->FullIntraRequest(channel_name);
+            return;
+          }
           needs_scaling = false;
         }
 #endif

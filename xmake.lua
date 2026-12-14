@@ -135,6 +135,15 @@ add_packages("libdatachannel")
 
 includes("thirdparty")
 
+-- The GPL desktop application includes x265. Mobile products keep their
+-- existing hardware-only HEVC policy and do not fetch either dependency.
+local desktop_hevc = is_plat("windows", "linux", "macosx")
+if desktop_hevc then
+    includes("thirdparty/ffmpeg-hevc")
+    add_requires("x265 4.1", "ffmpeg-hevc 7.1.6", {system = false, configs = {shared = false}})
+    add_defines("MINIRTC_DESKTOP_HEVC=1")
+end
+
 if is_os("windows") then
     add_defines("_WEBSOCKETPP_CPP11_INTERNAL_")
     add_cxflags("/WX")
@@ -273,6 +282,10 @@ target("transport")
 target("media")
     set_kind("object")
     add_deps("log", "frame", "common", "rtp")
+    if desktop_hevc then
+        add_packages("x265", "ffmpeg-hevc")
+        add_files("src/media/video/hevc/*.cpp")
+    end
     if is_harmony then
         add_files("src/media/video/decode/harmony/*.cpp")
         add_syslinks("native_media_codecbase", "native_media_core", "native_media_vdec", "hilog_ndk.z", {public = true})
@@ -405,6 +418,9 @@ target("pc")
 target("minirtc")
     set_kind("static")
     add_deps("log", "pc")
+    if desktop_hevc then
+        add_packages("x265", "ffmpeg-hevc", {public = true})
+    end
     add_files("src/rtc/*.cpp")
     add_includedirs("src/rtc", "src/api")
 
@@ -430,7 +446,7 @@ target("minirtc")
 
     end
 
-    add_installfiles("src/api/minirtc.h", {prefixdir = "include"})
+    add_installfiles("src/api/minirtc.h", "src/api/i444_frame.h", {prefixdir = "include"})
 
     -- add_rules("utils.symbols.export_all", {export_classes = true})
 -- after_install(function (target)
@@ -442,6 +458,23 @@ target("minirtc")
 -- buffer, the frame base it carries, and the test driver are compiled together
 -- so the test links without dragging in the whole media object graph. Not
 -- built by default; `xmake b video_playout_buffer_test` builds it.
+target("hevc_sps_chroma_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/hevc_sps_chroma_test.cpp")
+    add_includedirs("src/ice", "src/media")
+
+if desktop_hevc then
+    target("hevc_444_roundtrip_test")
+        set_kind("binary")
+        set_default(false)
+        add_files("tests/hevc_444_roundtrip_test.cpp")
+        add_includedirs("src/common", "src/api", "src/frame", "src/media", "src/media/video/decode",
+                        "src/media/video/encode", "src/media/video/hevc")
+        add_deps("minirtc")
+    target_end()
+end
+
 target("video_playout_buffer_test")
     set_kind("binary")
     set_default(false)

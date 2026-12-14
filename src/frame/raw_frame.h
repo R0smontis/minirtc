@@ -26,7 +26,10 @@ class RawFrame : public VideoFrame {
       : native_frame_(&native_frame) {
     if (const auto* frame = native_frame_.Get()) {
       size_t size = 0;
-      GetNv12FrameSize(frame->width, frame->height, &size);
+      if (frame->type == MiniRtcNativeVideoFrameCpuI444)
+        size = I444Size(*frame);
+      else
+        GetNv12FrameSize(frame->width, frame->height, &size);
       SetSize(size);
       SetWidth(frame->width);
       SetHeight(frame->height);
@@ -78,10 +81,11 @@ class RawFrame : public VideoFrame {
     }
     VideoFrame cpu_frame(required_size, native_frame->width,
                          native_frame->height);
-    if (!cpu_frame.MutableBuffer() ||
-        native_frame->copy_to_nv12(native_frame->owner,
-                                   cpu_frame.MutableBuffer(),
-                                   required_size) != 0) {
+    auto* dst = cpu_frame.MutableBuffer();
+    if (!dst) return false;
+    if (native_frame->type == MiniRtcNativeVideoFrameCpuI444) {
+      if (!I444ToNv12(*native_frame, dst, required_size)) return false;
+    } else if (native_frame->copy_to_nv12(native_frame->owner, dst, required_size) != 0) {
       return false;
     }
     // The capacity constructor leaves Size() at zero; seal only after the

@@ -40,10 +40,13 @@ MiniRtcConnection::MiniRtcConnection(std::shared_ptr<SystemClock> clock,
     if (info_.video_codec == MiniRtcVideoCodec::H265) preferred_video_pt_ = rtp::H265;
   }
 #else
-  if (!callbacks_.on_receive_encoded_video && info_.hardware_acceleration &&
-      (sends || receives) &&
-      (!sends || VideoEncoderFactory::CheckIsHardwareAccelerationSupported(VideoCodecType::H265)) &&
-      (!receives || VideoDecoderFactory::CheckIsHardwareAccelerationSupported(VideoCodecType::H265))) {
+  const bool true_color = info_.video_chroma_format == MiniRtcVideoChromaFormat::Yuv444 &&
+      (!sends || MiniRtcCanEncodeHevc444()) && (!receives || MiniRtcCanDecodeHevc444());
+  if (!true_color) info_.video_chroma_format = MiniRtcVideoChromaFormat::Yuv420;
+  if (!callbacks_.on_receive_encoded_video && (sends || receives) &&
+      (true_color || (info_.hardware_acceleration &&
+       (!sends || VideoEncoderFactory::CheckIsHardwareAccelerationSupported(VideoCodecType::H265)) &&
+       (!receives || VideoDecoderFactory::CheckIsHardwareAccelerationSupported(VideoCodecType::H265))))) {
     video_payload_types_.push_back(rtp::H265);
     if (info_.video_codec == MiniRtcVideoCodec::H265) preferred_video_pt_ = rtp::H265;
   }

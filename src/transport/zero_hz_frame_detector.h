@@ -371,6 +371,18 @@ class ZeroHzFrameDetector {
                  uint64_t* uv_hash, uint32_t* width, uint32_t* height) {
     if (native_frame) {
       switch (native_frame->type) {
+        case MiniRtcNativeVideoFrameCpuI444: {
+          const auto& p = native_frame->payload.cpu_i444;
+          *width = native_frame->width;
+          *height = native_frame->height;
+          const auto hash = [&](int i) {
+            return HashPlaneStrided(p.planes[i], *width, *height, p.strides[i],
+                                    config_.stride_x, config_.stride_y);
+          };
+          *y_hash = hash(0);
+          *uv_hash = config_.hash_chroma ? hash(1) * 1099511628211ull ^ hash(2) : 0;
+          return true;
+        }
         case MiniRtcNativeVideoFrameCpuNv12: {
           const auto& cpu = native_frame->payload.cpu_nv12;
           *width = native_frame->width;

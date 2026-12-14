@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "minirtc.h"
+#include "i444_frame.h"
 
 namespace minirtc {
 
@@ -35,7 +36,7 @@ inline const MiniRtcNativeVideoFrame* GetNativeVideoFrame(
   if (!frame ||
       frame->struct_size < static_cast<uint32_t>(sizeof(*frame)) ||
       !frame->owner || !frame->retain || !frame->release ||
-      !frame->copy_to_nv12 ||
+      (!frame->copy_to_nv12 && frame->type != MiniRtcNativeVideoFrameCpuI444) ||
       frame->width > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
       frame->height > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
       !GetNv12FrameSize(frame->width, frame->height, &frame_size)) {
@@ -43,6 +44,8 @@ inline const MiniRtcNativeVideoFrame* GetNativeVideoFrame(
   }
 
   switch (frame->type) {
+    case MiniRtcNativeVideoFrameCpuI444:
+      return ValidI444(*frame) ? frame : nullptr;
     case MiniRtcNativeVideoFrameCpuNv12:
       return frame->payload.cpu_nv12.y_plane &&
                      frame->payload.cpu_nv12.uv_plane &&

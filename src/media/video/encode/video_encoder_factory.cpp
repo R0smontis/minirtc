@@ -1,4 +1,7 @@
 #include "video_encoder_factory.h"
+#if defined(MINIRTC_DESKTOP_HEVC)
+#include "video/hevc/desktop_hevc.h"
+#endif
 
 #include <exception>
 
@@ -129,6 +132,17 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateVideoEncoder(
 std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
     std::shared_ptr<SystemClock> clock, const MediaCodecConfig& config,
     bool hardware_acceleration, VideoCodecType codec_type) {
+#if defined(MINIRTC_DESKTOP_HEVC)
+  if (codec_type == VideoCodecType::H265) {
+    // The native NV12 paths select HEVC Main. Only use them for a 4:2:0
+    // session. An HEVC offer may also meet a legacy 4:2:0-only answer.
+    if (hardware_acceleration && config.video_chroma_format == MiniRtcVideoChromaFormat::Yuv420) {
+      if (auto encoder = TryInitEncoder(CreateVideoEncoder(clock, true, codec_type), config))
+        return encoder;
+    }
+    return TryInitEncoder(CreateDesktopHevcEncoder(clock, hardware_acceleration), config);
+  }
+#endif
 #if defined(_WIN32) || defined(_WIN64)
   if (codec_type == VideoCodecType::H264 ||
       codec_type == VideoCodecType::H265) {

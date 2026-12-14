@@ -153,7 +153,7 @@ enum MiniRtcVideoQuality {
   MiniRtcVideoQualityHigh
 };
 
-/// Preferred native video codec. H.265 requires hardware HEVC Main encoding and decoding.
+/// Preferred video codec. Desktop HEVC also supports software encoding and decoding.
 enum class MiniRtcVideoCodec : uint8_t { H264 = 0, AV1 = 1, H265 = 2 };
 
 /// Encoding policy for desktop content. Zero selects the low-load policy.
@@ -187,7 +187,7 @@ enum class MiniRtcVideoDegradationPreference : uint8_t {
 enum class MiniRtcVideoChromaFormat : uint8_t {
   /// Standard 4:2:0 (default; zero behavior change).
   Yuv420 = 0,
-  /// True-color 4:4:4 (HEVC-only, hardware-verified at runtime).
+  /// True-color 4:4:4. Negotiates HEVC when both peers opt in.
   Yuv444 = 1,
 };
 
@@ -211,6 +211,8 @@ enum MiniRtcNativeVideoFrameType : uint32_t {
   MiniRtcNativeVideoFrameD3D11Bgra = 6,
   /// Immutable D3D11 NV12 SRV-capable texture on an ID3D11Device (Windows decoder output).
   MiniRtcNativeVideoFrameD3D11Nv12Texture = 7,
+  /// Three full-resolution, host-accessible BT.709 planes (I444 or I410).
+  MiniRtcNativeVideoFrameCpuI444 = 8,
 };
 
 /// NV12 planes in CPU memory. Strides are bytes per row, including padding.
@@ -224,6 +226,17 @@ typedef struct {
   /// At least the frame width in bytes.
   uint32_t uv_stride;
 } MiniRtcCpuNv12Frame;
+
+/// Full-resolution planar Y, Cb, Cr. Strides are in bytes. Input is 8-bit
+/// full-range BT.709. Decoders can also return 10-bit little-endian samples
+/// in the low bits of 16-bit words. All planes share the descriptor's owner.
+/// The plane record fits the existing native payload union on 32/64-bit CPUs.
+typedef struct {
+  const uint8_t* planes[3];
+  uint16_t strides[3];
+  uint8_t bit_depth;
+  uint8_t video_range;  ///< Zero for full range, one for video range.
+} MiniRtcCpuI444Frame;
 
 /// NV12 in CUDA memory; device addresses must not be dereferenced on the CPU.
 typedef struct {
@@ -251,6 +264,7 @@ typedef struct {
 /// Access only the member named by MiniRtcNativeVideoFrame::type.
 typedef union {
   MiniRtcCpuNv12Frame cpu_nv12;
+  MiniRtcCpuI444Frame cpu_i444;
   MiniRtcAndroidMediaCodecFrame android_media_codec;
   MiniRtcCudaNv12Frame cuda_nv12;
   /// ID3D11Texture2D and its borrowed IDXGIResource::GetSharedHandle value.
@@ -279,7 +293,7 @@ typedef union {
     uint8_t full_range;
     uint8_t bt709;
   } d3d11_nv12_texture;
-  /// NV12 CVPixelBufferRef; use Apple APIs for plane access.
+  /// NV12 or bi-planar 4:4:4 CVPixelBufferRef. Use Apple APIs for plane access.
   void* cv_pixel_buffer;
 } MiniRtcNativeVideoFramePayload;
 
@@ -295,7 +309,7 @@ typedef union {
  * support use from the library's worker threads. Sending native frames may
  * retain storage beyond the send call; sending does not transfer the caller's
  * existing reference. Input descriptors require non-null owner, retain,
- * release, and copy_to_nv12 fields.
+ * release, and copy_to_nv12 fields. For CpuI444, copy_to_nv12 is optional.
  */
 struct MiniRtcNativeVideoFrame {
   /// Set to sizeof(MiniRtcNativeVideoFrame).
@@ -329,7 +343,7 @@ typedef struct {
   /// Packed NV12 pixels. May be null when native_frame is provided. Copy borrowed
   /// callback data before retaining it for later use.
   const char* data;
-  /// Logical packed NV12 size, including for native frames.
+  /// Logical size excluding stride padding. CpuI444 uses three full planes.
   size_t size;
   /// Pixel width; must match a supplied native descriptor.
   uint32_t width;
@@ -754,6 +768,11 @@ typedef struct MiniRtcDirectOptions {
 // -----------------------------------------------------------------------------
 // Logging and platform setup
 // -----------------------------------------------------------------------------
+
+/// Desktop HEVC RExt capabilities, independent of the user's codec preference.
+/// Both return false on builds without a true-color backend.
+MINIRTC_API bool MiniRtcCanEncodeHevc444(void);
+MINIRTC_API bool MiniRtcCanDecodeHevc444(void);
 
 /**
  * @brief Configure process-wide logging, including before the first MiniRtcCreatePeer.

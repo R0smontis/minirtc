@@ -692,6 +692,9 @@ class IceTransportController
     std::shared_ptr<MediaChannel> transceiver;
     int64_t next_codec_attempt_ms = 0;  // Accessed on this stream's codec queue.
     std::shared_ptr<MediaCodec> codec;
+#if defined(MINIRTC_DESKTOP_HEVC)
+    I444FramePool scaled_i444;
+#endif
 
     bool reliable;
   };

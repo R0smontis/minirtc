@@ -729,7 +729,7 @@ void VideoToolboxEncoder::Impl::ApplyInputColorPropertiesLocked(
   // absent attachment on native input therefore means 601 as well. Only
   // an explicit ITU_R_709_2 attachment (Wave 6C SCK native capture)
   // selects the 709 family.
-  int matrix = 601;
+  int matrix = chroma_format_ == MiniRtcVideoChromaFormat::Yuv444 ? 709 : 601;
   if (CFTypeRef attachment = CVBufferCopyAttachment(
           pixel_buffer, kCVImageBufferYCbCrMatrixKey, nullptr)) {
     if (CFEqual(attachment, kCVImageBufferYCbCrMatrix_ITU_R_709_2)) {
@@ -1029,6 +1029,14 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
     RecordSessionFailure(status, session_generation_.load());
     LOG_ERROR("VTCompressionSessionEncodeFrame failed: {}", status);
     return -2;
+  }
+
+  // Gate the first IDR of each session generation. A driver may accept the
+  // RExt profile and emit Main anyway. Finish this one submission before
+  // returning so the desktop fallback can retry the same source frame.
+  if (chroma_format_ == MiniRtcVideoChromaFormat::Yuv444 && force_keyframe) {
+    if (VTCompressionSessionCompleteFrames(session_, pts) != noErr ||
+        verified_chroma_idc_.load() != 3) return -1;
   }
 
   // VT accepts frames asynchronously. Restoring here can change the budget
@@ -1503,16 +1511,8 @@ void VideoToolboxEncoder::Impl::HandleEncodedSampleBuffer(
               parsed->bit_depth_luma_minus8 + 8, parsed->bit_depth_chroma_minus8 + 8,
               parsed->general_profile_idc);
         } else {
-          LOG_WARN(
-              "VT HEVC true-color REQUESTED but encoder fell back: "
-              "chroma_format_idc={} ({}), bit_depth={}, profile_idc={} — "
-              "session continues in {} with full 4:2:0/4:2:2 correctness",
-              parsed->chroma_format_idc,
-              parsed->chroma_format_idc == 1   ? "4:2:0"
-              : parsed->chroma_format_idc == 2 ? "4:2:2"
-                                               : "mono",
-              parsed->bit_depth_luma_minus8 + 8, parsed->general_profile_idc,
-              parsed->chroma_format_idc == 2 ? "4:2:2" : "4:2:0");
+          LOG_WARN("VideoToolbox did not produce 4:4:4 (chroma_format_idc={})",
+                   parsed->chroma_format_idc);
         }
       } else if (!chroma_verification_logged_.exchange(true)) {
         LOG_INFO("VT HEVC encoder active chroma_format_idc={} bit_depth={} profile_idc={}",
@@ -1522,6 +1522,9 @@ void VideoToolboxEncoder::Impl::HandleEncodedSampleBuffer(
       break;
     }
   }
+
+  if (chroma_format_ == MiniRtcVideoChromaFormat::Yuv444 && verified_chroma_idc_.load() != 3)
+    return;
 
   size_t annexb_total_size = 0;
   if (isKeyframe) {
