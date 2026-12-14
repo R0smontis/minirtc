@@ -140,7 +140,12 @@ includes("thirdparty")
 local desktop_hevc = is_plat("windows", "linux", "macosx")
 if desktop_hevc then
     includes("thirdparty/ffmpeg-hevc")
-    add_requires("x265 4.1", "ffmpeg-hevc 7.1.6", {system = false, configs = {shared = false}})
+    if is_plat("linux") then
+        add_requires("x265 4.1", {system = false, configs = {shared = false, pic = true}})
+        add_requires("ffmpeg-hevc 7.1.6", {system = false, configs = {shared = false}})
+    else
+        add_requires("x265 4.1", "ffmpeg-hevc 7.1.6", {system = false, configs = {shared = false}})
+    end
     add_defines("MINIRTC_DESKTOP_HEVC=1")
 end
 
