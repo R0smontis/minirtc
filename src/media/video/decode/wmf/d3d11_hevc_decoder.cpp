@@ -6,6 +6,7 @@
 #include <cstring>
 #include <utility>
 
+#include "i444_frame.h"
 #include "log.h"
 
 namespace minirtc {
@@ -64,6 +65,46 @@ struct BitReader {
                     : -static_cast<int32_t>(v >> 1);
   }
 };
+
+// Skip the remaining VUI syntax to reach sps_range_extension(). HRD lengths
+// are stream-dependent, including one CPB table for each enabled sublayer.
+bool SkipVuiTail(BitReader& br, unsigned max_layer) {
+  if (br.ReadBit()) { br.ReadUE(); br.ReadUE(); }  // chroma sample location
+  br.SkipBits(3);  // neutral_chroma_indication, field_seq, frame_field_info
+  if (br.ReadBit()) for (int i = 0; i < 4; ++i) br.ReadUE();  // display window
+  if (br.ReadBit()) {
+    br.SkipBits(64);
+    if (br.ReadBit()) br.ReadUE();
+    if (br.ReadBit()) {
+      const unsigned nal = br.ReadBit(), vcl = br.ReadBit();
+      bool sub_pic = false;
+      if (nal || vcl) {
+        sub_pic = br.ReadBit() != 0;
+        if (sub_pic) br.SkipBits(19);
+        br.SkipBits(sub_pic ? 27 : 23);
+      }
+      for (unsigned layer = 0; layer <= max_layer; ++layer) {
+        const bool fixed = br.ReadBit() || br.ReadBit();
+        if (fixed) br.ReadUE();
+        const bool low_delay = !fixed && br.ReadBit();
+        const uint32_t last = low_delay ? 0 : br.ReadUE();
+        if (last > 31) return false;
+        for (unsigned table = 0; table < nal + vcl; ++table) {
+          for (uint32_t i = 0; i <= last; ++i) {
+            br.ReadUE(); br.ReadUE();
+            if (sub_pic) { br.ReadUE(); br.ReadUE(); }
+            br.SkipBits(1);
+          }
+        }
+      }
+    }
+  }
+  if (br.ReadBit()) {
+    br.SkipBits(3);
+    for (int i = 0; i < 5; ++i) br.ReadUE();
+  }
+  return br.ok;
+}
 
 void NalToRbsp(const uint8_t* nal, size_t len, std::vector<uint8_t>& out) {
   out.clear();
@@ -413,6 +454,9 @@ HRESULT NativeD3D11HevcDecoder::Init(ID3D11Device* device,
 }
 
 void NativeD3D11HevcDecoder::Reset() {
+  staging_444_.Reset();
+  format_ = DXGI_FORMAT_NV12;
+  profile_ = D3D11_DECODER_PROFILE_HEVC_VLD_MAIN;
   decoder_.Reset();
   dec_array_.Reset();
   out_views_.clear();
@@ -448,7 +492,9 @@ bool NativeD3D11HevcDecoder::ParseSps(const uint8_t* nal, size_t len, Sps& out,
   const uint32_t sps_id = br.ReadUE();
   if (sps_id >= 16) return false;
   s.id = static_cast<uint8_t>(sps_id);
-  s.chroma_format_idc = static_cast<uint8_t>(br.ReadUE());
+  const auto chroma = br.ReadUE();
+  if (chroma != 1 && chroma != 3) return false;
+  s.chroma_format_idc = static_cast<uint8_t>(chroma);
   if (s.chroma_format_idc == 3) {
     s.separate_colour_plane_flag = static_cast<uint8_t>(br.ReadBit());
   }
@@ -460,8 +506,10 @@ bool NativeD3D11HevcDecoder::ParseSps(const uint8_t* nal, size_t len, Sps& out,
     s.conf_win_top = br.ReadUE();
     s.conf_win_bottom = br.ReadUE();
   }
-  s.bit_depth_luma_minus8 = static_cast<uint8_t>(br.ReadUE());
-  s.bit_depth_chroma_minus8 = static_cast<uint8_t>(br.ReadUE());
+  const auto depth = br.ReadUE();
+  if (br.ReadUE() != depth || (depth != 0 && (chroma != 3 || depth != 2)) ||
+      s.separate_colour_plane_flag) return false;
+  s.bit_depth_luma_minus8 = s.bit_depth_chroma_minus8 = static_cast<uint8_t>(depth);
   s.log2_max_pic_order_cnt_lsb_minus4 = static_cast<uint8_t>(br.ReadUE());
   if (s.log2_max_pic_order_cnt_lsb_minus4 > 12) return false;
   const uint32_t sub_ord = br.ReadBit();
@@ -523,7 +571,7 @@ bool NativeD3D11HevcDecoder::ParseSps(const uint8_t* nal, size_t len, Sps& out,
 
   // Extract VUI color matrix / range when present. Default unspecified HD to
   // BT.709 limited-range; NVENC explicitly tags BT.601 (matrix_coeffs == 6).
-  s.color = {false, s.DisplayHeight() >= 720};
+  s.color = {chroma == 3, s.DisplayHeight() >= 720};
   const uint32_t vui_present = br.ReadBit();
   if (br.ok && vui_present) {
     if (br.ReadBit()) {  // aspect_ratio_info_present_flag
@@ -552,11 +600,20 @@ bool NativeD3D11HevcDecoder::ParseSps(const uint8_t* nal, size_t len, Sps& out,
     }
   }
 
-  if (!br.ok) return false;
-  if (s.chroma_format_idc != 1 || s.bit_depth_luma_minus8 != 0 ||
-      s.bit_depth_chroma_minus8 != 0) {
-    return false;
+  if (chroma == 3) {
+    if (vui_present && !SkipVuiTail(br, s.max_sub_layers_minus1)) return false;
+    if (br.ReadBit()) {
+      const bool range = br.ReadBit() != 0;
+      if (br.ReadBits(7)) return false;  // multilayer, 3D, SCC or reserved flags
+      if (range) {
+        // The SDK swaps persistent_rice and high_precision_offsets relative
+        // to the SPS bit order.
+        for (unsigned bit : {0u, 1u, 2u, 3u, 4u, 5u, 7u, 6u, 8u})
+          s.range_flags |= static_cast<uint16_t>(br.ReadBit() << bit);
+      }
+    }
   }
+  if (!br.ok) return false;
   const uint32_t min_cb_log2 = s.log2_min_luma_coding_block_size_minus3 + 3;
   if (min_cb_log2 > 6 ||
       min_cb_log2 + s.log2_diff_max_min_luma_coding_block_size > 6) {
@@ -569,8 +626,8 @@ bool NativeD3D11HevcDecoder::ParseSps(const uint8_t* nal, size_t len, Sps& out,
   if (disp_w == 0 || disp_h == 0 || disp_w > 8192 || disp_h > 8192 ||
       s.pic_width_in_luma_samples > 8192 ||
       s.pic_height_in_luma_samples > 8192 || (crop_x & 1u) || (crop_y & 1u) ||
-      crop_x + disp_w > s.pic_width_in_luma_samples ||
-      crop_y + disp_h > s.pic_height_in_luma_samples) {
+      crop_x > s.pic_width_in_luma_samples || disp_w > s.pic_width_in_luma_samples - crop_x ||
+      crop_y > s.pic_height_in_luma_samples || disp_h > s.pic_height_in_luma_samples - crop_y) {
     return false;
   }
   s.valid = true;
@@ -648,6 +705,33 @@ bool NativeD3D11HevcDecoder::ParsePps(const uint8_t* nal, size_t len, Pps& out,
   p.log2_parallel_merge_level_minus2 = static_cast<uint8_t>(br.ReadUE());
   p.slice_segment_header_extension_present_flag =
       static_cast<uint8_t>(br.ReadBit());
+  if (br.ReadBit()) {  // pps_extension_present_flag
+    const bool range = br.ReadBit() != 0;
+    if (br.ReadBits(7)) return false;
+    if (range) {
+      auto& ext = p.range;
+      if (p.transform_skip_enabled_flag) {
+        const auto size = br.ReadUE();
+        if (size > 3) return false;
+        ext.log2_max_transform_skip_block_size_minus2 = static_cast<uint8_t>(size);
+      }
+      ext.flags = static_cast<uint16_t>(br.ReadBit() << 9);
+      if (br.ReadBit()) {
+        ext.flags |= 1u << 10;
+        const auto depth = br.ReadUE(), last = br.ReadUE();
+        if (depth > 3 || last > 5) return false;
+        ext.diff_cu_chroma_qp_offset_depth = static_cast<uint8_t>(depth);
+        ext.chroma_qp_offset_list_len_minus1 = static_cast<uint8_t>(last);
+        for (unsigned i = 0; i <= last; ++i) {
+          const auto cb = br.ReadSE(), cr = br.ReadSE();
+          if (cb < -12 || cb > 12 || cr < -12 || cr > 12) return false;
+          ext.cb_qp_offset_list[i] = static_cast<int8_t>(cb);
+          ext.cr_qp_offset_list[i] = static_cast<int8_t>(cr);
+        }
+      }
+      if (br.ReadUE() || br.ReadUE()) return false;  // SAO scales must be 0 at <=10 bits
+    }
+  }
   if (!br.ok) return false;
   p.valid = true;
   out = p;
@@ -683,6 +767,9 @@ bool NativeD3D11HevcDecoder::NeedsRebuild(const uint8_t* au,
 }
 
 HRESULT NativeD3D11HevcDecoder::EnsureDecoder(const Sps& sps) {
+  const auto expected = sps.chroma_format_idc == 1 ? DXGI_FORMAT_NV12 :
+                        sps.bit_depth_luma_minus8 ? DXGI_FORMAT_Y410 : DXGI_FORMAT_AYUV;
+  if (format_ != expected) return E_NOINTERFACE;
   if (decoder_ && coded_w_ == sps.pic_width_in_luma_samples &&
       coded_h_ == sps.pic_height_in_luma_samples) {
     return S_OK;
@@ -696,20 +783,26 @@ HRESULT NativeD3D11HevcDecoder::EnsureDecoder(const Sps& sps) {
 
   const uint32_t new_w = sps.pic_width_in_luma_samples;
   const uint32_t new_h = sps.pic_height_in_luma_samples;
-  const uint8_t new_surfaces = static_cast<uint8_t>(
-      std::clamp<int>(static_cast<int>(sps.max_dec_pic_buffering_minus1) + 5,
-                      16, 24));
 
   D3D11_VIDEO_DECODER_DESC vdesc{};
-  vdesc.Guid = D3D11_DECODER_PROFILE_HEVC_VLD_MAIN;
+  vdesc.Guid = profile_;
   vdesc.SampleWidth = new_w;
   vdesc.SampleHeight = new_h;
-  vdesc.OutputFormat = DXGI_FORMAT_NV12;
+  vdesc.OutputFormat = format_;
+  staging_444_.Reset();
 
   D3D11_VIDEO_DECODER_CONFIG chosen{};
   if (!SelectDecoderConfig(video_device_.Get(), vdesc, chosen)) {
     return E_NOINTERFACE;
   }
+  // AYUV and Y410 require four bytes per pixel. Respect the driver's minimum
+  // and SPS reference count without reserving sixteen 4K surfaces for a
+  // low-delay, single-reference stream.
+  const int minimum = format_ == DXGI_FORMAT_NV12 ? 16 : 5;
+  const int required = (std::max)(minimum, static_cast<int>(chosen.ConfigMinRenderTargetBuffCount));
+  if (required > 32) return E_NOINTERFACE;
+  const auto new_surfaces = static_cast<uint8_t>(
+      (std::max)(required, static_cast<int>(sps.max_dec_pic_buffering_minus1) + 5));
   HRESULT hr =
       video_device_->CreateVideoDecoder(&vdesc, &chosen, &decoder_);
   if (FAILED(hr)) return hr;
@@ -719,7 +812,7 @@ HRESULT NativeD3D11HevcDecoder::EnsureDecoder(const Sps& sps) {
   td.Height = new_h;
   td.MipLevels = 1;
   td.ArraySize = new_surfaces;
-  td.Format = DXGI_FORMAT_NV12;
+  td.Format = format_;
   td.SampleDesc.Count = 1;
   td.Usage = D3D11_USAGE_DEFAULT;
   td.BindFlags = D3D11_BIND_DECODER;
@@ -732,7 +825,7 @@ HRESULT NativeD3D11HevcDecoder::EnsureDecoder(const Sps& sps) {
   out_views_.resize(new_surfaces);
   for (UINT i = 0; i < new_surfaces; ++i) {
     D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC vd{};
-    vd.DecodeProfile = D3D11_DECODER_PROFILE_HEVC_VLD_MAIN;
+    vd.DecodeProfile = profile_;
     vd.ViewDimension = D3D11_VDOV_DIMENSION_TEXTURE2D;
     vd.Texture2D.ArraySlice = i;
     hr = video_device_->CreateVideoDecoderOutputView(dec_array_.Get(), &vd,
@@ -778,14 +871,12 @@ HRESULT NativeD3D11HevcDecoder::Decode(const uint8_t* au, size_t au_size,
     const uint8_t tid = static_cast<uint8_t>(au[nal_start + 1] & 0x07);
     if (ntype == 33) {
       Sps s{};
-      if (ParseSps(au + nal_start, nal_len, s, rbsp_scratch_) && s.id < 16) {
-        sps_map_[s.id] = s;
-      }
+      if (!ParseSps(au + nal_start, nal_len, s, rbsp_scratch_)) return E_NOINTERFACE;
+      sps_map_[s.id] = s;
     } else if (ntype == 34) {
       Pps p{};
-      if (ParsePps(au + nal_start, nal_len, p, rbsp_scratch_) && p.id < 64) {
-        pps_map_[p.id] = p;
-      }
+      if (!ParsePps(au + nal_start, nal_len, p, rbsp_scratch_)) return E_NOINTERFACE;
+      pps_map_[p.id] = p;
     } else if (ntype <= 21) {
       slices_scratch_.push_back({au + nal_start, nal_len, ntype, tid});
     }
@@ -1212,10 +1303,12 @@ HRESULT NativeD3D11HevcDecoder::Decode(const uint8_t* au, size_t au_size,
   UINT buf_sz = 0;
 
   // 1. Picture parameters.
+  const bool rext = sps.chroma_format_idc == 3;
+  const UINT params_size = static_cast<UINT>(sizeof(pp) + (rext ? sizeof(RangeExtension) : 0u));
   hr = video_context_->GetDecoderBuffer(
       decoder_.Get(), D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, &buf_sz,
       &buf_ptr);
-  if (FAILED(hr) || buf_sz < sizeof(pp)) {
+  if (FAILED(hr) || buf_sz < params_size) {
     if (SUCCEEDED(hr)) {
       video_context_->ReleaseDecoderBuffer(
           decoder_.Get(), D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS);
@@ -1224,10 +1317,15 @@ HRESULT NativeD3D11HevcDecoder::Decode(const uint8_t* au, size_t au_size,
     return FAILED(hr) ? hr : E_FAIL;
   }
   std::memcpy(buf_ptr, &pp, sizeof(pp));
+  if (rext) {
+    auto ext = pps.range;
+    ext.flags |= sps.range_flags;
+    std::memcpy(static_cast<uint8_t*>(buf_ptr) + sizeof(pp), &ext, sizeof(ext));
+  }
   video_context_->ReleaseDecoderBuffer(
       decoder_.Get(), D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS);
   bufs[num_bufs].BufferType = D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS;
-  bufs[num_bufs].DataSize = sizeof(pp);
+  bufs[num_bufs].DataSize = params_size;
   ++num_bufs;
 
   // 2. Inverse quantization matrix (scaling list) when enabled.
@@ -1357,6 +1455,55 @@ HRESULT NativeD3D11HevcDecoder::Decode(const uint8_t* au, size_t au_size,
   out.crop_x = sps.CropX();
   out.crop_y = sps.CropY();
   out.color = sps.color;
+  return S_OK;
+}
+
+HRESULT NativeD3D11HevcDecoder::Read444(const DecodedSurface& surface,
+                                        uint8_t* const planes[], const int strides[]) {
+  if (!staging_444_) {
+    D3D11_TEXTURE2D_DESC desc{};
+    surface.texture->GetDesc(&desc);
+    desc.ArraySize = 1;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    HRESULT hr = device_->CreateTexture2D(&desc, nullptr, &staging_444_);
+    if (FAILED(hr)) return hr;
+  }
+  context_->CopySubresourceRegion(staging_444_.Get(), 0, 0, 0, 0, surface.texture,
+                                  surface.subresource, nullptr);
+  D3D11_MAPPED_SUBRESOURCE map{};
+  const HRESULT hr = context_->Map(staging_444_.Get(), 0, D3D11_MAP_READ, 0, &map);
+  if (FAILED(hr)) return hr;
+  const auto* pixels = static_cast<const uint8_t*>(map.pData) +
+                       size_t(surface.crop_y) * map.RowPitch + surface.crop_x * 4;
+  const int width = static_cast<int>(surface.width);
+  i444_detail::ForRows(width, static_cast<int>(surface.height), [&](int begin, int end) {
+    for (int row = begin; row < end; ++row) {
+      const auto* src = pixels + size_t(row) * map.RowPitch;
+      auto* y = planes[0] + row * strides[0];
+      auto* u = planes[1] + row * strides[1];
+      auto* v = planes[2] + row * strides[2];
+      if (format_ == DXGI_FORMAT_AYUV) {
+        // DXGI AYUV is stored V,U,Y,A in little-endian byte order.
+        for (int x = 0; x < width; ++x) {
+          y[x] = src[4 * x + 2];
+          u[x] = src[4 * x + 1];
+          v[x] = src[4 * x];
+        }
+      } else {
+        // Y410 is U:10, Y:10, V:10, A:2 from least to most significant.
+        for (int x = 0; x < width; ++x) {
+          uint32_t pixel;
+          std::memcpy(&pixel, src + x * 4, sizeof(pixel));
+          reinterpret_cast<uint16_t*>(y)[x] = static_cast<uint16_t>((pixel >> 10) & 1023);
+          reinterpret_cast<uint16_t*>(u)[x] = static_cast<uint16_t>(pixel & 1023);
+          reinterpret_cast<uint16_t*>(v)[x] = static_cast<uint16_t>((pixel >> 20) & 1023);
+        }
+      }
+    }
+  });
+  context_->Unmap(staging_444_.Get(), 0);
   return S_OK;
 }
 

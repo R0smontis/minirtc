@@ -48,6 +48,10 @@ class NvEncoderCuda : public NvEncoder {
                 bool bOPInVideoMemory = false);
   virtual ~NvEncoderCuda();
 
+  static void CopyHostI444PlanesToDeviceFrame(
+      CUcontext device, const uint8_t* const planes[3], const uint16_t strides[3],
+      const NvEncInputFrame& dst, uint32_t width, uint32_t height);
+
   /**
    *  @brief This is a static function to copy input data from host memory to
    * device memory. This function assumes YUV plane is a single contiguous

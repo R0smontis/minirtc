@@ -241,6 +241,10 @@ uint64_t MiniRtcGetConnectedPeerInstance(MiniRtcPeerPtr* peer, const char* id) {
   return peer && peer->peer_connection && id ? peer->peer_connection->ConnectedPeerInstance(id) : 0;
 }
 
+bool MiniRtcIsVideo444Enabled(MiniRtcPeerPtr* peer, const char* id) {
+  return peer && peer->peer_connection && id && *id && peer->peer_connection->IsVideo444Enabled(id);
+}
+
 int MiniRtcDisconnectPeerInstance(MiniRtcPeerPtr* peer, const char* id, uint64_t instance) {
   return peer && peer->peer_connection && id ? peer->peer_connection->DisconnectPeerInstance(id, instance) : -1;
 }

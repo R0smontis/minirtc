@@ -8,6 +8,9 @@
 #include "desktop_hevc.h"
 #include "hevc_sps_chroma.h"
 #include "i444_frame.h"
+#if defined(_WIN32)
+#include "video_decoder_factory.h"
+#endif
 #if defined(__APPLE__)
 #include "video_toolbox/video_toolbox_decoder.h"
 #include <CoreVideo/CoreVideo.h>
@@ -63,8 +66,9 @@ void CheckCheckerboard(const MiniRtcNativeVideoFrame& f, bool inverted) {
 void TestSoftware() {
   auto clock = std::make_shared<SystemClock>();
   auto encoder = CreateDesktopHevcEncoder(clock, false);
-  auto decoder = CreateDesktopHevcDecoder(clock, nullptr);
+  auto decoder = CreateDesktopHevcDecoder(clock, nullptr, false);
   Check(encoder->Init(Configuration()) == 0 && decoder->Init() == 0, "open x265 and FFmpeg");
+  Check(encoder->GetEncoderName() == "x265 (H.265 4:4:4)", "report software 4:4:4 encoder");
   I444FramePool capture;
   constexpr int pitch = kWidth * 4 + 8;
   std::vector<uint8_t> bgra(pitch * kHeight);
@@ -115,6 +119,7 @@ void TestSoftware() {
       });
     });
     Check(status == 0 && outputs == 1, "one synchronous decoded frame per input");
+    Check(decoder->GetDecoderName() == "FFmpeg (H.265 4:4:4)", "report software 4:4:4 decoder");
     Check(pinned.Get() != nullptr, "retain decoded picture across decoder reuse");
     CheckCheckerboard(*pinned.Get(), false);
   }
@@ -122,14 +127,68 @@ void TestSoftware() {
   CheckCheckerboard(*pinned.Get(), false);
 }
 
+void TestChromaSwitch() {
+  auto clock = std::make_shared<SystemClock>();
+  auto encoder = CreateDesktopHevcEncoder(clock, false);
+  Check(encoder->Init(Configuration()) == 0, "open switching encoder");
+#if defined(_WIN32)
+  auto decoder = VideoDecoderFactory::CreateInitializedVideoDecoder(clock, true, VideoCodecType::H265);
+  Check(decoder != nullptr, "open Windows desktop decoder");
+#else
+  auto decoder = CreateDesktopHevcDecoder(clock, nullptr, false);
+  Check(decoder->Init() == 0, "open switching decoder");
+#endif
+  const auto main_name = decoder->GetDecoderName();
+  I444FramePool capture;
+  std::vector<uint8_t> bgra(kWidth * kHeight * 4);
+  for (int y = 0; y < kHeight; ++y) {
+    for (int x = 0; x < kWidth; ++x)
+      bgra[4 * (y * kWidth + x) + (((x + y) & 1) ? 0 : 2)] = 255;
+  }
+  const auto* image = capture.Convert(bgra.data(), kWidth * 4, kWidth, kHeight);
+  Check(image != nullptr, "capture switch source");
+  for (int i = 0; i < 3; ++i) {
+    const bool full = i != 1;
+    RawFrame input(*image);
+    input.SetCapturedTimestamp(20000 + i);
+    if (!full) Check(input.MaterializeNativeFrame(), "switch source to NV12");
+    bool delivered = false;
+    const int rc = encoder->Encode(input, [&](const EncodedFrame& encoded) {
+      auto sps = HevcAccessUnitChroma(encoded.Buffer(), encoded.Size());
+      Check(encoded.FrameType() == kVideoFrameKey && sps && sps->chroma_format_idc == (full ? 3 : 1),
+            "each chroma transition emits new SPS and IDR");
+      return decoder->Decode(Receive(encoded), [&](const DecodedFrame* decoded) {
+        Check(decoded->CapturedTimestamp() == input.CapturedTimestamp(), "transition frame timestamp");
+        if (full) {
+          Check(decoded->NativeFrame() != nullptr, "4:4:4 output after transition");
+          CheckCheckerboard(*decoded->NativeFrame(), false);
+        } else {
+          Check(decoded->DecodedWidth() == kWidth && decoded->DecodedHeight() == kHeight,
+                "4:2:0 output after transition");
+        }
+        delivered = true;
+      });
+    });
+    Check(rc == 0 && delivered, "first picture survives each decoder change");
+    if (full) {
+      const auto name = decoder->GetDecoderName();
+      Check(name == "D3D11VA (H.265 4:4:4)" || name == "FFmpeg (H.265 4:4:4)",
+            "report active full-chroma decoder");
+    } else {
+      Check(decoder->GetDecoderName() == main_name, "resume original Main decoder");
+      Check(encoder->GetEncoderName() == "x265 (H.265)", "report Main encoder");
+    }
+  }
+}
+
 #if defined(__APPLE__)
 void TestAppleCapture(bool hardware) {
   auto clock = std::make_shared<SystemClock>();
   auto encoder = CreateDesktopHevcEncoder(clock, hardware);
-  auto software = CreateDesktopHevcDecoder(clock, nullptr);
+  auto software = CreateDesktopHevcDecoder(clock, nullptr, false);
   auto native = std::make_unique<VideoToolboxDecoder>(clock, true, VideoCodecType::H265);
   Check(native->Init() == 0, "initialize Apple decoder");
-  auto apple = CreateDesktopHevcDecoder(clock, std::move(native));
+  auto apple = CreateDesktopHevcDecoder(clock, std::move(native), true);
   Check(encoder->Init(Configuration()) == 0 && software->Init() == 0 && apple->Init() == 0,
         "initialize Apple source and desktop decoders");
   CVPixelBufferRef pb = nullptr;
@@ -187,6 +246,7 @@ void TestAppleCapture(bool hardware) {
 int main() {
   Check(MiniRtcCanEncodeHevc444() && MiniRtcCanDecodeHevc444(), "desktop HEVC capability");
   TestSoftware();
+  TestChromaSwitch();
 #if defined(__APPLE__)
   TestAppleCapture(false);
   TestAppleCapture(true);

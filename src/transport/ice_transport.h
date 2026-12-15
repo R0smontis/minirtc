@@ -148,7 +148,7 @@ class IceTransport {
 
   int SendLocalStreamSdp();
 
-  int SetRemoteSdp(const std::string& remote_sdp);
+  int SetRemoteSdp(const std::string& remote_sdp, std::atomic<bool>& video_444_enabled);
 
   int AddRemoteCandidate(const std::string& candidate_sdp,
                          const std::string& candidate_ufrag = "");
@@ -178,7 +178,8 @@ class IceTransport {
                                  const std::string& media_type,
                                  std::map<std::string, uint32_t>* rtx_ssrc_map =
                                      nullptr);
-  std::string GetRemoteCapabilities(const std::string& remote_sdp);
+  std::string GetRemoteCapabilities(const std::string& remote_sdp,
+                                    std::atomic<bool>& video_444_enabled);
 
   bool NegotiateVideoPayloadType(const std::string& remote_sdp);
   bool NegotiateAudioPayloadType(const std::string& remote_sdp);

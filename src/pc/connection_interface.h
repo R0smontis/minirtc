@@ -109,6 +109,8 @@ class ConnectionInterface {
   const uint64_t instance_id = next_instance_.fetch_add(1, std::memory_order_relaxed);
   virtual const std::string& RouteGeneration() const = 0;
   std::atomic<bool> host_admitted{false};
+  // Capture can read this snapshot while the ICE worker replaces a transport.
+  std::atomic<bool> video_444_enabled{false};
 
   virtual int Init() = 0;
 

@@ -1114,7 +1114,8 @@ int IceTransport::GatherCandidates() {
   return ret;
 }
 
-int IceTransport::SetRemoteSdp(const std::string& remote_sdp) {
+int IceTransport::SetRemoteSdp(const std::string& remote_sdp,
+                               std::atomic<bool>& video_444_enabled) {
   const std::string remote_ufrag = GetIceUsername(remote_sdp);
   if (remote_ufrag.empty()) {
     LOG_ERROR("Remote SDP has no ICE username fragment");
@@ -1124,7 +1125,7 @@ int IceTransport::SetRemoteSdp(const std::string& remote_sdp) {
     LOG_ERROR("Changed ICE credentials require a new ICE transport");
     return -1;
   }
-  std::string media_stream_sdp = GetRemoteCapabilities(remote_sdp);
+  std::string media_stream_sdp = GetRemoteCapabilities(remote_sdp, video_444_enabled);
   if (media_stream_sdp.empty()) {
     LOG_ERROR("Set remote sdp failed due to negotiation failed");
     return -1;
@@ -1642,7 +1643,8 @@ bool IceTransport::NegotiateSrtp(const std::string& remote_sdp,
   return true;
 }
 
-std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
+std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp,
+                                                std::atomic<bool>& video_444_enabled) {
   const auto fingerprints = SplitIceFingerprint(remote_sdp);
   if (!fingerprints) return {};
   // Read the complete SDP before audio/data sections are removed for libnice.
@@ -1811,10 +1813,10 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
       // the remote video section advertises it, and the negotiated codec is
       // H.265 — H.264 4:4:4 does not exist in Apple hardware, and a legacy
       // peer without the attribute keeps the exact 4:2:0 pipeline.
-      ice_transport_controller_->SetVideo444Enabled(
-          video_chroma_format_ == MiniRtcVideoChromaFormat::Yuv444 &&
-          SupportsVideo444(video_section) &&
-          negotiated_video_pt_ == rtp::H265);
+      const bool true_color = video_chroma_format_ == MiniRtcVideoChromaFormat::Yuv444 &&
+                              SupportsVideo444(video_section) && negotiated_video_pt_ == rtp::H265;
+      ice_transport_controller_->SetVideo444Enabled(true_color);
+      video_444_enabled.store(true_color, std::memory_order_relaxed);
     }
     if (ice_transport_controller_ && offer_peer_) {
       const VideoTransportCapabilities remote_video_capabilities =

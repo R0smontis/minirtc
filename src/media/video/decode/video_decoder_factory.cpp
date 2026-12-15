@@ -156,39 +156,40 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateVideoDecoder(
 std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateInitializedVideoDecoder(
     std::shared_ptr<SystemClock> clock, bool hardware_acceleration,
     VideoCodecType codec_type, bool native_video_output) {
-#if defined(MINIRTC_DESKTOP_HEVC)
-  if (codec_type == VideoCodecType::H265) {
-    auto hardware = TryInitDecoder(CreateVideoDecoder(clock, hardware_acceleration,
-                                                      codec_type, native_video_output));
-    return TryInitDecoder(CreateDesktopHevcDecoder(clock, std::move(hardware)));
-  }
-#endif
 #if defined(_WIN32) || defined(_WIN64)
   if (codec_type == VideoCodecType::H264 ||
       codec_type == VideoCodecType::H265) {
+    std::unique_ptr<MediaCodec> hardware;
     if (hardware_acceleration) {
 #if MINIRTC_HAS_CUDA_DECODER
       if (codec_type == VideoCodecType::H265
               ? CheckIsCudaDecodeSupported(cudaVideoCodec_HEVC)
               : CheckIsCudaDecodeSupported()) {
-        if (auto decoder = TryInitDecoder(std::make_unique<NvidiaVideoDecoder>(
-                clock, native_video_output, codec_type))) {
-          return decoder;
-        }
+        hardware = TryInitDecoder(std::make_unique<NvidiaVideoDecoder>(
+            clock, native_video_output, codec_type));
       }
 #endif
-      if (auto decoder = TryInitDecoder(std::make_unique<D3D11VideoDecoder>(
-              clock, native_video_output, codec_type))) {
-        return decoder;
-      }
+      if (!hardware)
+        hardware = TryInitDecoder(std::make_unique<D3D11VideoDecoder>(
+            clock, native_video_output, codec_type));
     }
-    if (codec_type == VideoCodecType::H265) return nullptr;
+#if defined(MINIRTC_DESKTOP_HEVC)
+    if (codec_type == VideoCodecType::H265)
+      return TryInitDecoder(CreateDesktopHevcDecoder(clock, std::move(hardware),
+                                                    hardware_acceleration));
+#endif
+    if (hardware || codec_type == VideoCodecType::H265) return hardware;
     return TryInitDecoder(
         std::make_unique<OpenH264Decoder>(clock, native_video_output));
   }
 #endif
   auto decoder = TryInitDecoder(CreateVideoDecoder(
       clock, hardware_acceleration, codec_type, native_video_output));
+#if defined(MINIRTC_DESKTOP_HEVC)
+  if (codec_type == VideoCodecType::H265)
+    return TryInitDecoder(CreateDesktopHevcDecoder(clock, std::move(decoder),
+                                                  hardware_acceleration));
+#endif
   if (decoder) return decoder;
 #if !defined(MINIRTC_IOS)
   if (hardware_acceleration && codec_type == VideoCodecType::H264) {

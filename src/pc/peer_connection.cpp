@@ -691,6 +691,13 @@ uint64_t PeerConnection::ConnectedPeerInstance(const std::string& remote_user_id
       ? it->second->instance_id : 0;
 }
 
+bool PeerConnection::IsVideo444Enabled(const std::string& remote_user_id) {
+  std::shared_lock lock(peer_connection_map_mutex_);
+  const auto it = peer_connection_map_.find(remote_user_id);
+  return it != peer_connection_map_.end() && connected_peers_.count(remote_user_id) &&
+         it->second->video_444_enabled.load(std::memory_order_relaxed);
+}
+
 int PeerConnection::DisconnectPeerInstance(const std::string& remote_user_id, uint64_t instance) {
   std::shared_ptr<ConnectionInterface> connection;
   {

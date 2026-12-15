@@ -5,10 +5,12 @@
 #include <cstdlib>
 #include <limits>
 
+#include "hevc_sps_chroma.h"
 #include "log.h"
 #include "video_encoder_factory.h"
 #if USE_CUDA
 #include "nvcodec_common.h"
+#include "video/hevc/desktop_hevc.h"
 #endif
 #ifdef _WIN32
 #include "nv_encoder_d3d11.h"
@@ -64,6 +66,23 @@ void ApplyDefaultQpBounds(NV_ENC_RC_PARAMS& rc, bool crisp_refresh) {
   }
 }
 }  // namespace
+
+#if defined(MINIRTC_HEVC_CUDA_INPUT)
+std::shared_ptr<MediaCodec> OpenCudaHevc444Encoder(std::shared_ptr<SystemClock> clock,
+                                                   const MediaCodecConfig& config) {
+  auto encoder = std::make_shared<NvidiaVideoEncoder>(std::move(clock), VideoCodecType::H265);
+  if (encoder->Init(config) != 0) return nullptr;
+  return encoder;
+}
+#endif
+
+std::string NvidiaVideoEncoder::GetEncoderName() const {
+#ifdef _WIN32
+  if (auto fallback = std::atomic_load(&fallback_)) return fallback->GetEncoderName();
+#endif
+  if (buffer_format_ == NV_ENC_BUFFER_FORMAT_YUV444) return "NVENC (H.265 4:4:4)";
+  return codec_guid_ == NV_ENC_CODEC_HEVC_GUID ? "NVENC (H.265)" : "NVENC (H.264)";
+}
 
 bool NvidiaVideoEncoder::IsSupported(VideoCodecType codec) {
   const auto probe = [](VideoCodecType type) {
@@ -150,6 +169,13 @@ void NvidiaVideoEncoder::ReleaseEncoderResources() {
 
 int NvidiaVideoEncoder::Init(const MediaCodecConfig& config) {
   initial_config_ = config;
+  if (codec_guid_ == NV_ENC_CODEC_HEVC_GUID &&
+      config.video_chroma_format == MiniRtcVideoChromaFormat::Yuv444) {
+    // D3D11 only registers NV12 textures. Native planar input is a CUDA
+    // resource; desktop HEVC retains the FFmpeg path on SDK-free builds.
+    buffer_format_ = NV_ENC_BUFFER_FORMAT_YUV444;
+    return InitBackend(config, false);
+  }
 #ifdef _WIN32
   const int directx = InitBackend(config, true);
   if (directx == 0 || !USE_CUDA) return directx;
@@ -243,6 +269,17 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     // reconfigure the resolution
     init_params.maxEncodeWidth = frame_width_max_;
     init_params.maxEncodeHeight = frame_height_max_;
+    const bool planar = buffer_format_ == NV_ENC_BUFFER_FORMAT_YUV444;
+    if (planar) {
+      if (!encoder_->GetCapabilityValue(codec_guid_, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE)) {
+        ReleaseEncoderResources();
+        return -1;
+      }
+      // DesktopHevcEncoder reopens on resize. Avoid reserving three full
+      // planes at the device maximum dimensions for every peer.
+      init_params.maxEncodeWidth = frame_width_;
+      init_params.maxEncodeHeight = frame_height_;
+    }
 #ifdef _WIN32
     if (directx_) {
       // NVENC reserves driver surfaces for this envelope, irrespective of the
@@ -275,7 +312,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
         desktop ? NVENC_INFINITE_GOPLENGTH : key_frame_interval_;
     encodeConfig.frameIntervalP = 1;
     encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-    const bool single_pass = initial_config_.UseDesktopRealtimeRateControl();
+    const bool single_pass = planar || initial_config_.UseDesktopRealtimeRateControl();
     if (desktop) {
       encodeConfig.rcParams.multiPass = single_pass ? NV_ENC_MULTI_PASS_DISABLED
                                                    : NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
@@ -298,15 +335,15 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     encodeConfig.rcParams.enableLookahead = 0;
     if (codec_guid_ == NV_ENC_CODEC_HEVC_GUID) {
       auto& hevc = encodeConfig.encodeCodecConfig.hevcConfig;
-      encodeConfig.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
-      hevc.chromaFormatIDC = 1;
+      encodeConfig.profileGUID = planar ? NV_ENC_HEVC_PROFILE_FREXT_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
+      hevc.chromaFormatIDC = planar ? 3 : 1;
       if (encoder_->SupportsSplitEncode()) {
         hevc.reserved3 = 0;
         hevc.inputBitDepth = NV_ENC_BIT_DEPTH_8;
         hevc.outputBitDepth = NV_ENC_BIT_DEPTH_8;
         const int num_engines = encoder_->GetCapabilityValue(
             codec_guid_, NV_ENC_CAPS_NUM_ENCODER_ENGINES);
-        if (num_engines >= 2 &&
+        if (!planar && num_engines >= 2 &&
             EnvUintOrDefault("MINIRTC_NVENC_SPLIT_ENCODE", 1) != 0) {
           init_params.splitEncodeMode = NV_ENC_SPLIT_AUTO_FORCED_MODE;
           LOG_INFO(
@@ -322,17 +359,15 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       hevc.disableSPSPPS = 0;
       hevc.repeatSPSPPS = 1;
       hevc.outputAUD = 1;
-      // limited-range NV12. Tag VUI explicitly so decoders (especially
-      // Windows Media Foundation MFT on >=720p) do not default to BT.709 and
-      // trigger a costly per-frame CPU color-matrix conversion.
+      // I444 is full-range BT.709, NV12 is limited-range BT.601.
       auto& vui = hevc.hevcVUIParameters;
       vui.videoSignalTypePresentFlag = 1;
       vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
-      vui.videoFullRangeFlag = 0;
+      vui.videoFullRangeFlag = planar ? 1 : 0;
       vui.colourDescriptionPresentFlag = 1;
       vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
       vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
-      vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_SMPTE170M;
+      vui.colourMatrix = planar ? NV_ENC_VUI_MATRIX_COEFFS_BT709 : NV_ENC_VUI_MATRIX_COEFFS_SMPTE170M;
     } else {
       auto& h264 = encodeConfig.encodeCodecConfig.h264Config;
       h264.idrPeriod = encodeConfig.gopLength;
@@ -391,6 +426,12 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
 int NvidiaVideoEncoder::Encode(
     const RawFrame& raw_frame,
     std::function<int(const EncodedFrame& encoded_frame)> on_encoded_image) {
+  if (buffer_format_ == NV_ENC_BUFFER_FORMAT_YUV444) {
+    const auto* input = raw_frame.NativeFrame();
+    if (!input || !ValidI444(*input) || input->payload.cpu_i444.bit_depth != 8 ||
+        input->payload.cpu_i444.video_range || input->width != frame_width_ ||
+        input->height != frame_height_) return -1;
+  }
   // The encode queue owns backend transitions. Only complete, initialized
   // replacements are published to the statistics reader.
   if (const auto* native = raw_frame.NativeFrame();
@@ -413,6 +454,8 @@ int NvidiaVideoEncoder::Encode(
     } catch (const NVENCException& error) {
       LOG_WARN("NVENC failed while encoding {}x{}: {}", raw_frame.Width(),
                raw_frame.Height(), error.what());
+      // Replay through desktop HEVC, never the WMF NV12-only fallback.
+      if (buffer_format_ == NV_ENC_BUFFER_FORMAT_YUV444) return -1;
 #ifdef _WIN32
       const auto config = CurrentConfig(raw_frame.Width(), raw_frame.Height());
       ReleaseEncoderResources();
@@ -506,7 +549,11 @@ int NvidiaVideoEncoder::EncodeHardware(
 #if USE_CUDA
     const auto* native_frame = raw_frame.NativeFrame();
     const NvEncInputFrame* encoder_inputframe = encoder_->GetNextInputFrame();
-    if (native_frame && native_frame->type == MiniRtcNativeVideoFrameCpuNv12) {
+    if (buffer_format_ == NV_ENC_BUFFER_FORMAT_YUV444) {
+      const auto& p = native_frame->payload.cpu_i444;
+      NvEncoderCuda::CopyHostI444PlanesToDeviceFrame(
+          cuda_context_, p.planes, p.strides, *encoder_inputframe, frame_width_, frame_height_);
+    } else if (native_frame && native_frame->type == MiniRtcNativeVideoFrameCpuNv12) {
       const auto& nv12 = native_frame->payload.cpu_nv12;
       NvEncoderCuda::CopyHostNv12PlanesToDeviceFrame(
           cuda_context_, nv12.y_plane, nv12.y_stride, nv12.uv_plane,
@@ -648,6 +695,12 @@ int NvidiaVideoEncoder::EncodeHardware(
     return -1;
   }
 
+  if (key_frame && buffer_format_ == NV_ENC_BUFFER_FORMAT_YUV444) {
+    const auto& frame = encoded_frames.front();
+    const auto sps = HevcAccessUnitChroma(frame.Buffer(), frame.Size());
+    if (!sps || sps->chroma_format_idc != 3 || sps->bit_depth_luma_minus8 != 0)
+      return -1;
+  }
   next_frame_is_key_ = false;
   ++seq_;
   for (const auto& encoded_frame : encoded_frames) {

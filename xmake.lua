@@ -470,6 +470,16 @@ target("hevc_sps_chroma_test")
     add_includedirs("src/ice", "src/media")
 
 if desktop_hevc then
+    target("i444_conversion_test")
+        set_kind("binary")
+        set_default(false)
+        add_files("tests/i444_conversion_test.cpp")
+        add_includedirs("src/api")
+        if is_plat("linux") then
+            add_syslinks("pthread")
+        end
+    target_end()
+
     target("hevc_444_roundtrip_test")
         set_kind("binary")
         set_default(false)

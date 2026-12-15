@@ -15,7 +15,7 @@
 
 namespace minirtc {
 
-// Native D3D11VA (DXVA2 HEVC_VLD_MAIN) hardware decoder operating directly on
+// Native D3D11VA HEVC Main and Range Extensions decoder operating directly on
 // ID3D11VideoDevice / ID3D11VideoContext. Requires no Microsoft Store HEVC
 // Video Extension, no Media Foundation apartment, and no vendor SDK.
 class NativeD3D11HevcDecoder {
@@ -41,6 +41,10 @@ class NativeD3D11HevcDecoder {
   static bool IsDeviceSupported(ID3D11Device* device);
 
   HRESULT Init(ID3D11Device* device, ID3D11DeviceContext* context);
+  // RExt uses a separate device/session so the Main decoder and its NV12
+  // presentation resources survive a temporary full-chroma stream.
+  HRESULT Init444(int bit_depth, UINT width, UINT height);
+  HRESULT Read444(const DecodedSurface& surface, uint8_t* const planes[], const int strides[]);
   void Reset();
   bool HasSynced() const { return have_sync_; }
 
@@ -116,6 +120,7 @@ class NativeD3D11HevcDecoder {
     uint8_t used_by_curr_pic_lt_sps_flag[32]{};
     uint8_t sps_temporal_mvp_enabled_flag = 0;
     uint8_t strong_intra_smoothing_enabled_flag = 0;
+    uint16_t range_flags = 0;
     SdrColor color{};
 
     uint32_t CropX() const;
@@ -123,6 +128,23 @@ class NativeD3D11HevcDecoder {
     uint32_t DisplayWidth() const;
     uint32_t DisplayHeight() const;
   };
+
+  // Packed suffix of DXVA_PicParams_HEVC_RangeExt. Some SDKs have the
+  // original HEVC structs but omit this extension and the two profile GUIDs.
+#pragma pack(push, 1)
+  struct RangeExtension {
+    uint16_t flags;
+    uint8_t diff_cu_chroma_qp_offset_depth;
+    uint8_t log2_sao_offset_scale_luma;
+    uint8_t log2_sao_offset_scale_chroma;
+    uint8_t log2_max_transform_skip_block_size_minus2;
+    int8_t cb_qp_offset_list[6];
+    int8_t cr_qp_offset_list[6];
+    uint8_t chroma_qp_offset_list_len_minus1;
+    uint16_t reserved;
+  };
+#pragma pack(pop)
+  static_assert(sizeof(RangeExtension) == 21);
 
   struct Pps {
     bool valid = false;
@@ -163,6 +185,7 @@ class NativeD3D11HevcDecoder {
     uint8_t lists_modification_present_flag = 0;
     uint8_t log2_parallel_merge_level_minus2 = 0;
     uint8_t slice_segment_header_extension_present_flag = 0;
+    RangeExtension range{};
   };
 
   struct DpbEntry {
@@ -192,6 +215,9 @@ class NativeD3D11HevcDecoder {
   Microsoft::WRL::ComPtr<ID3D11VideoContext> video_context_;
   Microsoft::WRL::ComPtr<ID3D11VideoDecoder> decoder_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> dec_array_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> staging_444_;
+  GUID profile_ = D3D11_DECODER_PROFILE_HEVC_VLD_MAIN;
+  DXGI_FORMAT format_ = DXGI_FORMAT_NV12;
   std::vector<Microsoft::WRL::ComPtr<ID3D11VideoDecoderOutputView>> out_views_;
 
   Sps sps_map_[16]{};

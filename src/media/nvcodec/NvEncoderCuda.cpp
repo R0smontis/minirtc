@@ -198,6 +198,25 @@ void NvEncoderCuda::CopyToDeviceFrame(
   }
 }
 
+void NvEncoderCuda::CopyHostI444PlanesToDeviceFrame(
+    CUcontext device, const uint8_t* const planes[3], const uint16_t strides[3],
+    const NvEncInputFrame& dst, uint32_t width, uint32_t height) {
+  ScopedCudaContext current(device);
+  CUDA_MEMCPY2D copy{};
+  copy.srcMemoryType = CU_MEMORYTYPE_HOST;
+  copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+  copy.dstPitch = dst.pitch;
+  copy.WidthInBytes = width;
+  copy.Height = height;
+  const auto base = reinterpret_cast<CUdeviceptr>(dst.inputPtr);
+  for (int i = 0; i < 3; ++i) {
+    copy.srcHost = planes[i];
+    copy.srcPitch = strides[i];
+    copy.dstDevice = base + (i ? dst.chromaOffsets[i - 1] : 0);
+    CUDA_DRVAPI_CALL(cuMemcpy2D_ld(&copy));
+  }
+}
+
 void NvEncoderCuda::CopyHostNv12PlanesToDeviceFrame(
     CUcontext device, const uint8_t* pSrcY, uint32_t nSrcYPitch,
     const uint8_t* pSrcUV, uint32_t nSrcUVPitch, CUdeviceptr pDstFrame,

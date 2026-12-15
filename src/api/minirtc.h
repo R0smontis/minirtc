@@ -915,6 +915,8 @@ MINIRTC_API int MiniRtcDisconnectPeerConnection(
 
 /** Local identity of the currently connected transport. Zero means absent. */
 MINIRTC_API uint64_t MiniRtcGetConnectedPeerInstance(MiniRtcPeerPtr* peer, const char* remote_user_id);
+/** True only for a connected peer that negotiated HEVC 4:4:4 in SDP. */
+MINIRTC_API bool MiniRtcIsVideo444Enabled(MiniRtcPeerPtr* peer, const char* remote_user_id);
 /** Retire only that transport. A replaced instance returns -1 without affecting its successor. */
 MINIRTC_API int MiniRtcDisconnectPeerInstance(MiniRtcPeerPtr* peer, const char* remote_user_id, uint64_t instance);
 MINIRTC_API int MiniRtcRequirePeerAdmission(MiniRtcPeerPtr* peer, bool enabled);

@@ -11,6 +11,9 @@ extern "C" {
 #include "hevc_sps_chroma.h"
 #include "i444_frame.h"
 #include "sdr_color.h"
+#if defined(_WIN32)
+#include "wmf/d3d11_hevc_decoder.h"
+#endif
 
 namespace minirtc {
 namespace {
@@ -54,31 +57,41 @@ class Picture {
 
 class DesktopHevcDecoder final : public MediaCodec {
  public:
-  DesktopHevcDecoder(std::shared_ptr<SystemClock> clock, std::unique_ptr<MediaCodec> hardware)
-      : clock_(std::move(clock)), hardware_(std::move(hardware)), software_(!hardware_) {}
+  DesktopHevcDecoder(std::shared_ptr<SystemClock> clock, std::unique_ptr<MediaCodec> hardware,
+                     [[maybe_unused]] bool hardware_acceleration)
+      : clock_(std::move(clock)), hardware_(std::move(hardware)),
+        backend_(hardware_ ? Backend::native : Backend::ffmpeg) {
+#if defined(_WIN32)
+    allow_d3d444_ = hardware_acceleration;
+#endif
+  }
   ~DesktopHevcDecoder() override {
     if (picture_) Picture::Release(picture_);
     av_packet_free(&packet_);
     avcodec_free_context(&context_);
   }
-  int Init() override { return !software_.load() || Open() ? 0 : -1; }
+  int Init() override { return hardware_ || Open() ? 0 : -1; }
   std::string GetDecoderName() const override {
-    return software_.load() ? "FFmpeg (H.265)" : hardware_->GetDecoderName();
-  }
-  void RecoverAtKeyFrame() override {
-    if (software_.load()) {
-      if (context_) avcodec_flush_buffers(context_);
-    } else {
-      hardware_->RecoverAtKeyFrame();
+    switch (backend_.load()) {
+      case Backend::native: return hardware_->GetDecoderName();
+      case Backend::probing444: return "Desktop HEVC (H.265 4:4:4)";
+      case Backend::d3d444: return "D3D11VA (H.265 4:4:4)";
+      case Backend::ffmpeg444: return "FFmpeg (H.265 4:4:4)";
+      default: return "FFmpeg (H.265)";
     }
   }
+  void RecoverAtKeyFrame() override {
+    if (backend_.load() == Backend::native) hardware_->RecoverAtKeyFrame();
+    else if (context_) avcodec_flush_buffers(context_);
+    // The synchronous RExt decoder resets its reference pictures on IDR.
+  }
   bool CanDecodeInline(const ReceivedFrame& frame) const override {
-    return !software_.load() && !frame.IsKeyFrame() && hardware_->CanDecodeInline(frame);
+    return backend_.load() == Backend::native && !frame.IsKeyFrame() && hardware_->CanDecodeInline(frame);
   }
   std::optional<int> TryDecodeInline(const ReceivedFrame& frame,
       std::function<void(const DecodedFrame*)>& callback) override {
-    if (software_.load() || frame.IsKeyFrame() || HevcAccessUnitChroma(frame.Buffer(), frame.Size()))
-      return std::nullopt;
+    if (backend_.load() != Backend::native || frame.IsKeyFrame() ||
+        HevcAccessUnitChroma(frame.Buffer(), frame.Size())) return std::nullopt;
     return hardware_->TryDecodeInline(frame, callback);
   }
   int Decode(std::unique_ptr<ReceivedFrame> frame,
@@ -86,38 +99,86 @@ class DesktopHevcDecoder final : public MediaCodec {
     if (!frame || !frame->Buffer() || !frame->Size() || frame->Size() > INT_MAX || !callback)
       return -1;
     const auto sps = HevcAccessUnitChroma(frame->Buffer(), frame->Size());
-    if (sps) true_color_ = sps->chroma_format_idc == 3;
-    if (!software_.load()) {
-      if (!true_color_) return hardware_->Decode(std::move(frame), std::move(callback));
+    if (sps && packet_) av_packet_unref(packet_);
+    if (sps && sps->chroma_format_idc == 1 && true_color_) {
+      true_color_ = false;
+#if defined(_WIN32)
+      d3d444_.reset();
+#endif
+      if (picture_) Picture::Release(std::exchange(picture_, nullptr));
+      if (hardware_) {
+        avcodec_free_context(&context_);
+        hardware_->RecoverAtKeyFrame();
+        backend_.store(Backend::native);
+      } else {
+        backend_.store(Backend::ffmpeg);
+      }
+    }
+    if (sps && sps->chroma_format_idc == 3) {
+#if defined(_WIN32)
+      // The bundled FFmpeg 7.1 DXVA table has only Main and Main10 profiles.
+      // Probe the actual RExt GUID and AYUV/Y410 format on each stream change.
+      if (allow_d3d444_ && (!true_color_ || depth_ != sps->bit_depth_luma_minus8 ||
+                            width_ != sps->width || height_ != sps->height)) {
+        backend_.store(Backend::probing444);
+        depth_ = sps->bit_depth_luma_minus8;
+        width_ = sps->width;
+        height_ = sps->height;
+        d3d444_ = std::make_unique<NativeD3D11HevcDecoder>();
+        if (depth_ != sps->bit_depth_chroma_minus8 || (depth_ != 0 && depth_ != 2) ||
+            FAILED(d3d444_->Init444(8 + depth_, width_, height_))) {
+          d3d444_.reset();
+          LOG_INFO("D3D11VA HEVC 4:4:4 profile unavailable, using FFmpeg");
+        }
+      }
+#endif
+      true_color_ = true;
+    }
+    if (!true_color_ && hardware_)
+      return hardware_->Decode(std::move(frame), std::move(callback));
 #if defined(__APPLE__)
-      // VideoToolbox is the native backend that can return full-chroma
-      // surfaces. Share the compressed buffer until the RExt IDR is accepted.
+    if (backend_.load() == Backend::native) {
+      // Keep the original compressed buffer until VideoToolbox accepts RExt.
       if (!sps && !frame->IsKeyFrame())
         return hardware_->Decode(std::move(frame), std::move(callback));
       const int result = hardware_->Decode(std::make_unique<ReceivedFrame>(*frame), callback);
       if (result >= 0) return result;
-#endif
-      // Do not submit RExt to the D3D11 or CUDA NV12-only backends. Hardware
-      // rejection must not discard the SPS/PPS and first random-access unit.
-      LOG_INFO("Switching HEVC 4:4:4 decode to FFmpeg");
-      software_.store(true);
+      LOG_INFO("VideoToolbox rejected HEVC 4:4:4, using FFmpeg");
     }
+#elif defined(_WIN32)
+    if (d3d444_) {
+      const HRESULT hr = DecodeD3D444(*frame, callback);
+      if (hr == S_FALSE) {
+        // An SPS/PPS-only AU may precede the first slice. Hold those bytes
+        // until the driver actually decodes a picture or rejects the profile.
+        if (backend_.load() != Backend::probing444) return 0;
+        constexpr size_t kParameterSetBudget = 256 * 1024;
+        if ((packet_ ? packet_->size : 0) + frame->Size() > kParameterSetBudget) {
+          if (packet_) av_packet_unref(packet_);
+          return -1;
+        }
+        return AppendPacket(*frame) ? 0 : -1;
+      }
+      if (SUCCEEDED(hr)) {
+        if (packet_ && packet_->size) av_packet_unref(packet_);
+        return 0;
+      }
+      LOG_WARN("D3D11VA HEVC 4:4:4 failed (0x{:08x}), using FFmpeg", static_cast<uint32_t>(hr));
+      d3d444_.reset();
+      backend_.store(Backend::ffmpeg444);
+      // A delta without the hardware reference pictures is undecodable.
+      if (!sps && !frame->IsKeyFrame()) return -1;
+    }
+#endif
+    backend_.store(true_color_ ? Backend::ffmpeg444 : Backend::ffmpeg);
     if (!context_ && !Open()) return -1;
-    // AV_INPUT_BUFFER_PADDING_SIZE zero bytes are required beyond the packet.
-    // A ReceivedFrame's backing allocation ends at Size().
-    if (av_new_packet(packet_, static_cast<int>(frame->Size())) < 0) return -1;
-    std::memcpy(packet_->data, frame->Buffer(), frame->Size());
+    if (!AppendPacket(*frame)) return -1;
     packet_->pts = frame->CapturedTimestamp();
     const int sent = avcodec_send_packet(context_, packet_);
     av_packet_unref(packet_);
     if (sent < 0) return -1;
     for (;;) {
-      if (picture_ && picture_->refs.load(std::memory_order_acquire) != 1) {
-        Picture::Release(picture_);
-        picture_ = nullptr;
-      }
-      if (!picture_) picture_ = new Picture;
-      if (!picture_->frame) return -1;
+      if (!AcquirePicture()) return -1;
       const int result = avcodec_receive_frame(context_, picture_->frame);
       if (result == AVERROR(EAGAIN)) return 0;
       if (result < 0 || !Deliver(*frame, callback)) return -1;
@@ -125,15 +186,62 @@ class DesktopHevcDecoder final : public MediaCodec {
   }
 
  private:
+  enum class Backend { native, probing444, d3d444, ffmpeg, ffmpeg444 };
+
+  bool AppendPacket(const ReceivedFrame& frame) {
+    // ReceivedFrame ends at Size(). libavcodec requires zero padding beyond
+    // the packet, including after prepending any split parameter sets.
+    if (!packet_) packet_ = av_packet_alloc();
+    if (!packet_) return false;
+    const int offset = packet_->size;
+    if (av_grow_packet(packet_, static_cast<int>(frame.Size())) < 0) return false;
+    std::memcpy(packet_->data + offset, frame.Buffer(), frame.Size());
+    return true;
+  }
+
+  bool AcquirePicture() {
+    if (picture_ && picture_->refs.load(std::memory_order_acquire) != 1)
+      Picture::Release(std::exchange(picture_, nullptr));
+    if (!picture_) picture_ = new Picture;
+    return picture_->frame != nullptr;
+  }
+
+#if defined(_WIN32)
+  HRESULT DecodeD3D444(const ReceivedFrame& input,
+                        const std::function<void(const DecodedFrame*)>& callback) {
+    NativeD3D11HevcDecoder::DecodedSurface surface{};
+    HRESULT hr = d3d444_->Decode(input.Buffer(), input.Size(), surface);
+    if (hr != S_OK) return hr;
+    if ((surface.width | surface.height) & 1) return E_INVALIDARG;
+    if (!AcquirePicture()) return E_OUTOFMEMORY;
+    auto& f = *picture_->frame;
+    const auto format = depth_ == 2 ? AV_PIX_FMT_YUV444P10LE : AV_PIX_FMT_YUV444P;
+    const int width = static_cast<int>(surface.width);
+    const int height = static_cast<int>(surface.height);
+    if (f.width != width || f.height != height || f.format != format || !av_frame_is_writable(&f)) {
+      av_frame_unref(&f);
+      f.width = width;
+      f.height = height;
+      f.format = format;
+      if (av_frame_get_buffer(&f, 0) < 0) return E_OUTOFMEMORY;
+    }
+    hr = d3d444_->Read444(surface, f.data, f.linesize);
+    if (FAILED(hr)) return hr;
+    f.pts = input.CapturedTimestamp();
+    f.color_range = surface.color.full_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+    if (backend_.exchange(Backend::d3d444) != Backend::d3d444) {
+      avcodec_free_context(&context_);
+      LOG_INFO("Using D3D11VA HEVC 4:4:4 ({} bit)", 8 + depth_);
+    }
+    return Deliver(input, callback) ? S_OK : E_FAIL;
+  }
+#endif
+
   bool Open() {
     const auto* codec = avcodec_find_decoder(AV_CODEC_ID_HEVC);
     if (!codec) return false;
     context_ = avcodec_alloc_context3(codec);
-    if (!packet_) packet_ = av_packet_alloc();
-    if (!context_ || !packet_) {
-      avcodec_free_context(&context_);
-      return false;
-    }
+    if (!context_) return false;
     // Slice/WPP threading keeps frame latency at zero for desktop streams.
     context_->thread_type = FF_THREAD_SLICE;
     context_->thread_count = 0;
@@ -195,7 +303,12 @@ class DesktopHevcDecoder final : public MediaCodec {
 
   std::shared_ptr<SystemClock> clock_;
   std::unique_ptr<MediaCodec> hardware_;
-  std::atomic<bool> software_;
+  std::atomic<Backend> backend_;
+#if defined(_WIN32)
+  std::unique_ptr<NativeD3D11HevcDecoder> d3d444_;
+  bool allow_d3d444_ = false;
+  int width_ = 0, height_ = 0, depth_ = 0;
+#endif
   bool true_color_ = false;
   AVCodecContext* context_ = nullptr;
   AVPacket* packet_ = nullptr;
@@ -205,7 +318,9 @@ class DesktopHevcDecoder final : public MediaCodec {
 }  // namespace
 
 std::unique_ptr<MediaCodec> CreateDesktopHevcDecoder(std::shared_ptr<SystemClock> clock,
-                                                     std::unique_ptr<MediaCodec> hardware) {
-  return std::make_unique<DesktopHevcDecoder>(std::move(clock), std::move(hardware));
+                                                     std::unique_ptr<MediaCodec> hardware,
+                                                     bool hardware_acceleration) {
+  return std::make_unique<DesktopHevcDecoder>(std::move(clock), std::move(hardware),
+                                               hardware_acceleration);
 }
 }  // namespace minirtc

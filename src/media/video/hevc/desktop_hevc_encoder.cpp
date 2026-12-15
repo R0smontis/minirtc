@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <optional>
 #include <utility>
+#include <vector>
 
 #include <x265.h>
 extern "C" {
@@ -92,32 +94,34 @@ class DesktopHevcEncoder final : public MediaCodec {
     }
     if (want_444 && (!source || !ValidI444(*source) || source->payload.cpu_i444.bit_depth != 8 ||
                      source->payload.cpu_i444.video_range)) return -1;
+#if defined(MINIRTC_HEVC_CUDA_INPUT)
+    if (auto native = std::atomic_load(&native_)) {
+      if (native->Encode(frame, callback) == 0) return 0;
+      // Release the failed session before asking FFmpeg for a driver slot.
+      native.reset();
+      try_cuda_ = false;
+      if (Open(width, height, true) != 0) return -1;
+    }
+#endif
     if (gpu_) {
-      if (EncodeGpu(*source)) {
-        const int result = Deliver(frame, callback);
-        av_packet_unref(packet_);
-        return result;
-      }
+      if (auto result = EncodeGpu(*source, frame.CapturedTimestamp(), callback)) return *result;
       if (Fallback() != 0) return -1;
     }
     if (!EncodeSoftware(frame, source)) return -1;
-    return Deliver(frame, callback);
+    force_idr_ = false;
+    return Deliver(frame.CapturedTimestamp(), callback);
   }
 
   int ForceIdr() override {
     force_idr_ = true;
-#if defined(__APPLE__)
     if (auto native = std::atomic_load(&native_)) return native->ForceIdr();
-#endif
     return 0;
   }
 
   int SetTargetBitrate(int bitrate) override {
     if (bitrate <= 0) return -1;
     config_.average_bitrate = ClampEncoderTargetBitrate(bitrate, config_.max_bitrate);
-#if defined(__APPLE__)
     if (auto native = std::atomic_load(&native_)) return native->SetTargetBitrate(config_.average_bitrate);
-#endif
     if (gpu_) {
       gpu_->bit_rate = config_.average_bitrate;
       gpu_->rc_max_rate = config_.average_bitrate;
@@ -132,16 +136,14 @@ class DesktopHevcEncoder final : public MediaCodec {
   void SetMaxBitrate(int bitrate) override {
     if (bitrate <= 0) return;
     config_.max_bitrate = bitrate;
-#if defined(__APPLE__)
     if (auto native = std::atomic_load(&native_)) native->SetMaxBitrate(bitrate);
-#endif
   }
 
   int SetTargetFrameRate(int fps) override {
     if (fps <= 0 || fps > MINIRTC_MAX_FRAME_RATE) return -1;
     if (fps == config_.max_frame_rate) return 0;
     config_.max_frame_rate = fps;
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     if (auto native = std::atomic_load(&native_)) return native->SetTargetFrameRate(fps);
 #endif
     // x265 fixes the time base at open. Apply this on the next encode so a
@@ -151,21 +153,20 @@ class DesktopHevcEncoder final : public MediaCodec {
   }
 
   int FramesInFlight() const override {
-#if defined(__APPLE__)
     if (auto native = std::atomic_load(&native_)) return native->FramesInFlight();
-#endif
     return 0;
   }
   void RequestQualityRefresh() override {
-#if defined(__APPLE__)
     if (auto native = std::atomic_load(&native_)) native->RequestQualityRefresh();
-#endif
   }
   std::string GetEncoderName() const override {
     switch (backend_.load()) {
       case Backend::apple: return "VideoToolbox (H.265 4:4:4)";
-      case Backend::gpu: return "FFmpeg hardware (H.265 4:4:4)";
-      case Backend::software: return "x265 (H.265)";
+      case Backend::nvenc: return "NVENC (H.265 4:4:4)";
+      case Backend::amf: return "AMF (H.265 4:4:4)";
+      case Backend::qsv: return "QSV (H.265 4:4:4)";
+      case Backend::x265_444: return "x265 (H.265 4:4:4)";
+      case Backend::x265_420: return "x265 (H.265)";
       default: return "Desktop HEVC";
     }
   }
@@ -177,11 +178,17 @@ class DesktopHevcEncoder final : public MediaCodec {
   }
 
  private:
-  enum class Backend { none, apple, gpu, software };
+  enum class Backend { none, apple, nvenc, amf, qsv, x265_444, x265_420 };
+  using Callback = std::function<int(const EncodedFrame&)>;
+  struct Pending {
+    int64_t pts;
+    int64_t captured;
+    bool idr;
+    Callback callback;
+  };
   void Close() {
-#if defined(__APPLE__)
     std::atomic_store(&native_, std::shared_ptr<MediaCodec>{});
-#endif
+    pending_.clear();
     avcodec_free_context(&gpu_);
     av_frame_free(&input_);
     av_packet_free(&packet_);
@@ -212,10 +219,22 @@ class DesktopHevcEncoder final : public MediaCodec {
         return 0;
       }
 #else
-      for (const char* name : {"hevc_nvenc", "hevc_amf", "hevc_qsv"}) {
-        if (OpenGpu(name)) {
-          backend_.store(Backend::gpu);
-          LOG_INFO("Using {} HEVC RExt", name);
+#if defined(MINIRTC_HEVC_CUDA_INPUT)
+      if (try_cuda_) {
+        if (auto encoder = OpenCudaHevc444Encoder(clock_, config_)) {
+          std::atomic_store(&native_, std::move(encoder));
+          backend_.store(Backend::nvenc);
+          return 0;
+        }
+        try_cuda_ = false;
+      }
+#endif
+      constexpr std::pair<const char*, Backend> candidates[] = {
+          {"hevc_nvenc", Backend::nvenc}, {"hevc_amf", Backend::amf}, {"hevc_qsv", Backend::qsv}};
+      for (const auto& candidate : candidates) {
+        if (OpenGpu(candidate.first)) {
+          backend_.store(candidate.second);
+          LOG_INFO("Using {} HEVC RExt", candidate.first);
           return 0;
         }
         Close();
@@ -251,7 +270,7 @@ class DesktopHevcEncoder final : public MediaCodec {
     if (x265_param_apply_profile(&p, true_color ? "main444-8" : "main") < 0) return -1;
     sw_ = x265_encoder_open(&p);
     if (!sw_) return -1;
-    backend_.store(Backend::software);
+    backend_.store(true_color ? Backend::x265_444 : Backend::x265_420);
     return 0;
   }
   int Kbps() const { return (std::max)(1, config_.average_bitrate / 1000); }
@@ -298,33 +317,94 @@ class DesktopHevcEncoder final : public MediaCodec {
           av_opt_set(options, "rc", "cbr", 0) < 0 ||
           av_opt_set_int(options, "delay", 0, 0) < 0 ||
           av_opt_set_int(options, "zerolatency", 1, 0) < 0 ||
+          av_opt_set_int(options, "spatial-aq", 0, 0) < 0 ||
+          av_opt_set_int(options, "temporal-aq", 0, 0) < 0 ||
+          av_opt_set_int(options, "b_ref_mode", 0, 0) < 0 ||
           av_opt_set_int(options, "forced-idr", 1, 0) < 0) return false;
+      if (av_opt_find(options, "split_encode_mode", nullptr, 0, 0))
+        av_opt_set(options, "split_encode_mode", "auto", 0);
     }
     // Opening checks the actual driver and NV_ENC_CAPS_SUPPORT_YUV444_ENCODE.
     return avcodec_open2(gpu_, codec, nullptr) == 0 && gpu_->pix_fmt == AV_PIX_FMT_YUV444P;
   }
 
-  bool EncodeGpu(const MiniRtcNativeVideoFrame& source) {
+  // With no B frames the queue normally contains just the current input. A
+  // delayed output still belongs to its original timestamp, IDR and callback.
+  bool DrainGpu(int& result) {
+    while (!pending_.empty()) {
+      const int status = avcodec_receive_packet(gpu_, packet_);
+      if (status == AVERROR(EAGAIN)) return true;
+      if (status < 0 || packet_->size <= 0) return false;
+      const auto& input = pending_.front();
+      if (packet_->pts != AV_NOPTS_VALUE && packet_->pts != input.pts) return false;
+      key_ = (packet_->flags & AV_PKT_FLAG_KEY) != 0;
+      if (input.idr && !key_) return false;
+      if (key_) {
+        const auto sps = HevcAccessUnitChroma(packet_->data, static_cast<size_t>(packet_->size));
+        if (!sps || sps->chroma_format_idc != 3) return false;
+      }
+      output_.UpdateBuffer(packet_->data, static_cast<size_t>(packet_->size));
+      av_packet_unref(packet_);
+      result = Deliver(input.captured, input.callback);
+      pending_.erase(pending_.begin());
+    }
+    return true;
+  }
+
+  // nullopt indicates a codec failure. In particular neither EAGAIN nor a
+  // downstream callback error should disable hardware for this session.
+  std::optional<int> EncodeGpu(const MiniRtcNativeVideoFrame& source, int64_t captured,
+                               Callback& callback) {
     const auto& p = source.payload.cpu_i444;
     input_->width = gpu_->width;
     input_->height = gpu_->height;
     input_->format = gpu_->pix_fmt;
     input_->pts = sequence_++;
     input_->pict_type = force_idr_ ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    // Without AVBufferRefs send_frame copies all three 4K planes. Captured
+    // I444 has one contiguous owner. External planes can have distinct pitches.
     for (int i = 0; i < 3; ++i) {
       input_->data[i] = const_cast<uint8_t*>(p.planes[i]);
       input_->linesize[i] = p.strides[i];
     }
-    if (avcodec_send_frame(gpu_, input_) < 0 || avcodec_receive_packet(gpu_, packet_) < 0 ||
-        packet_->size <= 0) return false;
-    key_ = (packet_->flags & AV_PKT_FLAG_KEY) != 0;
-    if (force_idr_ && !key_) return false;
-    if (key_) {
-      const auto sps = HevcAccessUnitChroma(packet_->data, static_cast<size_t>(packet_->size));
-      if (!sps || sps->chroma_format_idc != 3) return false;
+    const size_t pixels = size_t(gpu_->height) * gpu_->width;
+    const bool packed = p.strides[0] == gpu_->width && p.strides[1] == gpu_->width &&
+                        p.strides[2] == gpu_->width && p.planes[1] == p.planes[0] + pixels &&
+                        p.planes[2] == p.planes[1] + pixels;
+    for (int i = 0; i < (packed ? 1 : 3); ++i) {
+      const size_t bytes = packed ? 3 * pixels : size_t(gpu_->height - 1) * p.strides[i] + gpu_->width;
+      auto owner = std::make_unique<NativeVideoFrameRef>(&source);
+      input_->buf[i] = av_buffer_create(input_->data[i], bytes,
+          [](void* opaque, uint8_t*) { delete static_cast<NativeVideoFrameRef*>(opaque); },
+          owner.get(), AV_BUFFER_FLAG_READONLY);
+      if (!input_->buf[i]) {
+        av_frame_unref(input_);
+        return -1;
+      }
+      owner.release();
     }
-    output_.UpdateBuffer(packet_->data, static_cast<size_t>(packet_->size));
-    return true;
+    int result = 0;
+    int status = avcodec_send_frame(gpu_, input_);
+    while (status == AVERROR(EAGAIN)) {
+      const size_t before = pending_.size();
+      if (!DrainGpu(result)) return std::nullopt;
+      if (pending_.size() == before) {
+        // Both ends refusing progress would violate libavcodec's contract.
+        // Drop this input rather than spinning on the capture queue.
+        av_frame_unref(input_);
+        return -1;
+      }
+      status = avcodec_send_frame(gpu_, input_);
+    }
+    if (status < 0) return std::nullopt;
+    pending_.push_back({input_->pts, captured, force_idr_, std::move(callback)});
+    av_frame_unref(input_);
+    force_idr_ = false;
+    if (!DrainGpu(result)) {
+      callback = std::move(pending_.back().callback);
+      return std::nullopt;
+    }
+    return result;
   }
 
   bool EncodeSoftware(const RawFrame& frame, const MiniRtcNativeVideoFrame* source) {
@@ -367,12 +447,11 @@ class DesktopHevcEncoder final : public MediaCodec {
     return true;
   }
 
-  int Deliver(const RawFrame& frame, const std::function<int(const EncodedFrame&)>& callback) {
-    force_idr_ = false;
+  int Deliver(int64_t captured, const Callback& callback) {
     output_.SetFrameType(key_ ? kVideoFrameKey : kVideoFrameDelta);
-    output_.SetEncodedWidth(frame.Width());
-    output_.SetEncodedHeight(frame.Height());
-    output_.SetCapturedTimestamp(frame.CapturedTimestamp());
+    output_.SetEncodedWidth(config_.init_width);
+    output_.SetEncodedHeight(config_.init_height);
+    output_.SetCapturedTimestamp(captured);
     output_.SetEncodedTimestamp(clock_->CurrentTimeUs());
     return callback(output_);
   }
@@ -390,9 +469,12 @@ class DesktopHevcEncoder final : public MediaCodec {
   AVCodecContext* gpu_ = nullptr;
   AVFrame* input_ = nullptr;
   AVPacket* packet_ = nullptr;
+  std::vector<Pending> pending_;
+  std::shared_ptr<MediaCodec> native_;
 #if defined(__APPLE__)
   I444FramePool converted_;
-  std::shared_ptr<MediaCodec> native_;
+#elif defined(MINIRTC_HEVC_CUDA_INPUT)
+  bool try_cuda_ = true;
 #endif
 };
 }  // namespace

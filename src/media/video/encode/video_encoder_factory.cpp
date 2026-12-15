@@ -133,13 +133,8 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
     std::shared_ptr<SystemClock> clock, const MediaCodecConfig& config,
     bool hardware_acceleration, VideoCodecType codec_type) {
 #if defined(MINIRTC_DESKTOP_HEVC)
-  if (codec_type == VideoCodecType::H265) {
-    // The native NV12 paths select HEVC Main. Only use them for a 4:2:0
-    // session. An HEVC offer may also meet a legacy 4:2:0-only answer.
-    if (hardware_acceleration && config.video_chroma_format == MiniRtcVideoChromaFormat::Yuv420) {
-      if (auto encoder = TryInitEncoder(CreateVideoEncoder(clock, true, codec_type), config))
-        return encoder;
-    }
+  if (codec_type == VideoCodecType::H265 &&
+      (!hardware_acceleration || config.video_chroma_format == MiniRtcVideoChromaFormat::Yuv444)) {
     return TryInitEncoder(CreateDesktopHevcEncoder(clock, hardware_acceleration), config);
   }
 #endif
@@ -167,6 +162,10 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
   if (encoder) {
     return encoder;
   }
+#if defined(MINIRTC_DESKTOP_HEVC)
+  if (codec_type == VideoCodecType::H265)
+    return TryInitEncoder(CreateDesktopHevcEncoder(clock, false), config);
+#endif
 
 #if defined(MINIRTC_IOS)
   // iOS has no software H.264 backend to fall back to.
@@ -193,6 +192,10 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateWindowsFallbackEncoder(
           std::make_unique<WmfVideoEncoder>(clock, codec_type), config)) {
     return encoder;
   }
+#if defined(MINIRTC_DESKTOP_HEVC)
+  if (codec_type == VideoCodecType::H265)
+    return TryInitEncoder(CreateDesktopHevcEncoder(clock, false), config);
+#endif
   if (codec_type != VideoCodecType::H264) return nullptr;
   return TryInitEncoder(std::make_unique<OpenH264Encoder>(clock), config);
 }

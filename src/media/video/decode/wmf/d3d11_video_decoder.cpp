@@ -26,7 +26,9 @@ namespace {
 using wmf::ComPtr;
 
 HRESULT CreateVideoDevice(const GUID& profile, ComPtr<ID3D11Device>& device,
-                          ComPtr<ID3D11DeviceContext>& context) {
+                          ComPtr<ID3D11DeviceContext>& context,
+                          DXGI_FORMAT format = DXGI_FORMAT_NV12,
+                          UINT width = 1920, UINT height = 1080) {
   ComPtr<IDXGIFactory1> factory;
   HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
   if (FAILED(hr)) return hr;
@@ -49,13 +51,13 @@ HRESULT CreateVideoDevice(const GUID& profile, ComPtr<ID3D11Device>& device,
     ComPtr<ID3D11VideoDevice> video;
     if (FAILED(candidate.As(&video))) continue;
     BOOL supported = FALSE;
-    hr = video->CheckVideoDecoderFormat(&profile, DXGI_FORMAT_NV12, &supported);
+    hr = video->CheckVideoDecoderFormat(&profile, format, &supported);
     if (FAILED(hr) || !supported) continue;
     D3D11_VIDEO_DECODER_DESC desc{};
     desc.Guid = profile;
-    desc.SampleWidth = 1920;
-    desc.SampleHeight = 1080;
-    desc.OutputFormat = DXGI_FORMAT_NV12;
+    desc.SampleWidth = width;
+    desc.SampleHeight = height;
+    desc.OutputFormat = format;
     UINT configs = 0;
     if (FAILED(video->GetVideoDecoderConfigCount(&desc, &configs)) || !configs)
       continue;
@@ -354,6 +356,22 @@ class D3D11BgraFrame {
 };
 }  // namespace
 
+HRESULT NativeD3D11HevcDecoder::Init444(int bit_depth, UINT width, UINT height) {
+  if ((bit_depth != 8 && bit_depth != 10) || !width || !height || width > 8192 ||
+      height > 8192 || EnvFlagDisabled("MINIRTC_D3D11_NATIVE_HEVC")) return E_NOINTERFACE;
+  // DXVA_ModeHEVC_VLD_Main_444 and DXVA_ModeHEVC_VLD_Main10_444 from dxva.h.
+  constexpr GUID main444 = {0x4008018f, 0xf537, 0x4b36, {0x98, 0xcf, 0x61, 0xaf, 0x8a, 0x2c, 0x1a, 0x33}};
+  constexpr GUID main10_444 = {0x0dabeffa, 0x4458, 0x4602, {0xbc, 0x03, 0x07, 0x95, 0x65, 0x9d, 0x61, 0x7c}};
+  Reset();
+  profile_ = bit_depth == 8 ? main444 : main10_444;
+  format_ = bit_depth == 8 ? DXGI_FORMAT_AYUV : DXGI_FORMAT_Y410;
+  HRESULT hr = CreateVideoDevice(profile_, device_, context_, format_, width, height);
+  if (SUCCEEDED(hr)) hr = device_.As(&video_device_);
+  if (SUCCEEDED(hr)) hr = context_.As(&video_context_);
+  if (FAILED(hr)) Reset();
+  return hr;
+}
+
 class D3D11VideoDecoder::Impl {
  public:
   Impl(std::shared_ptr<SystemClock> clock, bool native_output,
@@ -515,7 +533,7 @@ class D3D11VideoDecoder::Impl {
     if (FAILED(hr)) return hr;
     if (!MFGetAttributeUINT32(attributes.Get(), MF_SA_D3D11_AWARE, FALSE))
       return MF_E_UNSUPPORTED_D3D_TYPE;
-    attributes->SetUINT32(MF_LOW_LATENCY, TRUE);
+    // Same GUID as MF_LOW_LATENCY, also available in older Windows headers.
     attributes->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE);
     hr = decoder_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
                                   reinterpret_cast<ULONG_PTR>(manager_.Get()));

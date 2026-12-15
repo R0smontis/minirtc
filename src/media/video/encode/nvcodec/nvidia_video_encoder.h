@@ -43,6 +43,8 @@ class NvidiaVideoEncoder : public MediaCodec {
 
   bool SupportsNativeFrameInput(
       MiniRtcNativeVideoFrameType frame_type) const override {
+    if (buffer_format_ == NV_ENC_BUFFER_FORMAT_YUV444)
+      return encoder_ && frame_type == MiniRtcNativeVideoFrameCpuI444;
 #ifdef _WIN32
     if (frame_type == MiniRtcNativeVideoFrameD3D11Nv12) return directx_ != nullptr;
 #endif
@@ -76,13 +78,7 @@ class NvidiaVideoEncoder : public MediaCodec {
     return 0;
   }
 
-  std::string GetEncoderName() const override {
-#ifdef _WIN32
-    if (auto fallback = std::atomic_load(&fallback_)) return fallback->GetEncoderName();
-#endif
-    return codec_guid_ == NV_ENC_CODEC_HEVC_GUID ? "NVENC (H.265)"
-                                                 : "NVENC (H.264)";
-  }
+  std::string GetEncoderName() const override;
 
  private:
   int EncodeHardware(const RawFrame& frame,
