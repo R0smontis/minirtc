@@ -1,24 +1,381 @@
+--- a/agent/agent-priv.h
++++ b/agent/agent-priv.h
+@@ -160,6 +160,9 @@
+   NiceNominationMode nomination_mode; /* property: Nomination mode */
+   guint64 punch_next_id; /* handles never reused across stream restart */
+   guint relay_upgrade_timeout; /* negotiated MiniRTC extension, milliseconds */
++  guint relay_nomination_delay; /* direct preference from first check, ms */
++  gboolean relay_nomination_configured; /* zero explicitly requests immediate relay */
++  gboolean direct_only; /* reject relay candidates from either peer */
+   gboolean support_renomination;  /* property: support RENOMINATION STUN attribute */
+   guint idle_timeout;             /* property: conncheck timeout before stop */
+ 
+@@ -246,6 +249,9 @@
+ void agent_signal_ice_check_status (NiceAgent *agent, guint stream_id,
+     guint component_id, const gchar *status);
+ 
++void agent_refresh_stun_mappings (NiceAgent *agent, NiceStream *stream,
++    NiceComponent *component);
++
+ void agent_signal_stun_mapping (NiceAgent *agent, guint stream_id,
+     guint component_id, const NiceAddress *base, const NiceAddress *mapped,
+     const NiceAddress *server, guint sequence);
+--- a/agent/agent.c
++++ b/agent/agent.c
+@@ -133,6 +133,8 @@
+   PROP_ICE_TRICKLE,
+   PROP_SUPPORT_RENOMINATION,
+   PROP_RELAY_UPGRADE_TIMEOUT,
++  PROP_RELAY_NOMINATION_DELAY,
++  PROP_DIRECT_ONLY,
+   PROP_IDLE_TIMEOUT,
+   PROP_CONSENT_FRESHNESS,
+   PROP_CLOSE_FORCED,
+@@ -552,6 +554,14 @@
+       g_param_spec_uint ("relay-upgrade-timeout", "Relay upgrade timeout",
+           "Background direct-check window after selecting a relay, in ms",
+           0, 60000, 0, G_PARAM_READWRITE));
++  g_object_class_install_property (gobject_class, PROP_RELAY_NOMINATION_DELAY,
++      g_param_spec_uint ("relay-nomination-delay", "Relay nomination delay",
++          "Prefer a validated direct pair from the first ICE check, in ms",
++          0, 60000, 0, G_PARAM_READWRITE));
++  g_object_class_install_property (gobject_class, PROP_DIRECT_ONLY,
++      g_param_spec_boolean ("direct-only", "Direct only",
++          "Disallow relayed candidates on both sides of the pair",
++          FALSE, G_PARAM_READWRITE));
+ 
+   /**
+    * NiceAgent:idle-timeout
+@@ -1535,6 +1545,14 @@
+ 
+     case PROP_RELAY_UPGRADE_TIMEOUT:
+       g_value_set_uint (value, agent->relay_upgrade_timeout);
++      break;
++
++    case PROP_RELAY_NOMINATION_DELAY:
++      g_value_set_uint (value, agent->relay_nomination_delay);
++      break;
++
++    case PROP_DIRECT_ONLY:
++      g_value_set_boolean (value, agent->direct_only);
+       break;
+ 
+     case PROP_SUPPORT_RENOMINATION:
+@@ -1799,6 +1817,15 @@
+ 
+     case PROP_RELAY_UPGRADE_TIMEOUT:
+       agent->relay_upgrade_timeout = g_value_get_uint (value);
++      break;
++
++    case PROP_RELAY_NOMINATION_DELAY:
++      agent->relay_nomination_delay = g_value_get_uint (value);
++      agent->relay_nomination_configured = TRUE;
++      break;
++
++    case PROP_DIRECT_ONLY:
++      agent->direct_only = g_value_get_boolean (value);
+       break;
+ 
+     case PROP_SUPPORT_RENOMINATION:
+@@ -2878,7 +2905,7 @@
+ static void
+ priv_add_new_candidate_discovery_stun (NiceAgent *agent,
+     NiceSocket *nicesock, NiceAddress server,
+-    NiceStream *stream, guint component_id)
++    NiceStream *stream, guint component_id, gint64 refresh_deadline)
+ {
+   CandidateDiscovery *cdisco;
+ 
+@@ -2894,6 +2921,7 @@
+   cdisco = g_slice_new0 (CandidateDiscovery);
+ 
+   cdisco->type = NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE;
++  cdisco->refresh_deadline = refresh_deadline;
+   cdisco->nicesock = nicesock;
+   cdisco->server = server;
+   cdisco->stream_id = stream->id;
+@@ -2912,6 +2940,30 @@
+   ++agent->discovery_unsched_items;
+ }
+ 
++/* Reuse the resolved discovery endpoints and original UDP sockets. Never
++ * re-gather, signal new candidates after EOC, or disturb the selected relay. */
++void
++agent_refresh_stun_mappings (NiceAgent *agent, NiceStream *stream,
++    NiceComponent *component)
++{
++  GSList *item;
++  guint i;
++  for (item = component->local_candidates; item; item = item->next) {
++    NiceCandidateImpl *host = item->data;
++    if (host->c.type != NICE_CANDIDATE_TYPE_HOST || host->punch_internal ||
++        host->c.transport != NICE_CANDIDATE_TRANSPORT_UDP || !host->sockptr ||
++        nice_address_ip_version (&host->c.addr) != 4 ||
++        nice_address_is_linklocal (&host->c.addr))
++      continue;
++    for (i = 0; i < component->n_stun_endpoints; i++)
++      priv_add_new_candidate_discovery_stun (agent, host->sockptr,
++          component->stun_endpoints[i], stream, component->id,
++          component->relay_upgrade_deadline);
++  }
++  if (agent->discovery_unsched_items)
++    discovery_schedule (agent);
++}
++
+ struct StunResolverData {
+   GWeakRef agent_ref;
+   guint stream_id;
+@@ -3016,11 +3068,19 @@
+             nice_address_ip_version (&stun_server))
+           continue;
+ 
++        /* UDP punch uses IPv4 only. Keep the same bounded DNS fan-out as
++         * initial discovery, independent of how many local sockets exist. */
++        if (nice_address_ip_version (&stun_server) == 4) {
++          guint n;
++          for (n = 0; n < component->n_stun_endpoints; n++)
++            if (nice_address_equal (&component->stun_endpoints[n], &stun_server))
++              break;
++          if (n == component->n_stun_endpoints &&
++              n < G_N_ELEMENTS (component->stun_endpoints))
++            component->stun_endpoints[component->n_stun_endpoints++] = stun_server;
++        }
+         priv_add_new_candidate_discovery_stun (agent,
+-            host_candidate->sockptr,
+-            stun_server,
+-            stream,
+-            cid);
++            host_candidate->sockptr, stun_server, stream, cid, 0);
+       }
+     }
+   }
+@@ -4697,6 +4757,9 @@
+   for (i = candidates; i && added >= 0; i = i->next) {
+     NiceCandidate *d = (NiceCandidate*) i->data;
+ 
++    if (agent->direct_only && d->type == NICE_CANDIDATE_TYPE_RELAYED)
++      continue;
++
+     if (agent->direct_peer_ip &&
+         (d->type != NICE_CANDIDATE_TYPE_HOST ||
+          d->transport != NICE_CANDIDATE_TRANSPORT_UDP || component->id != 1 ||
+--- a/agent/component.h
++++ b/agent/component.h
+@@ -174,6 +174,9 @@
+   GQueue incoming_checks;     /* list of IncomingCheck objs */
+   GList *turn_servers;             /* List of TurnServer objs */
+   GSList *punch_endpoints; /* owned registry, sockets owned by sources */
++  NiceAddress stun_endpoints[8 * 4]; /* configured URLs x DNS alternatives */
++  guint n_stun_endpoints;
++  gint64 relay_nomination_deadline;
+   gint64 relay_upgrade_deadline; /* zero until first relay selection */
+   gint64 relay_upgrade_next_retry;
+   gint64 ready_wait_started;
+--- a/agent/component.c
++++ b/agent/component.c
+@@ -525,6 +525,7 @@
+ 
+   /* Reset the priority to 0 to make sure we get a new pair */
+   cmp->selected_pair.priority = 0;
++  cmp->relay_nomination_deadline = 0;
+   cmp->relay_upgrade_deadline = 0;
+   cmp->relay_upgrade_next_retry = 0;
+   cmp->ready_wait_started = 0;
+--- a/agent/discovery.h
++++ b/agent/discovery.h
+@@ -51,6 +51,7 @@
+   NiceSocket *nicesock;  /* XXX: should be taken from local cand: existing socket to use */
+   NiceAddress server;       /* STUN/TURN server address */
+   guint probe_sequence; /* first-send order, independent of response order */
++  gint64 refresh_deadline; /* nonzero only for background mapping samples */
+   gint64 next_tick;       /* next tick timestamp */
+   gboolean pending;         /* is discovery in progress? */
+   gboolean done;            /* is discovery complete? */
+--- a/agent/discovery.c
++++ b/agent/discovery.c
+@@ -1282,6 +1282,19 @@
+   for (i = agent->discovery_list; i ; i = i->next) {
+     cand = i->data;
+ 
++    if (cand->refresh_deadline) {
++      NiceComponent *component;
++      if (cand->refresh_deadline <= g_get_monotonic_time () ||
++          !agent_find_component (agent, cand->stream_id, cand->component_id,
++              NULL, &component) || component->state != NICE_COMPONENT_STATE_READY ||
++          component->relay_upgrade_deadline != cand->refresh_deadline) {
++        if (!cand->pending && agent->discovery_unsched_items)
++          --agent->discovery_unsched_items;
++        cand->pending = cand->done = TRUE;
++        continue;
++      }
++    }
++
+     if (cand->pending != TRUE) {
+       cand->pending = TRUE;
+ 
+--- a/agent/punch.h
++++ b/agent/punch.h
+@@ -13,6 +13,10 @@
+ guint64 nice_agent_punch_open_v1 (NiceAgent *, guint, guint, guint64 generation,
+     const NiceAddress *base, gboolean extra, NiceAddress *bound);
+ gint64 nice_agent_punch_get_deadline (NiceAgent *, guint, guint);
++/* Re-arm one expired window on the same consenting READY relay. Call only
++ * after bilateral negotiation, from the owning main context. */
++gboolean nice_agent_renew_relay_upgrade (NiceAgent *, guint, guint,
++    guint window_ms, gboolean refresh_mappings);
+ gint nice_agent_punch_send (NiceAgent *, guint, guint, guint64 generation,
+     guint64 handle, const NiceAddress *to, const guint8 *, gsize);
+ gboolean nice_agent_punch_promote (NiceAgent *, guint, guint, guint64 generation,
 --- a/agent/conncheck.c
 +++ b/agent/conncheck.c
-@@ -805,6 +805,17 @@
+@@ -56,6 +56,7 @@
+ #include "agent.h"
+ #include "agent-priv.h"
+ #include "conncheck.h"
++#include "punch.h"
+ #include "punch-priv.h"
+ #include "discovery.h"
+ #include "socket-priv.h"
+@@ -606,6 +607,8 @@
+ 
+   component = nice_stream_find_component_by_id (stream, p->component_id);
+   SET_PAIR_STATE (agent, p, NICE_CHECK_FAILED);
++  p->valid = FALSE;
++  p->use_candidate_on_next_check = FALSE;
+   priv_free_all_stun_transactions (p, component);
+ 
+   /* Ensure related succeeded-discovered pairs change to state failed
+@@ -620,6 +623,7 @@
+     nice_debug ("Agent %p : related discovered pair %p of pair %p "
+         "will fail too.", agent, p->discovered_pair, p);
+     SET_PAIR_STATE (agent, p->discovered_pair, NICE_CHECK_FAILED);
++    p->discovered_pair->valid = FALSE;
+   }
+ }
+ 
+@@ -800,12 +804,24 @@
+ priv_relay_upgrade_active (NiceAgent *agent, NiceComponent *component)
+ {
+   return agent->relay_upgrade_timeout > 0 && !agent->force_relay &&
++      component->state != NICE_COMPONENT_STATE_FAILED &&
++      component->state != NICE_COMPONENT_STATE_DISCONNECTED &&
++      component->have_local_consent && component->selected_pair.remote_consent.have &&
+       agent->nomination_mode == NICE_NOMINATION_MODE_REGULAR &&
+       priv_selected_pair_is_relay (component) &&
        component->relay_upgrade_deadline > g_get_monotonic_time ();
  }
  
 +/* A late trickle or triggered check is background work, including before
 + * the first punch socket opens. The punch backend requires READY. */
-+static gboolean
+ static gboolean
 +priv_relay_upgrade_keeps_ready (NiceAgent *agent, NiceComponent *component)
 +{
-+  return component->state == NICE_COMPONENT_STATE_READY &&
-+      !agent->reliable && component->have_local_consent &&
-+      component->selected_pair.remote_consent.have &&
++  return component->state == NICE_COMPONENT_STATE_READY && !agent->reliable &&
 +      priv_relay_upgrade_active (agent, component);
 +}
 +
- static gboolean
++static gboolean
  priv_is_direct_upgrade (NiceComponent *component, CandidateCheckPair *pair)
  {
-@@ -1206,6 +1217,17 @@
+   return pair->component_id == component->id &&
+@@ -849,6 +865,37 @@
+   g_string_free (text, TRUE);
+ }
+ 
++gboolean
++nice_agent_renew_relay_upgrade (NiceAgent *agent, guint sid, guint cid,
++    guint window_ms, gboolean refresh_mappings)
++{
++  NiceStream *stream;
++  NiceComponent *component;
++  gboolean renewed = FALSE;
++  gint64 now = g_get_monotonic_time ();
++  g_return_val_if_fail (g_main_context_is_owner (agent->main_context), FALSE);
++  agent_lock (agent);
++  if (window_ms && window_ms <= agent->relay_upgrade_timeout &&
++      !agent->force_relay && !agent->direct_only && !agent->reliable &&
++      agent->support_renomination &&
++      agent->nomination_mode == NICE_NOMINATION_MODE_REGULAR &&
++      agent_find_component (agent, sid, cid, &stream, &component) &&
++      component->state == NICE_COMPONENT_STATE_READY &&
++      component->have_local_consent && component->selected_pair.remote_consent.have &&
++      priv_selected_pair_is_relay (component) &&
++      component->relay_upgrade_deadline > 0 &&
++      component->relay_upgrade_deadline <= now) {
++    component->relay_upgrade_deadline = now + (gint64) window_ms * 1000;
++    component->relay_upgrade_next_retry = now;
++    priv_schedule_next (agent);
++    if (refresh_mappings)
++      agent_refresh_stun_mappings (agent, stream, component);
++    renewed = TRUE;
++  }
++  agent_unlock_and_emit (agent);
++  return renewed;
++}
++
+ static gboolean
+ priv_conn_check_tick_relay_upgrade (NiceAgent *agent, NiceStream *stream)
+ {
+@@ -1031,6 +1078,7 @@
+           guint p_inprogress = 0;
+           guint p_host_host_valid = 0;
+           guint p_direct_udp_valid = 0;
++          gboolean have_direct = FALSE;
+ 
+           /* we compute some component-wide counter values */
+           for (j = stream->conncheck_list; j ; j = j->next) {
+@@ -1047,8 +1095,12 @@
+                 p_waiting++;
+               else if (p->state == NICE_CHECK_IN_PROGRESS)
+                 p_inprogress++;
+-              if (p->valid)
++              if (p->valid) {
+                 p_valid++;
++                if (p->local->type != NICE_CANDIDATE_TYPE_RELAYED &&
++                    p->remote->type != NICE_CANDIDATE_TYPE_RELAYED)
++                  have_direct = TRUE;
++              }
+               if (p->valid &&
+                   p->local->type == NICE_CANDIDATE_TYPE_HOST &&
+                   p->remote->type == NICE_CANDIDATE_TYPE_HOST)
+@@ -1103,6 +1155,13 @@
+                 !p->nominated &&
+                 !p->use_candidate_on_next_check &&
+                 p->valid) {
++              /* A peer may supply a relay priority above a direct pair.
++               * Prefer the best validated direct pair even in that case. */
++              if (first_nomination && agent->relay_nomination_delay &&
++                  !agent->force_relay && have_direct &&
++                  (p->local->type == NICE_CANDIDATE_TYPE_RELAYED ||
++                   p->remote->type == NICE_CANDIDATE_TYPE_RELAYED))
++                continue;
+               /* According a ICE spec, sect 8.1.1.1.  "Regular
+                * Nomination", we enqueue the check that produced this
+                * valid pair. When this pair has been discovered, we want
+@@ -1196,9 +1255,21 @@
+            * component. We think it's still a better choice than marking
+            * this component 'failed'.
+            */
++          /* This guard precedes every other stopping criterion, including
++           * multiple successful relays or an otherwise exhausted checklist.
++           * Keep Ta running even when the only outstanding work is the delay. */
++          if (first_nomination && agent->relay_nomination_delay &&
++              !agent->force_relay && !have_direct &&
++              g_get_monotonic_time () < component->relay_nomination_deadline) {
++            keep_timer_going = TRUE;
++            continue;
++          }
+           stopping_criterion = FALSE;
+-          if (first_nomination && p_host_host_valid > 0) {
++          if (first_nomination && (agent->relay_nomination_configured ||
++                  agent->force_relay)) {
+             stopping_criterion = TRUE;
++          } else if (first_nomination && p_host_host_valid > 0) {
++            stopping_criterion = TRUE;
+             nice_debug ("Agent %p : stopping criterion: "
+                 "valid host-host pair", agent);
+           } else if (first_nomination && !agent->reliable &&
+@@ -1206,6 +1277,14 @@
              stopping_criterion = TRUE;
              nice_debug ("Agent %p : stopping criterion: "
                  "valid direct UDP pair", agent);
@@ -26,17 +383,34 @@
 +              !agent->force_relay && agent->relay_upgrade_timeout > 0 &&
 +              (this_component_pair->local->type == NICE_CANDIDATE_TYPE_RELAYED ||
 +               this_component_pair->remote->type == NICE_CANDIDATE_TYPE_RELAYED)) {
-+            /* Both peers negotiated background checks. Nominate the best
-+             * validated pair now, even if this relay is the only success.
-+             * Waiting for a second valid pair can otherwise cost a full
-+             * retransmission cycle before the upgrade window even starts. */
++            /* No direct-preference window configured. */
 +            stopping_criterion = TRUE;
 +            nice_debug ("Agent %p : stopping criterion: "
 +                "valid relay with background upgrades", agent);
            } else if (first_nomination &&
                p_valid >= NICE_MIN_NUMBER_OF_VALID_PAIRS) {
              stopping_criterion = TRUE;
-@@ -2729,8 +2751,7 @@
+@@ -2229,6 +2308,8 @@
+       component->relay_upgrade_deadline = g_get_monotonic_time () +
+           (gint64) agent->relay_upgrade_timeout * 1000;
+       component->relay_upgrade_next_retry = g_get_monotonic_time ();
++    } else if (!priv_selected_pair_is_relay (component)) {
++      component->relay_upgrade_deadline = 0;
+     }
+ 
+     priv_conn_keepalive_tick_unlocked (agent);
+@@ -2469,7 +2550,9 @@
+         component->have_local_consent &&
+         component->selected_pair.remote_consent.have;
+     const gboolean relay_ready = usable_selected &&
+-        priv_relay_upgrade_active (agent, component);
++        priv_selected_pair_is_relay (component) &&
++        (agent->relay_nomination_configured || agent->force_relay ||
++         priv_relay_upgrade_active (agent, component));
+     /* A validated, nominated direct datagram pair (e.g. srflx<->srflx) is
+      * already usable for media while unreachable higher-priority host checks
+      * finish timing out under existing pacing/timers. */
+@@ -2729,8 +2812,7 @@
  
    pair = priv_add_new_check_pair (agent, stream_id, component,
        (NiceCandidateImpl *) local, (NiceCandidateImpl *) remote, initial_state);
@@ -46,9 +420,14 @@
      if (component->state == NICE_COMPONENT_STATE_CONNECTED ||
          component->state == NICE_COMPONENT_STATE_READY) {
        agent_signal_component_state_change (agent,
-@@ -2763,6 +2784,21 @@
+@@ -2762,7 +2844,26 @@
+ 
    g_assert (local != NULL);
    g_assert (remote != NULL);
++
++  if (agent->direct_only && (local->type == NICE_CANDIDATE_TYPE_RELAYED ||
++          remote->type == NICE_CANDIDATE_TYPE_RELAYED))
++    return FALSE;
  
 +  /* When a host has both ULA and global addresses, keep both sets of
 +   * candidates but never cross their source/destination scopes. Pinned
@@ -68,7 +447,19 @@
    /* note: do not create pairs where the local candidate is a srv-reflexive
     * or peer-reflexive (ICE 6.1.2.4. "Pruning the pairs" RFC 8445)
     */
-@@ -3449,7 +3485,8 @@
+@@ -3242,6 +3343,11 @@
+     g_free (free_password);
+     return -1;
+   }
++
++  if (agent->relay_nomination_delay && !agent->force_relay &&
++      !component->relay_nomination_deadline)
++    component->relay_nomination_deadline = g_get_monotonic_time () +
++        (gint64) agent->relay_nomination_delay * 1000;
+ 
+   stun = priv_add_stun_transaction (pair);
+ 
+@@ -3449,7 +3555,8 @@
           * use the parent succeeded pair instead */
  
          if (p->succeeded_pair != NULL) {
@@ -78,7 +469,7 @@
            p = p->succeeded_pair;
          }
  
-@@ -3496,7 +3533,8 @@
+@@ -3496,7 +3603,8 @@
                   * than the nominated pair requires to pursue the
                   * conncheck
                   */
@@ -88,7 +479,7 @@
                    agent_signal_component_state_change (agent, stream->id,
                        component->id, NICE_COMPONENT_STATE_CONNECTED);
              }
-@@ -3799,19 +3837,11 @@
+@@ -3798,19 +3906,11 @@
    }
  
    if (new_pair) {
@@ -113,3 +504,51 @@
        SET_PAIR_STATE (agent, new_pair, NICE_CHECK_DISCOVERED);
  
      SET_PAIR_STATE (agent, p, NICE_CHECK_SUCCEEDED);
+@@ -4151,17 +4251,12 @@
+             nice_address_set_from_sockaddr (&niceaddr, &sockaddr.addr);
+             agent_signal_stun_mapping (agent, d->stream_id, d->component_id,
+                 &d->nicesock->addr, &niceaddr, server_address, d->probe_sequence);
+-            discovery_add_server_reflexive_candidate (
+-                agent,
+-                d->stream_id,
+-                d->component_id,
+-                &niceaddr,
+-                NICE_CANDIDATE_TRANSPORT_UDP,
+-                d->nicesock,
+-                server_address,
+-                FALSE);
++            if (!d->refresh_deadline)
++              discovery_add_server_reflexive_candidate (agent, d->stream_id,
++                  d->component_id, &niceaddr, NICE_CANDIDATE_TRANSPORT_UDP,
++                  d->nicesock, server_address, FALSE);
+ 
+-            if (agent->use_ice_tcp)
++            if (!d->refresh_deadline && agent->use_ice_tcp)
+               discovery_discover_tcp_server_reflexive_candidates (
+                   agent,
+                   d->stream_id,
+@@ -5162,6 +5257,14 @@
+   agent->media_after_tick = TRUE;
+ 
+   if (stun_message_get_class (&req) == STUN_REQUEST) {
++    /* A legacy peer's TURN check may race its (filtered) trickle candidate.
++     * libnice sends the relay priority on these checks, unlike the higher
++     * peer-reflexive priority sent from a host socket. Do not relearn such
++     * a relay as a peer-reflexive direct path. */
++    if (agent->direct_only && !remote_candidate &&
++        (stun_usage_ice_conncheck_priority (&req) >> 24) <=
++            NICE_CANDIDATE_TYPE_PREF_RELAYED_UDP)
++      return TRUE;
+     if (   agent->compatibility == NICE_COMPATIBILITY_MSN
+         || agent->compatibility == NICE_COMPATIBILITY_OC2007) {
+       if (local_candidate && remote_candidate2) {
+--- a/nice/libnice.sym
++++ b/nice/libnice.sym
+@@ -175,6 +175,7 @@
+ stun_usage_turn_process
+ stun_usage_turn_refresh_process
+ nice_agent_punch_get_deadline
++nice_agent_renew_relay_upgrade
+ nice_agent_punch_send
+ nice_agent_punch_promote
+ nice_agent_punch_stop

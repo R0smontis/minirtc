@@ -219,8 +219,10 @@ void DataChannelConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
           transmission_id, remote_user_id);
       if (!dc_transport_) break;
 
-      ::rtc::Description remote_sdp(msg.remote_sdp,
-                                    ::rtc::Description::Type::Offer);
+      ::rtc::Description remote_sdp(
+          info_.turn_mode == MiniRtcTurnDisabled
+              ? StripRelayIceCandidates(msg.remote_sdp) : msg.remote_sdp,
+          ::rtc::Description::Type::Offer);
       // LOG_INFO("Set remote description: {}", msg.remote_sdp.c_str());
 
       auto& pc = dc_transport_->GetPeerConnection();
@@ -269,7 +271,10 @@ void DataChannelConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       if (!msg.transmission_id.empty() &&
           msg.transmission_id != active_transmission_id_) break;
       std::string remote_user_id = msg.remote_user_id;
-      ::rtc::Description remote_sdp(msg.remote_sdp, "answer");
+      ::rtc::Description remote_sdp(
+          info_.turn_mode == MiniRtcTurnDisabled
+              ? StripRelayIceCandidates(msg.remote_sdp) : msg.remote_sdp,
+          "answer");
 
       auto& pc = dc_transport_->GetPeerConnection();
       if (pc) {
@@ -309,6 +314,7 @@ void DataChannelConnection::ApplyRemoteIceCandidate(const IceWorkMsg& msg) {
   // libdatachannel 0.24 has no incremental remote-gathering completion API.
   // Never pass an end marker to Candidate(), which throws for non-candidates.
   if (signal->complete()) return;
+  if (info_.turn_mode == MiniRtcTurnDisabled && IsRelayIceCandidate(signal->sdp)) return;
   if (!active_transmission_id_.empty() && !msg.transmission_id.empty() &&
       msg.transmission_id != active_transmission_id_) return;
   auto pc = dc_transport_ ? dc_transport_->GetPeerConnection() : nullptr;
@@ -632,6 +638,7 @@ DataChannelConnection::CreateDataChannelConnection(
                     {"user_id", info_.user_id},
                     {"remote_user_id", remote_user_id},
                     {"sdp", offer.c_str()}};
+    if (info_.turn_mode == MiniRtcTurnDisabled) message["direct_only"] = true;
 
     if (auto ws = wws.lock()) {
       ws->Send(message.dump());

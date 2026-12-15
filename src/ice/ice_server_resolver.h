@@ -3,29 +3,23 @@
 
 #include <gio/gio.h>
 
+#include <chrono>
+#include <future>
 #include <map>
+#include <mutex>
 
 #include "ice_server_config.h"
 #include "log.h"
 
 namespace minirtc {
 
-// Resolve once per hostname and bound DNS fan-out before registering relays.
-inline std::vector<std::string> ResolveTurnServerAddresses(
-    const std::string& server) {
-  constexpr size_t kMaxAddresses = 4;
-  std::vector<std::string> addresses;
+namespace turn_dns {
+using Addresses = std::vector<std::string>;
+using Lookup = std::shared_future<Addresses>;
+inline constexpr size_t kMaxAddresses = 4;
 
-  if (server.empty()) {
-    return addresses;
-  }
-
-  GInetAddress* literal = g_inet_address_new_from_string(server.c_str());
-  if (literal != nullptr) {
-    addresses.push_back(server);
-    g_object_unref(literal);
-    return addresses;
-  }
+inline Addresses Resolve(const std::string& server) {
+  Addresses addresses;
 
   GResolver* resolver = g_resolver_get_default();
   GError* error = nullptr;
@@ -60,31 +54,78 @@ inline std::vector<std::string> ResolveTurnServerAddresses(
   return addresses;
 }
 
+// Only IPs are shared across sessions. Credentials and their expiration always
+// come from the current signaling snapshot. Never wait for DNS under the lock.
+inline Lookup Start(const std::string& host) {
+  using Clock = std::chrono::steady_clock;
+  struct Entry {
+    Lookup lookup;
+    Clock::time_point expires;
+  };
+  static std::mutex mutex;
+  static std::map<std::string, Entry> cache;
+  std::lock_guard lock(mutex);
+  const auto now = Clock::now();
+  auto hit = cache.find(host);
+  if (hit != cache.end()) {
+    const auto& lookup = hit->second.lookup;
+    if (lookup.wait_for(std::chrono::seconds(0)) != std::future_status::ready ||
+        (now < hit->second.expires && !lookup.get().empty()))
+      return lookup;
+    cache.erase(hit);
+  }
+  // Evict completed entries only: dropping the last reference to a running
+  // std::async task could block unrelated ICE sessions.
+  constexpr size_t kMaxHosts = 64;
+  if (cache.size() >= kMaxHosts) {
+    auto oldest = cache.end();
+    for (auto it = cache.begin(); it != cache.end(); ++it) {
+      if ((oldest == cache.end() || it->second.expires < oldest->second.expires) &&
+          it->second.lookup.wait_for(std::chrono::seconds(0)) ==
+              std::future_status::ready)
+        oldest = it;
+    }
+    if (oldest != cache.end()) cache.erase(oldest);
+  }
+  auto lookup = std::async(std::launch::async, Resolve, host).share();
+  if (cache.size() < kMaxHosts)
+    cache.emplace(host, Entry{lookup, now + std::chrono::minutes(5)});
+  return lookup;
+}
+}  // namespace turn_dns
+
 inline std::vector<IceServerEndpoint> ResolveTurnServerEndpoints(
     const IceServerConfiguration& config, MiniRtcTurnMode mode) {
-  std::map<std::string, std::vector<std::string>> hosts;
-  std::vector<const IceServerEndpoint*> endpoints;
+  if (!config.Fresh()) return {};
+  std::map<std::string, turn_dns::Lookup> hosts;
   for (const auto& server : config.servers) {
-    if (!config.Fresh()) return {};
-    if (!IceTurnTransportAllowed(server, mode)) continue;
+    if (!IceTurnTransportAllowed(server, mode) || server.host.empty() ||
+        g_hostname_is_ip_address(server.host.c_str()))
+      continue;
     auto [host, inserted] = hosts.try_emplace(server.host);
-    if (inserted) host->second = ResolveTurnServerAddresses(server.host);
-    endpoints.push_back(&server);
+    if (inserted) host->second = turn_dns::Start(server.host);
   }
+  for (const auto& host : hosts) host.second.wait();
   if (!config.Fresh()) return {};
   std::vector<IceServerEndpoint> result;
   // Give every configured URL its first address before adding DNS alternatives.
   // UDP and TCP each occupy one of libnice's eight TURN slots.
-  for (size_t address = 0; address < 4 && result.size() < kMaxTurnEndpoints;
-       ++address) {
-    for (const auto* endpoint : endpoints) {
-      const auto& addresses = hosts.at(endpoint->host);
-      if (address >= addresses.size()) continue;
-      auto server = *endpoint;
-      server.host = addresses[address];
-      result.push_back(std::move(server));
+  for (size_t address = 0; address < turn_dns::kMaxAddresses &&
+                           result.size() < kMaxTurnEndpoints; ++address) {
+    for (const auto& endpoint : config.servers) {
+      if (!IceTurnTransportAllowed(endpoint, mode) || endpoint.host.empty()) continue;
+      const auto host = hosts.find(endpoint.host);
+      if (host == hosts.end()) {
+        if (address == 0) result.push_back(endpoint);
+      } else {
+        const auto& addresses = host->second.get();
+        if (address >= addresses.size()) continue;
+        result.push_back(endpoint);
+        result.back().host = addresses[address];
+      }
       if (result.size() == kMaxTurnEndpoints) break;
     }
+    if (hosts.empty()) break;
   }
   return result;
 }

@@ -13,6 +13,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "punch_config.h"
@@ -20,6 +21,11 @@
 namespace minirtc {
 
 inline constexpr char kRelayUpgradeAttribute[] = "a=x-minirtc-relay-upgrade:1";
+inline constexpr char kRelayRenewalAttribute[] = "a=x-minirtc-relay-renewal:1";
+inline constexpr char kForcedRelayAttribute[] = "a=x-minirtc-force-relay:1";
+inline constexpr uint32_t kDirectPreferenceMs = 3000;
+inline constexpr int64_t kRelayRenewalBackoffMs = 20000;
+inline constexpr int64_t kRelayRenewalWindowMs = 20000;
 inline constexpr char kP2pEnhancementAttribute[] =
     "a=x-minirtc-p2p-enhancement:1";
 // Advertise rfc5764 support; legacy or an absent attribute uses the old layout.
@@ -125,13 +131,22 @@ inline bool SupportsUdpPunchExtendedWindow(const std::string& sdp) {
                                    kUdpPunchExtendedWindowAttribute);
 }
 
+inline bool SupportsRelayRenewal(const std::string& sdp) {
+  return SupportsUniqueIceAttribute(sdp, "a=x-minirtc-relay-renewal:",
+                                    kRelayRenewalAttribute);
+}
+
 struct RelayUpgradeLimits {
   uint32_t window_ms = 0;
   uint32_t attempts = 1;
+  bool renewable = false;
 };
 inline RelayUpgradeLimits NegotiateRelayUpgrade(bool upgrade, bool punch,
                                                const std::string& remote_sdp) {
   if (!upgrade) return {};
+  if (SupportsRelayRenewal(remote_sdp) &&
+      (!punch || SupportsUdpPunchExtendedWindow(remote_sdp)))
+    return {kPunchRelayUpgradeWindowMs, punch ? kPunchRetryAttempts : 1u, true};
   if (!punch || !SupportsUdpPunchRetry(remote_sdp))
     return {kLegacyPunchRelayUpgradeWindowMs, 1};
   if (SupportsUdpPunchExtendedWindow(remote_sdp))
@@ -141,7 +156,9 @@ inline RelayUpgradeLimits NegotiateRelayUpgrade(bool upgrade, bool punch,
 
 inline std::string PreserveUdpPunchCapability(const std::string& full,
                                               const std::string& extracted) {
-  if (full.find("a=x-minirtc-udp-punch:") == std::string::npos &&
+  if (full.find("a=x-minirtc-relay-renewal:") == std::string::npos &&
+      extracted.find("a=x-minirtc-relay-renewal:") == std::string::npos &&
+      full.find("a=x-minirtc-udp-punch:") == std::string::npos &&
       extracted.find("a=x-minirtc-udp-punch:") == std::string::npos &&
       full.find("a=x-minirtc-udp-punch-retry:") == std::string::npos &&
       extracted.find("a=x-minirtc-udp-punch-retry:") == std::string::npos &&
@@ -152,11 +169,13 @@ inline std::string PreserveUdpPunchCapability(const std::string& full,
   std::string line, result;
   while (std::getline(lines, line)) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    if (line.rfind("a=x-minirtc-udp-punch:", 0) != 0 &&
+    if (line.rfind("a=x-minirtc-relay-renewal:", 0) != 0 &&
+        line.rfind("a=x-minirtc-udp-punch:", 0) != 0 &&
         line.rfind("a=x-minirtc-udp-punch-retry:", 0) != 0 &&
         line.rfind("a=x-minirtc-udp-punch-window:", 0) != 0)
       result += line + "\n";
   }
+  if (SupportsRelayRenewal(full)) result += std::string(kRelayRenewalAttribute) + "\n";
   if (SupportsUdpPunch(full)) result += std::string(kUdpPunchAttribute) + "\n";
   if (SupportsUdpPunchRetry(full))
     result += std::string(kUdpPunchRetryAttribute) + "\n";
@@ -191,28 +210,77 @@ inline std::string TrimIceWhitespace(const std::string& value) {
   return value.substr(start, end - start + 1);
 }
 
-inline std::string GetIceUsername(const std::string& sdp) {
-  const std::string prefix = "a=ice-ufrag:";
-  std::istringstream lines(sdp);
-  std::string line;
-  while (std::getline(lines, line)) {
-    if (line.compare(0, prefix.size(), prefix) == 0) {
-      return TrimIceWhitespace(line.substr(prefix.size()));
+inline std::string GetIceUsername(std::string_view sdp) {
+  // MiniRTC bundles every section on one stream. Never queue against one
+  // generation and let a later attribute install a different one in libnice.
+  constexpr std::string_view prefix = "a=ice-ufrag:";
+  std::string_view username;
+  while (!sdp.empty()) {
+    const size_t nl = sdp.find('\n');
+    auto line = sdp.substr(0, nl);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    if (line.substr(0, prefix.size()) == prefix) {
+      line.remove_prefix(prefix.size());
+      if (line.empty() || line.size() > 256 || line.find('\0') != std::string_view::npos ||
+          line.find_first_of(" \t\r") != std::string_view::npos ||
+          (!username.empty() && username != line)) return {};
+      username = line;
     }
+    if (nl == std::string_view::npos) break;
+    sdp.remove_prefix(nl + 1);
   }
-  return {};
+  return std::string(username);
+}
+
+// Scan every type attribute. libnice accepts extension pairs after the type,
+// including a second typ that overrides the first one.
+inline bool IsRelayIceCandidate(std::string_view line) {
+  if (line.substr(0, 2) == "a=") line.remove_prefix(2);
+  if (line.substr(0, 10) != "candidate:") return false;
+  constexpr char whitespace[] = " \t\r\n";
+  const auto matches = [](std::string_view token, std::string_view lower) {
+    return token.size() == lower.size() &&
+           std::equal(token.begin(), token.end(), lower.begin(),
+                      [](unsigned char a, char b) { return std::tolower(a) == b; });
+  };
+  bool type = false;
+  while (!line.empty()) {
+    const size_t end = line.find_first_of(whitespace);
+    const auto token = line.substr(0, end);
+    if (type && matches(token, "relay")) return true;
+    type = matches(token, "typ");
+    if (end == std::string_view::npos) break;
+    line.remove_prefix(end + 1);
+    const auto next = line.find_first_not_of(whitespace);
+    if (next == std::string_view::npos) break;
+    line.remove_prefix(next);
+  }
+  return false;
+}
+
+inline std::string StripRelayIceCandidates(std::string_view sdp) {
+  std::string filtered;
+  filtered.reserve(sdp.size());
+  while (!sdp.empty()) {
+    const size_t nl = sdp.find('\n');
+    const auto line = sdp.substr(0, nl == std::string_view::npos ? nl : nl + 1);
+    if (!IsRelayIceCandidate(line)) filtered.append(line.data(), line.size());
+    sdp.remove_prefix(line.size());
+  }
+  return filtered;
 }
 
 struct IceFingerprintSdp {
   std::string sdp, fingerprint, punch_fingerprint;
 };
 inline std::optional<IceFingerprintSdp> SplitIceFingerprint(
-    const std::string& sdp) {
+    const std::string& sdp, bool direct_only = false) {
   IceFingerprintSdp result;
   std::istringstream lines(sdp);
   std::string line;
   while (std::getline(lines, line)) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (direct_only && IsRelayIceCandidate(line)) continue;
     const bool punch = line.rfind(kUdpPunchFingerprintAttribute, 0) == 0;
     if (!punch && line.rfind("a=fingerprint:", 0) != 0) {
       result.sdp += line + "\n";

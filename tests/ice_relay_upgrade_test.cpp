@@ -29,6 +29,33 @@ using namespace minirtc::punch;
     }                                                                        \
   } while (false)
 
+void TestDirectOnlyCandidatesAndUfrag() {
+  const std::string host = "a=candidate:1 1 UDP 1 192.0.2.1 7000 typ host ufrag gen1";
+  const std::string relay = "a=candidate:2 1 UDP 2 192.0.2.2 8000 typ relay raddr 192.0.2.1 rport 7000";
+  const std::string srflx = "a=candidate:3 1 UDP 3 192.0.2.3 9000 typ srflx";
+  const std::string credentials = "m=video 9 ICE/SDP\r\na=ice-ufrag:gen1\r\na=ice-pwd:password\r\n";
+  const auto sdp = credentials + relay + "\r\n" + host + "\n" + srflx + "\n" +
+                   host + " typ relay";
+  const auto filtered = StripRelayIceCandidates(sdp);
+  CHECK(filtered == credentials + host + "\n" + srflx + "\n");
+  CHECK(IsRelayIceCandidate("candidate:2 1 TCP 2 192.0.2.2 8000 typ\tRELAY tcptype passive"));
+  CHECK(IsRelayIceCandidate(relay + " typ host"));
+  CHECK(!IsRelayIceCandidate(host + " generation relay"));
+  const auto generation = GetIceUsername(filtered);
+  CHECK(generation == "gen1");
+  CHECK(GetIceUsername(filtered + "a=ice-ufrag:gen2\r\n").empty());
+  CHECK(GetIceUsername(filtered + "a=ice-ufrag:gen1\r\n") == generation);
+  const auto direct = SplitIceFingerprint(sdp, true);
+  CHECK(direct && direct->sdp.find("typ relay") == std::string::npos);
+  const auto automatic = SplitIceFingerprint(sdp);
+  CHECK(automatic && automatic->sdp.find(relay) != std::string::npos);
+  const auto candidate = ParseIceCandidateSignal(host);
+  CHECK(candidate && candidate->ufrag == generation);
+  CHECK(!ParseIceCandidateSignal(host, "stale"));
+  const auto end = ParseIceCandidateSignal("a=end-of-candidates\r\n", "stale");
+  CHECK(end && end->complete() && end->ufrag != generation);
+}
+
 void TestSignaledIceConfig() {
   const auto expires = IceUnixTime() + 3600;
   const Json ice = {
@@ -206,6 +233,15 @@ void TestUdpPunchExtendedWindowCapability() {
   CHECK(NegotiateRelayUpgrade(false, true, extended).window_ms == 0);
   const auto preserved = PreserveUdpPunchCapability(extended, "v=0\n");
   CHECK(SupportsUdpPunchExtendedWindow(preserved));
+  CHECK(!old.renewable && !current.renewable && !disabled.renewable);
+  const auto renewable = extended + kRelayRenewalAttribute + "\r\n";
+  const auto extracted = PreserveUdpPunchCapability(renewable, "v=0\n");
+  const auto negotiated = NegotiateRelayUpgrade(true, true, extracted);
+  CHECK(negotiated.renewable && negotiated.window_ms == kPunchRelayUpgradeWindowMs);
+  CHECK(NegotiateRelayUpgrade(true, false, extracted).renewable);
+  CHECK(!NegotiateRelayUpgrade(false, true, extracted).renewable);
+  CHECK(!SupportsRelayRenewal(PreserveUdpPunchCapability(
+      renewable + "a=x-minirtc-relay-renewal:2\n", extracted)));
 }
 
 void TestBoundedRelayRetryBudget() {
@@ -324,6 +360,28 @@ struct LoopbackPeer {
   }
 };
 
+void TestDirectOnlyAgent() {
+  auto* context = g_main_context_new();
+  g_main_context_push_thread_default(context);
+  {
+    LoopbackPeer peer(context, true);
+    g_object_set(peer.agent, "direct-only", TRUE, nullptr);
+    const char* relay = "a=candidate:1 1 UDP 500000000 127.0.0.1 57001 typ relay";
+    const auto sdp = std::string("m=video 9 ICE/SDP\na=ice-ufrag:peer\na=ice-pwd:password\n") + relay + "\n";
+    CHECK(nice_agent_parse_remote_sdp(peer.agent, sdp.c_str()) == 0);
+    auto* candidate = nice_agent_parse_remote_candidate_sdp(peer.agent, peer.stream, relay);
+    CHECK(candidate && candidate->type == NICE_CANDIDATE_TYPE_RELAYED);
+    GSList trickle{candidate, nullptr};
+    CHECK(nice_agent_set_remote_candidates(peer.agent, peer.stream, 1, &trickle) == 0);
+    nice_candidate_free(candidate);
+    CHECK(!nice_agent_get_remote_candidates(peer.agent, peer.stream, 1));
+    LoopbackPeer other(context, false);
+    peer.Add(other.address, NICE_CANDIDATE_TYPE_HOST, 2000000000);
+  }
+  g_main_context_pop_thread_default(context);
+  g_main_context_unref(context);
+}
+
 struct LoopbackSocket {
   GSocket* socket = g_socket_new(G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_DATAGRAM,
                                  G_SOCKET_PROTOCOL_UDP, nullptr);
@@ -406,6 +464,24 @@ void TestSameSocketStun() {
     while (observations.ports.size() < servers.size())
       g_main_context_iteration(context, TRUE);
     CHECK(observations.sequences.size() == 2);
+
+    // Expiring a negotiated window must leave the selected relay live. A
+    // renewal samples the original UDP sockets without starting a new gather.
+    LoopbackPeer other(context, false);
+    peer.SetCredentials(other);
+    other.SetCredentials(peer);
+    g_object_set(peer.agent, "relay-upgrade-timeout", 250u, nullptr);
+    peer.Add(other.address, NICE_CANDIDATE_TYPE_RELAYED, 500000000);
+    other.Add(peer.address, NICE_CANDIDATE_TYPE_RELAYED, 500000000);
+    while (!peer.ReadyOn(true) || !other.ReadyOn(true))
+      g_main_context_iteration(context, TRUE);
+    CHECK(!nice_agent_renew_relay_upgrade(peer.agent, peer.stream, 1, 250, TRUE));
+    while (nice_agent_punch_get_deadline(peer.agent, peer.stream, 1))
+      g_main_context_iteration(context, TRUE);
+    CHECK(peer.ReadyOn(true));
+    CHECK(nice_agent_renew_relay_upgrade(peer.agent, peer.stream, 1, 250, TRUE));
+    while (observations.sequences.size() < 4) g_main_context_iteration(context, TRUE);
+    CHECK(peer.ReadyOn(true));
     for (auto* source : sources) {
       g_source_destroy(source);
       g_source_unref(source);
@@ -417,7 +493,9 @@ void TestSameSocketStun() {
   g_main_context_unref(context);
 }
 
-void TestRelayThenDirect() {
+enum class Scenario { Immediate, PreferDirect, Renew, ForcedPeer };
+
+void TestRelayThenDirect(Scenario scenario) {
   auto* context = g_main_context_new();
   g_main_context_push_thread_default(context);
   {
@@ -425,6 +503,21 @@ void TestRelayThenDirect() {
     a.SetCredentials(b);
     b.SetCredentials(a);
     LoopbackSocket relay, blocked;
+    const bool renew = scenario == Scenario::Renew;
+    const bool prefer = scenario == Scenario::PreferDirect;
+    const guint delay = prefer ? 1200u : renew ? 250u : 0u;
+    if (scenario == Scenario::ForcedPeer) {
+      // A forced remote does not advertise background upgrades. Do not wait
+      // for the higher-priority, unreachable direct path to time out.
+      for (auto* peer : {&a, &b})
+        g_object_set(peer->agent, "relay-nomination-delay", 0u,
+                     "relay-upgrade-timeout", 0u, nullptr);
+    } else if (scenario != Scenario::Immediate) {
+      for (auto* peer : {&a, &b})
+        g_object_set(peer->agent, "relay-nomination-delay", delay,
+                     "relay-upgrade-timeout", 700u,
+                     "stun-max-retransmissions", 1u, "idle-timeout", 100u, nullptr);
+    }
     std::array<guint, 2> ports{nice_address_get_port(&a.address),
                                nice_address_get_port(&b.address)};
     auto* source = g_socket_create_source(relay.socket, G_IO_IN, nullptr);
@@ -452,30 +545,77 @@ void TestRelayThenDirect() {
       std::abort();
     }, nullptr, nullptr);
     g_source_attach(timeout, context);
+    const auto start = g_get_monotonic_time();
     for (auto* peer : {&a, &b}) {
-      peer->Add(blocked.address, NICE_CANDIDATE_TYPE_HOST, 2000000000);
+      if (!prefer) peer->Add(blocked.address, NICE_CANDIDATE_TYPE_HOST, 2000000000);
       peer->Add(relay.address, NICE_CANDIDATE_TYPE_RELAYED, 500000000);
     }
-    while (!a.ReadyOn(true) || !b.ReadyOn(true)) g_main_context_iteration(context, TRUE);
-    const auto deadline = nice_agent_punch_get_deadline(a.agent, a.stream, 1);
-    CHECK(deadline > g_get_monotonic_time());
-    CHECK(nice_agent_send(a.agent, a.stream, 1, 1, "m") == 1);
-    while (!b.received) g_main_context_iteration(context, TRUE);
-    b.received = false;
-    a.Add(b.address, NICE_CANDIDATE_TYPE_HOST, 2000000000);
-    CHECK(a.ReadyOn(true));
-    CHECK(nice_agent_punch_get_deadline(a.agent, a.stream, 1) == deadline);
-    NiceAddress extra{};
-    const auto handle = nice_agent_punch_open_v1(a.agent, a.stream, 1, 7,
-                                                  &a.address, TRUE, &extra);
-    CHECK(handle && nice_agent_punch_promote(a.agent, a.stream, 1, 7, handle,
-                                            &b.address));
-    while (!a.ReadyOn(false) || !b.ReadyOn(false)) g_main_context_iteration(context, TRUE);
-    CHECK(!nice_agent_punch_get_deadline(a.agent, a.stream, 1));
-    g_source_destroy(source);
+    GSource* direct = nullptr;
+    if (prefer) {
+      // With only a valid relay and no other work the checklist must wait.
+      // A lower priority direct pair arriving during that wait still wins.
+      while (g_get_monotonic_time() - start < 150000) {
+        g_main_context_iteration(context, TRUE);
+        CHECK(!a.ReadyOn(true) && !b.ReadyOn(true));
+      }
+      a.Add(b.address, NICE_CANDIDATE_TYPE_HOST, 400000000);
+      b.Add(a.address, NICE_CANDIDATE_TYPE_HOST, 400000000);
+    } else {
+      while (!a.ReadyOn(true) || !b.ReadyOn(true)) g_main_context_iteration(context, TRUE);
+      CHECK(g_get_monotonic_time() - start >= static_cast<gint64>(delay) * 1000);
+      const auto deadline = nice_agent_punch_get_deadline(a.agent, a.stream, 1);
+      if (scenario == Scenario::ForcedPeer) {
+        CHECK(!deadline && g_get_monotonic_time() - start < 1000000);
+      } else {
+        CHECK(deadline > g_get_monotonic_time());
+      }
+      CHECK(nice_agent_send(a.agent, a.stream, 1, 1, "m") == 1);
+      while (!b.received) g_main_context_iteration(context, TRUE);
+      b.received = false;
+      if (renew) {
+        while (nice_agent_punch_get_deadline(a.agent, a.stream, 1) ||
+               nice_agent_punch_get_deadline(b.agent, b.stream, 1))
+          g_main_context_iteration(context, TRUE);
+        // The old direct checks have already failed. Drain packets from the
+        // first window so promotion requires a fresh authenticated check.
+        g_socket_set_blocking(blocked.socket, FALSE);
+        gchar discarded[2048];
+        while (g_socket_receive(blocked.socket, discarded, sizeof(discarded), nullptr, nullptr) > 0) {}
+        direct = g_socket_create_source(blocked.socket, G_IO_IN, nullptr);
+        g_source_set_callback(direct, G_SOURCE_FUNC(+forward), &ports, nullptr);
+        g_source_attach(direct, context);
+        for (auto* peer : {&a, &b}) {
+          CHECK(peer->ReadyOn(true));
+          CHECK(nice_agent_renew_relay_upgrade(peer->agent, peer->stream, 1, 700, FALSE));
+          CHECK(peer->ReadyOn(true));
+        }
+      } else if (scenario == Scenario::Immediate) {
+        a.Add(b.address, NICE_CANDIDATE_TYPE_HOST, 2000000000);
+        CHECK(a.ReadyOn(true));
+        CHECK(nice_agent_punch_get_deadline(a.agent, a.stream, 1) == deadline);
+        NiceAddress extra{};
+        const auto handle = nice_agent_punch_open_v1(a.agent, a.stream, 1, 7,
+                                                     &a.address, TRUE, &extra);
+        CHECK(handle && nice_agent_punch_promote(a.agent, a.stream, 1, 7, handle,
+                                                &b.address));
+      }
+    }
+    if (scenario != Scenario::ForcedPeer) {
+      while (!a.ReadyOn(false) || !b.ReadyOn(false)) g_main_context_iteration(context, TRUE);
+      if (prefer) CHECK(g_get_monotonic_time() - start < static_cast<gint64>(delay) * 1000);
+      CHECK(!nice_agent_punch_get_deadline(a.agent, a.stream, 1));
+      g_source_destroy(source);
+      CHECK(nice_agent_send(a.agent, a.stream, 1, 1, "m") == 1);
+      while (!b.received) g_main_context_iteration(context, TRUE);
+    } else {
+      g_source_destroy(source);
+    }
     g_source_unref(source);
-    CHECK(nice_agent_send(a.agent, a.stream, 1, 1, "m") == 1);
-    while (!b.received) g_main_context_iteration(context, TRUE);
+    CHECK(!nice_agent_renew_relay_upgrade(a.agent, a.stream, 1, 500, FALSE));
+    if (direct) {
+      g_source_destroy(direct);
+      g_source_unref(direct);
+    }
     g_source_destroy(timeout);
     g_source_unref(timeout);
   }
@@ -485,6 +625,7 @@ void TestRelayThenDirect() {
 }  // namespace
 
 int main() {
+  TestDirectOnlyCandidatesAndUfrag();
   TestSignaledIceConfig();
   TestMappingEligibilityAndPrediction();
   TestDelayedPeerHandshake(true);
@@ -492,7 +633,11 @@ int main() {
   TestBoundedRelayRetryBudget();
   TestLateAnchorOpening();
   TestUdpPunchExtendedWindowCapability();
+  TestDirectOnlyAgent();
   TestSameSocketStun();
-  TestRelayThenDirect();
+  TestRelayThenDirect(Scenario::Immediate);
+  TestRelayThenDirect(Scenario::PreferDirect);
+  TestRelayThenDirect(Scenario::Renew);
+  TestRelayThenDirect(Scenario::ForcedPeer);
   std::puts("ice_relay_upgrade_test: ok");
 }

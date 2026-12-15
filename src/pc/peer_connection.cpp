@@ -495,7 +495,7 @@ int PeerConnection::ExchangeSignal(MiniRtcSignalExchangeStage stage, const std::
   {
     std::lock_guard lock(signal_status_mutex_);
     signal_status_ = MiniRtcSignalStatus::MiniRtcSignalFailed;
-    pending_join_transmission_id_.reset();
+    pending_join_.reset();
   }
   on_signal_status_(MiniRtcSignalStatus::MiniRtcSignalFailed, user_id_.data(), user_id_.size(), user_data_);
   return -1;
@@ -532,15 +532,21 @@ int PeerConnection::Login() {
   return ret;
 }
 
-int PeerConnection::SendJoinRequestLocked(
-    const std::string& transmission_id) {
+int PeerConnection::SendJoinRequestLocked(const JoinRequest& request) {
+  const auto& transmission_id = request.transmission_id;
   offer_peer_ = false;
   leave_ = false;
 
   json message = {{"type", "join_transmission"},
                   {"user_id", user_id_},
                   {"transmission_id", transmission_id}};
-  remote_transmission_id_ = transmission_id;
+  const auto host = transmission_id.substr(0, transmission_id.find('@'));
+  if (request.direct_only) {
+    message["direct_only"] = true;
+    direct_only_joins_.insert(host);
+  } else {
+    direct_only_joins_.erase(host);
+  }
 
   if (ws_transport_) {
     ws_transport_->Send(message.dump());
@@ -548,8 +554,7 @@ int PeerConnection::SendJoinRequestLocked(
     ws_transport_->TraceSignal("join_submitted");
 #endif
     LOG_INFO("Sending join transmission request");
-    LOG_DEBUG("[{}] Join transmission [{}]", user_id_,
-              transmission_id.substr(0, transmission_id.find('@')));
+    LOG_DEBUG("[{}] Join transmission [{}]", user_id_, host);
   }
 
   return 0;
@@ -561,14 +566,19 @@ void PeerConnection::SetSignalStatus(MiniRtcSignalStatus signal_status) {
 }
 
 int PeerConnection::Join(const std::string& transmission_id) {
+  JoinRequest request{transmission_id, false};
+  {
+    std::lock_guard lock(connection_info_mutex_);
+    request.direct_only = connection_info_.turn_mode == MiniRtcTurnDisabled;
+  }
   std::lock_guard<std::mutex> lock(signal_status_mutex_);
   if (MiniRtcSignalStatus::MiniRtcSignalConnected == signal_status_) {
-    return SendJoinRequestLocked(transmission_id);
+    return SendJoinRequestLocked(request);
   }
 
   if (signal_status_ == MiniRtcSignalStatus::MiniRtcSignalConnecting ||
       signal_status_ == MiniRtcSignalStatus::MiniRtcSignalReconnecting) {
-    pending_join_transmission_id_ = transmission_id;
+    pending_join_ = std::move(request);
     leave_ = false;
 #ifndef NDEBUG
     if (ws_transport_) ws_transport_->TraceSignal("join_waiting_for_login");
@@ -588,9 +598,10 @@ int PeerConnection::Leave(const std::string& transmission_id) {
   {
     std::lock_guard<std::mutex> lock(signal_status_mutex_);
     signal_status = signal_status_;
-    if (pending_join_transmission_id_) {
+    direct_only_joins_.clear();
+    if (pending_join_) {
       LOG_INFO("Cancel queued join transmission");
-      pending_join_transmission_id_.reset();
+      pending_join_.reset();
       cancelled_pending_join = true;
     } else if (MiniRtcSignalStatus::MiniRtcSignalConnected == signal_status_) {
       json message = {{"type", "user_leave_transmission"},
@@ -741,7 +752,8 @@ int PeerConnection::AddDataStream(const char* stream_id, bool reliable) {
 int PeerConnection::Destroy() {
   {
     std::lock_guard<std::mutex> lock(signal_status_mutex_);
-    pending_join_transmission_id_.reset();
+    pending_join_.reset();
+    direct_only_joins_.clear();
     leave_ = true;
   }
   ClearPeerConnections("destroy peer connection");
@@ -1279,6 +1291,13 @@ bool PeerConnection::BuildConnectionInfo(const json& message,
     std::lock_guard lock(connection_info_mutex_);
     info = connection_info_;
   }
+  if (message.contains("direct_only") && !message["direct_only"].is_boolean())
+    return false;
+  if (message.value("direct_only", false)) info.turn_mode = MiniRtcTurnDisabled;
+  if (message["type"] == "offer") {
+    std::lock_guard lock(signal_status_mutex_);
+    if (direct_only_joins_.count(remote_user_id)) info.turn_mode = MiniRtcTurnDisabled;
+  }
   info.transmission_id = transmission_id;
   auto generation = message.find("route_generation");
   if (generation != message.end() && generation->is_string() &&
@@ -1402,11 +1421,9 @@ void PeerConnection::ProcessSignal(const std::string& signal) {
         {
           std::lock_guard<std::mutex> lock(signal_status_mutex_);
           signal_status_ = MiniRtcSignalStatus::MiniRtcSignalConnected;
-          if (pending_join_transmission_id_) {
-            std::string transmission_id =
-                std::move(*pending_join_transmission_id_);
-            pending_join_transmission_id_.reset();
-            SendJoinRequestLocked(transmission_id);
+          if (pending_join_) {
+            SendJoinRequestLocked(*pending_join_);
+            pending_join_.reset();
           }
         }
         on_signal_status_(MiniRtcSignalStatus::MiniRtcSignalConnected, user_id_.data(),
@@ -1422,7 +1439,7 @@ void PeerConnection::ProcessSignal(const std::string& signal) {
         {
           std::lock_guard<std::mutex> lock(signal_status_mutex_);
           signal_status_ = MiniRtcSignalStatus::MiniRtcSignalFailed;
-          pending_join_transmission_id_.reset();
+          pending_join_.reset();
         }
         on_signal_status_(MiniRtcSignalStatus::MiniRtcSignalFailed, user_id_.data(),
                           user_id_.size(), user_data_);
@@ -1443,6 +1460,10 @@ void PeerConnection::ProcessSignal(const std::string& signal) {
       std::string transmission_id = j["transmission_id"].get<std::string>();
       std::string status = j["status"].get<std::string>();
       if (status == "failed") {
+        {
+          std::lock_guard lock(signal_status_mutex_);
+          direct_only_joins_.erase(transmission_id);
+        }
         LOG_ERROR("Join transmission failed: status={}",
                   ConnectionStatusToString(ParseJoinFailure(j).status));
         // Expose structured rejection details before the status notification,

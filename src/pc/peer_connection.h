@@ -178,7 +178,11 @@ class PeerConnection {
  private:
   int Login();
   int ExchangeSignal(MiniRtcSignalExchangeStage stage, const std::string& message);
-  int SendJoinRequestLocked(const std::string& transmission_id);
+  struct JoinRequest {
+    std::string transmission_id;
+    bool direct_only;
+  };
+  int SendJoinRequestLocked(const JoinRequest& request);
   void SetSignalStatus(MiniRtcSignalStatus signal_status);
 
   void ProcessSignal(const std::string& signal);
@@ -261,12 +265,13 @@ class PeerConnection {
   ReconnectLogin reconnect_login_;
   std::string remote_user_id_ = "";
   std::string local_transmission_id_ = "";
-  std::string remote_transmission_id_ = "";
   std::vector<std::string> user_id_list_;
   WsStatus ws_status_ = WsStatus::WsClosed;
   MiniRtcSignalStatus signal_status_ = MiniRtcSignalStatus::MiniRtcSignalClosed;
   std::mutex signal_status_mutex_;
-  std::optional<std::string> pending_join_transmission_id_;
+  std::optional<JoinRequest> pending_join_;
+  // A legacy signaling server may not echo direct_only on the offer.
+  std::unordered_set<std::string> direct_only_joins_;
   std::atomic<bool> leave_{false};
   std::string sdp_without_cands_ = "";
 

@@ -230,6 +230,9 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
   send_disabled_.store(false);
   p2p_enhancement_enabled_.store(false);
   relay_selected_ms_ = 0;
+  relay_renewable_ = false;
+  first_renewal_ms_ = 0;
+  renewal_round_ = 0;
   punch_log_id_ = 0;
   punch_early_control_seen_ = false;
   punch_remote_supported_ = false;
@@ -375,8 +378,12 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
       remote_candidate_filter_.Reset(local_summary);
     }
 
-    // Allow room for multi-interface candidates and promoted punch sockets.
-    g_object_set(agent, "max-connectivity-checks", 512u, nullptr);
+    // The preference window starts on the first check, independently of
+    // whether the remote SDP advertises the background upgrade extension.
+    g_object_set(agent, "max-connectivity-checks", 512u,
+                 "relay-nomination-delay",
+                 turn_mode_ == MiniRtcTurnAutoUdpTcp ? kDirectPreferenceMs : 0u,
+                 "direct-only", turn_mode_ == MiniRtcTurnDisabled, nullptr);
     if (!direct_policy_.enabled()) {
       // libnice defaults to Rc=3 (last UDP STUN check at 1.5s, timeout 2.0s),
       // which gives up before slow NAT/ISP UDP pinholes (~3-6s) open.
@@ -559,6 +566,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
 gboolean IceAgent::CloseNiceAgentStatic(gpointer data) {
   auto* self = static_cast<IceAgent*>(data);
   NiceAgent* agent = self->agent_.load();
+  self->CancelRelayRenewal();
   self->StopPunch();
   self->dtls_timer_.Stop();
 
@@ -703,10 +711,15 @@ std::string IceAgent::GenerateLocalSdp() {
     local_sdp_ += data_stream_sdp_;
   }
 
-  if (!use_reliable_ice_ && !IsTurnForced(turn_mode_) &&
-      g_object_class_find_property(G_OBJECT_GET_CLASS(agent_.load()),
-                                   "relay-upgrade-timeout") != nullptr) {
-    local_sdp_ += std::string(kRelayUpgradeAttribute) + "\r\n";
+  if (IsTurnForced(turn_mode_)) {
+    local_sdp_ += std::string(kForcedRelayAttribute) + "\r\n";
+  } else if (!direct_policy_.enabled() && !use_reliable_ice_ &&
+             g_object_class_find_property(G_OBJECT_GET_CLASS(agent_.load()),
+                                          "relay-upgrade-timeout") != nullptr) {
+    if (turn_mode_ == MiniRtcTurnAutoUdpTcp) {
+      local_sdp_ += std::string(kRelayUpgradeAttribute) + "\r\n";
+      local_sdp_ += std::string(kRelayRenewalAttribute) + "\r\n";
+    }
     if (g_object_class_find_property(G_OBJECT_GET_CLASS(agent_.load()),
                                      "stun-servers") != nullptr) {
       local_sdp_ += std::string(kP2pEnhancementAttribute) + "\r\n";
@@ -783,7 +796,7 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
       (!punch_remote_ufrag_.empty() && punch_remote_ufrag_ != remote_ufrag)) {
     return -1;
   }
-  const auto fingerprints = SplitIceFingerprint(remote_sdp);
+  const auto fingerprints = SplitIceFingerprint(remote_sdp, turn_mode_ == MiniRtcTurnDisabled);
   if (!fingerprints || fingerprints->sdp.empty()) return -1;
   const auto& fingerprint = fingerprints->fingerprint.empty()
                                 ? fingerprints->punch_fingerprint
@@ -807,11 +820,16 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
   const bool has_upgrade_extension =
       g_object_class_find_property(G_OBJECT_GET_CLASS(agent_.load()),
                                    "relay-upgrade-timeout") != nullptr;
-  const bool upgrade = !direct_policy_.enabled() && has_upgrade_extension &&
-                       !use_reliable_ice_ && SupportsRelayUpgrade(remote_sdp) &&
-                       !IsTurnForced(turn_mode_);
+  const bool remote_forced = HasIceAttribute(remote_sdp, kForcedRelayAttribute);
+  // The host controls nomination even when the viewer chose forced TURN.
+  if (remote_forced && turn_mode_ == MiniRtcTurnAutoUdpTcp)
+    g_object_set(agent_.load(), "relay-nomination-delay", 0u, nullptr);
+  const bool direct_checks = !direct_policy_.enabled() && !use_reliable_ice_ &&
+                             !IsTurnForced(turn_mode_) && !remote_forced;
+  const bool upgrade = direct_checks && has_upgrade_extension &&
+                       SupportsRelayUpgrade(remote_sdp) && turn_mode_ == MiniRtcTurnAutoUdpTcp;
   p2p_enhancement_enabled_.store(
-      upgrade && SupportsP2pEnhancement(remote_sdp) &&
+      direct_checks && SupportsP2pEnhancement(remote_sdp) &&
       g_object_class_find_property(G_OBJECT_GET_CLASS(agent_.load()),
                                    "stun-servers"));
   const bool local_punch = CanAdvertiseUdpPunch();
@@ -835,6 +853,7 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
   // the generation before DTLS can export keys, even with zero trigger delay.
   if (punch_remote_ufrag_.empty()) punch_remote_ufrag_ = remote_ufrag;
   punch_attempt_limit_ = limits.attempts;
+  relay_renewable_ = limits.renewable;
   punch_remote_supported_ = punch_enabled;
   LOG_INFO(
       "ICE punch session={:016x} event=negotiated sdp_role={} "
@@ -845,12 +864,12 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
       SupportsRelayUpgrade(remote_sdp), IsTurnForced(turn_mode_),
       use_reliable_ice_, nice_agent_punch_get_v1_abi(), local_punch, peer_punch,
       punch_enabled, limits.attempts > 1, limits.attempts);
-  std::string sdp_for_nice = fingerprints->sdp;
+  std::string filtered_sdp;
   if (!direct_policy_.enabled()) {
     size_t filtered_inline = 0;
     {
       std::lock_guard<std::mutex> filter_lock(remote_candidate_filter_mutex_);
-      sdp_for_nice = remote_candidate_filter_.FilterRemoteSdp(
+      filtered_sdp = remote_candidate_filter_.FilterRemoteSdp(
           fingerprints->sdp, &filtered_inline);
     }
     if (filtered_inline > 0) {
@@ -860,6 +879,7 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
           filtered_inline);
     }
   }
+  const auto& sdp_for_nice = direct_policy_.enabled() ? fingerprints->sdp : filtered_sdp;
   int ret = nice_agent_parse_remote_sdp(agent_, sdp_for_nice.c_str());
   if (ret >= 0) {
     if (punch_remote_supported_) punch_negotiated_once_ = true;
@@ -879,6 +899,11 @@ int IceAgent::AddRemoteCandidate(const std::string& candidate_sdp) {
     return -1;
   }
 
+  // Match the inline policy even if a later duplicate typ token would
+  // otherwise change libnice's parsed candidate type back to host.
+  if (turn_mode_ == MiniRtcTurnDisabled && IsRelayIceCandidate(candidate_sdp))
+    return 0;
+
   NiceCandidate* candidate = nice_agent_parse_remote_candidate_sdp(
       agent_, stream_id_, candidate_sdp.c_str());
   if (candidate == nullptr) {
@@ -886,6 +911,11 @@ int IceAgent::AddRemoteCandidate(const std::string& candidate_sdp) {
     return -1;
   }
 
+  if (turn_mode_ == MiniRtcTurnDisabled &&
+      candidate->type == NICE_CANDIDATE_TYPE_RELAYED) {
+    nice_candidate_free(candidate);
+    return 0;
+  }
   if (candidate->component_id != NICE_COMPONENT_TYPE_RTP) {
     LOG_WARN("Reject ICE candidate for unsupported component {}",
              candidate->component_id);
@@ -1397,6 +1427,8 @@ int IceAgent::StartDtls(bool is_client) {
 void IceAgent::FailDtlsHandshake(MiniRtcDirectError error) {
   dtls_timer_.Stop();
   if (dtls_failed_.exchange(true) || destroyed_ || send_disabled_) return;
+  CancelRelayRenewal();
+  if (relay_selected_ms_) StopPunch();
   if (direct_policy_.enabled() && direct_error_) direct_error_(error);
   if (on_state_changed_) {
     on_state_changed_(agent_, stream_id_, 1, NICE_COMPONENT_STATE_FAILED,
@@ -1699,6 +1731,10 @@ void IceAgent::OnNiceStateChanged(guint stream_id, guint component_id,
   MaybeStartDtls();
   // Late ICE state changes must not revive a failed DTLS connection.
   if (dtls_failed_) return;
+  if (state == NICE_COMPONENT_STATE_FAILED || state == NICE_COMPONENT_STATE_DISCONNECTED) {
+    CancelRelayRenewal();
+    if (relay_selected_ms_) StopPunch();
+  }
   if (state == NICE_COMPONENT_STATE_FAILED) {
     dtls_failed_ = true;
     dtls_timer_.Stop();
@@ -1746,14 +1782,18 @@ void IceAgent::OnNiceSelectedPairStatic(NiceAgent* agent, guint stream,
        remote = std::string(remote ? remote : "")] {
         if (stream == self->stream_id_ && component == NICE_COMPONENT_TYPE_RTP) {
           NiceCandidate *selected_local = nullptr, *selected_remote = nullptr;
-          if (!self->relay_selected_ms_ &&
-              nice_agent_get_selected_pair(agent, stream, component,
+          if (nice_agent_get_selected_pair(agent, stream, component,
                                            &selected_local, &selected_remote) &&
-              selected_local && selected_remote &&
-              (selected_local->type == NICE_CANDIDATE_TYPE_RELAYED ||
-               selected_remote->type == NICE_CANDIDATE_TYPE_RELAYED)) {
-            // Start the trigger delay at relay selection, before READY/DTLS finish.
-            self->relay_selected_ms_ = g_get_monotonic_time() / 1000;
+              selected_local && selected_remote) {
+            const bool relay = selected_local->type == NICE_CANDIDATE_TYPE_RELAYED ||
+                               selected_remote->type == NICE_CANDIDATE_TYPE_RELAYED;
+            if (relay && !self->relay_selected_ms_) {
+              self->relay_selected_ms_ = g_get_monotonic_time() / 1000;
+            } else if (!relay && self->relay_selected_ms_) {
+              self->CancelRelayRenewal();
+              self->StopPunch();
+              self->relay_selected_ms_ = 0;
+            }
           }
           self->MaybeStartDtls();
           self->MaybeStartPunch();
@@ -1765,19 +1805,78 @@ void IceAgent::OnNiceSelectedPairStatic(NiceAgent* agent, guint stream,
       });
 }
 
+void IceAgent::CancelRelayRenewal() {
+  if (!renewal_source_) return;
+  g_source_destroy(renewal_source_);
+  g_source_unref(renewal_source_);
+  renewal_source_ = nullptr;
+}
+
+void IceAgent::ScheduleRelayRenewal(int64_t at_ms) {
+  renewal_source_ = g_timeout_source_new(0);
+  g_source_set_ready_time(renewal_source_, at_ms * 1000);
+  g_source_set_callback(renewal_source_, RenewRelayStatic, this, nullptr);
+  g_source_attach(renewal_source_, gcontext_);
+}
+
+gboolean IceAgent::RenewRelayStatic(gpointer data) {
+  auto* self = static_cast<IceAgent*>(data);
+  g_source_unref(self->renewal_source_);
+  self->renewal_source_ = nullptr;
+  if (self->destroyed_ || self->send_disabled_ || !self->relay_renewable_ ||
+      !self->relay_selected_ms_ || self->dtls_failed_) return G_SOURCE_REMOVE;
+
+  // Anchor rounds to the initial deadline so slow dispatch never compounds
+  // clock skew or sends a burst of missed rounds after sleep.
+  const int64_t now = g_get_monotonic_time() / 1000;
+  constexpr int64_t period = kRelayRenewalWindowMs + kRelayRenewalBackoffMs;
+  const int64_t slot = (now - self->first_renewal_ms_) / period;
+  const int64_t start = self->first_renewal_ms_ + slot * period;
+  const int64_t remaining = start + kRelayRenewalWindowMs - now;
+  const auto state = nice_agent_get_component_state(self->agent_, self->stream_id_, 1);
+  if (state != NICE_COMPONENT_STATE_READY && state != NICE_COMPONENT_STATE_CONNECTED)
+    return G_SOURCE_REMOVE;
+  self->ScheduleRelayRenewal(start + period);
+  if (remaining <= 0 || state != NICE_COMPONENT_STATE_READY) return G_SOURCE_REMOVE;
+
+  self->StopPunch();
+  {
+    std::lock_guard<std::mutex> lock(self->nat_mutex_);
+    ++self->punch_epoch_;
+    self->nat_samples_.clear();
+    self->punch_snapshots_.clear();
+  }
+  self->renewal_round_ = static_cast<uint64_t>(slot) + 1;
+  self->punch_attempted_ = false;
+  self->punch_mapping_updated_ = false;
+  self->punch_original_deadline_ms_ = 0;
+  self->punch_attempt_limit_ = 1;
+  self->punch_early_control_seen_ = false;
+  if (nice_agent_renew_relay_upgrade(self->agent_, self->stream_id_, 1,
+                                     static_cast<guint>(remaining),
+                                     self->punch_remote_supported_.load())) {
+    self->MaybeStartPunch();
+  }
+  return G_SOURCE_REMOVE;
+}
+
 void IceAgent::MaybeStartPunch() {
   if (!gcontext_ || !g_main_context_is_owner(gcontext_)) return;
   // Relay selection, READY, DTLS verification and STUN mappings may arrive
   // in any order. Each event calls here, including on a receive-only peer.
   if (punch_attempted_ || punch_source_ || !relay_selected_ms_ ||
-      !punch_remote_supported_ || send_disabled_ || destroyed_)
+      (!punch_remote_supported_ && !relay_renewable_) || send_disabled_ || destroyed_)
     return;
   if (!punch_original_deadline_ms_) {
     punch_original_deadline_ms_ =
         nice_agent_punch_get_deadline(agent_, stream_id_, 1) / 1000;
     if (!punch_original_deadline_ms_) return;  // Wait for READY on a relay.
   }
-  if (!punch_mapping_updated_ || !dtls_peer_verified_) return;
+  if (relay_renewable_ && !first_renewal_ms_) {
+    first_renewal_ms_ = punch_original_deadline_ms_ + kRelayRenewalBackoffMs;
+    ScheduleRelayRenewal(first_renewal_ms_);
+  }
+  if (!punch_remote_supported_ || !punch_mapping_updated_ || !dtls_peer_verified_) return;
   if (g_get_monotonic_time() / 1000 >= punch_original_deadline_ms_) {
     LOG_DEBUG(
         "ICE punch session={:016x} event=skipped reason=upgrade-window-expired",
@@ -1956,8 +2055,14 @@ bool IceAgent::ExportPunchKeys(punch::Keys& keys, punch::Id& generation) const {
   if (!context || !g_main_context_is_owner(context) || !agent_ || destroyed_ ||
       send_disabled_ || !punch_remote_supported_ || !dtls_peer_verified_ || !ssl_)
     return false;
-  const auto scope = PunchGenerationContext(punch_remote_ufrag_);
+  auto scope = PunchGenerationContext(punch_remote_ufrag_);
   if (scope.empty()) return false;
+  // A renewed runtime has a fresh replay window. Bind its exporter and
+  // generation ID to the same round at both ends to reject earlier packets.
+  if (renewal_round_) {
+    for (int shift = 56; shift >= 0; shift -= 8)
+      scope.push_back(static_cast<uint8_t>(renewal_round_ >> shift));
+  }
   std::array<uint8_t, 128> material{};
   constexpr char label[] = "EXPORTER-MiniRTC-UDP-Punch-v1";
   const int result = SSL_export_keying_material(

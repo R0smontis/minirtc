@@ -335,10 +335,12 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
         ice_transport_->AddDataStream(stream_id_kv.first, stream_id_kv.second);
       }
 
-      if (info_.trickle_ice) {
-        ice_transport_->SendOffer();
-      } else {
-        ice_transport_->GatherCandidates();
+      // Publish the SDP and its ufrag before gather can synchronously emit
+      // host candidates. STUN/TURN then run while the answer is in flight.
+      if ((info_.trickle_ice && ice_transport_->SendOffer() != 0) ||
+          ice_transport_->GatherCandidates() != 0) {
+        on_ice_status_change_("failed", remote_user_id);
+        break;
       }
       FlushRemoteIceCandidates();
 
@@ -359,7 +361,6 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
         is_ice_transport_ready_ = false;
       }
 
-      // Enable TURN for answer peer by default
       video_444_enabled.store(false, std::memory_order_relaxed);
       ice_transport_ = std::make_shared<IceTransport>(
           clock_, false, transmission_id, info_.user_id, remote_user_id, ws_,
@@ -424,10 +425,10 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       }
       FlushRemoteIceCandidates();
 
-      if (info_.trickle_ice) {
-        ice_transport_->SendAnswer();
+      if ((info_.trickle_ice && ice_transport_->SendAnswer() != 0) ||
+          ice_transport_->GatherCandidates() != 0) {
+        on_ice_status_change_("failed", remote_user_id);
       }
-      ice_transport_->GatherCandidates();
 
       break;
     }
@@ -441,10 +442,6 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
           LOG_ERROR("Set remote sdp failed");
           on_ice_status_change_("failed", remote_user_id);
           break;
-        }
-
-        if (info_.trickle_ice) {
-          ice_transport_->GatherCandidates();
         }
       }
 

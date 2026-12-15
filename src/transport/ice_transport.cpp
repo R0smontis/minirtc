@@ -665,7 +665,7 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
       g_object_get(agent, "relay-upgrade-timeout", &upgrade_window_ms, nullptr);
       if (upgrade_window_ms > 0) {
         LOG_INFO(
-            "Keep relay active while checking direct paths for up to {} ms",
+            "Keep relay active during the initial {} ms of direct checks",
             upgrade_window_ms);
       }
     }
@@ -1137,6 +1137,10 @@ int IceTransport::SetRemoteSdp(const std::string& remote_sdp,
       !SupportsRelayUpgrade(media_stream_sdp)) {
     media_stream_sdp += "\r\n" + std::string(kRelayUpgradeAttribute) + "\r\n";
   }
+  if (HasIceAttribute(remote_sdp, kForcedRelayAttribute) &&
+      !HasIceAttribute(media_stream_sdp, kForcedRelayAttribute)) {
+    media_stream_sdp += "\r\n" + std::string(kForcedRelayAttribute) + "\r\n";
+  }
   if (SupportsP2pEnhancement(remote_sdp) &&
       !SupportsP2pEnhancement(media_stream_sdp)) {
     media_stream_sdp += "\r\n" + std::string(kP2pEnhancementAttribute) + "\r\n";
@@ -1146,7 +1150,10 @@ int IceTransport::SetRemoteSdp(const std::string& remote_sdp,
     media_stream_sdp += "\r\n" + std::string(kSrtpKeyLayoutAttribute) + "\r\n";
   }
   media_stream_sdp = PreserveUdpPunchCapability(remote_sdp, media_stream_sdp);
-  if (ice_agent_->SetRemoteSdp(media_stream_sdp.c_str()) != 0) {
+  // The generation checked on queued trickle and EOC must be the same one
+  // libnice receives after extracting the bundled video section.
+  if (GetIceUsername(media_stream_sdp) != remote_ufrag ||
+      ice_agent_->SetRemoteSdp(media_stream_sdp) != 0) {
     return -1;
   }
   remote_sdp_ = remote_sdp;
@@ -1258,11 +1265,11 @@ int IceTransport::SendOffer() {
                   {"user_id", user_id_},
                   {"remote_user_id", remote_user_id_},
                   {"sdp", local_sdp_.c_str()}};
+  if (!direct_policy_.enabled() && turn_mode_ == MiniRtcTurnDisabled)
+    message["direct_only"] = true;
   LOG_DEBUG("Generated offer SDP: {} bytes", local_sdp_.size());
-  if (ice_ws_transport_) {
-    ice_ws_transport_->Send(message.dump());
-    LOG_INFO("Sending offer");
-  }
+  if (!ice_ws_transport_ || ice_ws_transport_->Send(message.dump()) != 0) return -1;
+  LOG_INFO("Sending offer");
   MarkOfferSent();
   return 0;
 }
@@ -1291,10 +1298,8 @@ int IceTransport::SendAnswer() {
                   {"remote_user_id", remote_user_id_},
                   {"sdp", local_sdp_.c_str()}};
   LOG_DEBUG("Generated answer SDP: {} bytes", local_sdp_.size());
-  if (ice_ws_transport_) {
-    ice_ws_transport_->Send(message.dump());
-    LOG_INFO("Sending answer");
-  }
+  if (!ice_ws_transport_ || ice_ws_transport_->Send(message.dump()) != 0) return -1;
+  LOG_INFO("Sending answer");
   MarkAnswerSent();
 
   return 0;
