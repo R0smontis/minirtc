@@ -6,6 +6,9 @@ package("ffmpeg-hevc")
     set_license("LGPL-2.1-or-later")
     add_urls("https://ffmpeg.org/releases/ffmpeg-$(version).tar.xz")
     add_versions("7.1.6", "d1406dea139dba8b99409d78222272fe25fe30cc5dad7e11c70874f45e4ed17f")
+    -- Part of the build hash, so an installed copy without the change is rebuilt.
+    add_configs("nvenc_seamless_rate", {description = "Change the NVENC bitrate without restarting the stream.",
+        default = true, type = "boolean"})
     add_links("avcodec", "avutil")
     if is_plat("linux") then
         add_syslinks("dl", "m", "pthread")
@@ -38,6 +41,14 @@ package("ffmpeg-hevc")
             io.replace("configure", [[check_pkg_config ffnvcodec "ffnvcodec >= 12.1.14.0"]],
                 [[check_cc ffnvcodec "$ffnv_hdr_list" "NV_ENCODE_API_FUNCTION_LIST api;" -I. ||
     check_pkg_config ffnvcodec "ffnvcodec >= 12.1.14.0"]], {plain = true})
+            -- FFmpeg resets NVENC and forces an IDR for every bitrate change.
+            -- A desktop stream follows the network estimate all the time, so
+            -- each change showed as a pulse of blur across the whole picture.
+            if package:config("nvenc_seamless_rate") then
+                local _, count = io.replace("libavcodec/nvenc.c",
+                    "            params.resetEncoder = 1;\n            params.forceIDR = 1;\n", "", {plain = true})
+                assert(count == 1, "nvenc.c: bitrate reconfiguration has changed")
+            end
             table.insert(configs, "--enable-ffnvcodec")
             table.insert(configs, "--enable-nvenc")
             table.insert(configs, "--enable-encoder=hevc_nvenc")

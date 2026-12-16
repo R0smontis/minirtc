@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstring>
 #include <optional>
 #include <utility>
@@ -123,8 +124,10 @@ class DesktopHevcEncoder final : public MediaCodec {
     config_.average_bitrate = ClampEncoderTargetBitrate(bitrate, config_.max_bitrate);
     if (auto native = std::atomic_load(&native_)) return native->SetTargetBitrate(config_.average_bitrate);
     if (gpu_) {
+      // Applied with the next frame, without a new IDR.
       gpu_->bit_rate = config_.average_bitrate;
       gpu_->rc_max_rate = config_.average_bitrate;
+      gpu_->rc_buffer_size = config_.average_bitrate / 2;
     }
     if (sw_ && params_->rc.bitrate != Kbps()) {
       ConfigureRate();
@@ -305,11 +308,15 @@ class DesktopHevcEncoder final : public MediaCodec {
     gpu_->color_trc = AVCOL_TRC_BT709;
     gpu_->colorspace = AVCOL_SPC_BT709;
     gpu_->max_b_frames = 0;
-    gpu_->gop_size = config_.key_frame_interval;
+    // A desktop stream sends an IDR when the transport asks for one. A
+    // periodic one re-encodes the whole picture at another quality, which
+    // shows as flicker in fine detail.
+    const bool nvenc = std::strcmp(name, "hevc_nvenc") == 0;
+    gpu_->gop_size = nvenc ? INT_MAX : config_.key_frame_interval;
     gpu_->flags |= AV_CODEC_FLAG_LOW_DELAY;
     gpu_->bit_rate = gpu_->rc_max_rate = config_.average_bitrate;
     gpu_->rc_buffer_size = config_.average_bitrate / 2;
-    if (std::strcmp(name, "hevc_nvenc") == 0) {
+    if (nvenc) {
       auto* options = gpu_->priv_data;
       if (av_opt_set(options, "profile", "rext", 0) < 0 ||
           av_opt_set(options, "preset", "p1", 0) < 0 ||
