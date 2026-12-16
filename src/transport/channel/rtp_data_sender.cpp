@@ -140,7 +140,7 @@ bool RtpDataSender::Process() {
   // starved bursts well below 1000 Hz input rates; 256 covers a full 60 fps
   // keyframe burst plus interactive data without stalling, while still
   // bounding one pass so other periodic work (e.g. CheckIsTimeSendSR) runs.
-  constexpr size_t kMaxDrainPerPass = 256;
+  constexpr size_t kMaxDrainPerPass = 1024;
   for (size_t i = 0; i < kMaxDrainPerPass; i++) {
     std::optional<std::unique_ptr<RtpPacket>> rtp_packet =
         rtp_packet_queue_.pop();

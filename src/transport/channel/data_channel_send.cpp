@@ -140,8 +140,8 @@ bool DataChannelSend::InitKcp() {
     return false;
   }
 
-  ikcp_nodelay(kcp_, 1, 5, 2, 1);
-  ikcp_wndsize(kcp_, 256, 256);
+  ikcp_nodelay(kcp_, 1, 2, 2, 1);
+  ikcp_wndsize(kcp_, 2048, 2048);
   if (ikcp_setmtu(kcp_, kReliableDataKcpMtu) != 0) {
     LOG_ERROR("Failed to set KCP MTU for data channel [{}], mtu={}",
               channel_name_, kReliableDataKcpMtu);
