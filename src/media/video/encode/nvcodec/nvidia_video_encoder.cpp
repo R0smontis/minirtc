@@ -227,7 +227,12 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       char device_name[80]{};
       cuDeviceGetName_ld(device_name, sizeof(device_name), cuda_device_);
       LOG_INFO("{} using [{}], preset P1, ultra-low latency", GetEncoderName(), device_name);
-      if (cuCtxCreate_ld(&cuda_context_, 0, cuda_device_) != CUDA_SUCCESS) return -1;
+      // Use CU_CTX_SCHED_YIELD (0x02) so the CUDA encoder context does not
+      // busy-spin CPU cores needed by DXGI capture and 3D games under load.
+      if (cuCtxCreate_ld(&cuda_context_, 0x02, cuda_device_) != CUDA_SUCCESS) return -1;
+#ifdef _WIN32
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#endif
 
       encoder_ = new NvEncoderCuda(cuda_context_, frame_width_, frame_height_,
                                    buffer_format_, 0, false, false);
