@@ -98,7 +98,24 @@ int DataChannelSend::SendReliableData(const char* data, size_t size) {
     return -1;
   }
 
+  const bool bulk_channel = channel_name_.find("file") != std::string::npos;
+  if (bulk_channel) {
+    // Pace bulk producers against KCP's in-flight send window so gigabit file
+    // transfers do not overflow RtpDataSender's ring buffer or stall on huge
+    // retransmit queues.
+    for (int wait_it = 0; wait_it < 125; ++wait_it) {
+      {
+        std::lock_guard<std::mutex> lock(kcp_mutex_);
+        if (!kcp_ || ikcp_waitsnd(kcp_) <= 3072) break;
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+  }
+
   std::lock_guard<std::mutex> lock(kcp_mutex_);
+  if (!kcp_) {
+    return -1;
+  }
   int ret = ikcp_send(kcp_, data, static_cast<int>(size));
   if (ret < 0) {
     LOG_ERROR("ikcp_send failed, ret={}", ret);
@@ -140,8 +157,13 @@ bool DataChannelSend::InitKcp() {
     return false;
   }
 
-  ikcp_nodelay(kcp_, 1, 2, 2, 1);
-  ikcp_wndsize(kcp_, 2048, 2048);
+  const bool bulk_channel = channel_name_.find("file") != std::string::npos;
+  ikcp_nodelay(kcp_, 1, bulk_channel ? 2 : 5, 2, 1);
+  ikcp_wndsize(kcp_, bulk_channel ? 4096 : 512, bulk_channel ? 4096 : 512);
+  if (bulk_channel) {
+    kcp_->dead_link = 40;
+  }
+
   if (ikcp_setmtu(kcp_, kReliableDataKcpMtu) != 0) {
     LOG_ERROR("Failed to set KCP MTU for data channel [{}], mtu={}",
               channel_name_, kReliableDataKcpMtu);

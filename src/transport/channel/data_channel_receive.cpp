@@ -62,6 +62,7 @@ void DataChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
           return;
         }
 
+        std::vector<std::vector<char>> received_messages;
         {
           std::lock_guard<std::mutex> lock(kcp_mutex_);
           int ret = ikcp_input(kcp_, data, static_cast<long>(size));
@@ -71,17 +72,46 @@ void DataChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
             return;
           }
 
-          uint32_t now = GetCurrentTimeMs();
-          ikcp_update(kcp_, now);
+          // Drain complete messages under the same lock so bulk file transfers
+          // avoid double-locking and double-flushing on every 1150-byte packet.
+          if (on_receive_data_) {
+            while (true) {
+              int peek_size = ikcp_peeksize(kcp_);
+              if (peek_size < 0) break;
+              std::vector<char> buffer(static_cast<size_t>(peek_size));
+              int recv_len = ikcp_recv(kcp_, buffer.data(),
+                                       static_cast<int>(buffer.size()));
+              if (recv_len <= 0) break;
+              buffer.resize(static_cast<size_t>(recv_len));
+              received_messages.push_back(std::move(buffer));
+            }
+          }
 
-          // ikcp_input queues outbound ACKs for the segments it just consumed.
-          // Flush them immediately so the sender's RTT/window recovery is not
-          // delayed by up to one coarse update period; each millisecond here
-          // directly inflates the control round trip.
-          ikcp_flush(kcp_);
+          // On bulk file channels, coalesce KCP ACKs across 16 data segments
+          // (or immediately when a full message completes) instead of firing
+          // an individual SRTP/UDP ACK packet for every 1126-byte segment.
+          // Interactive channels still flush immediately for 0 ms latency.
+          bool should_flush = !bulk_channel_ || !received_messages.empty();
+          if (bulk_channel_) {
+            if (++bulk_ack_packets_ >= 16) {
+              bulk_ack_packets_ = 0;
+              should_flush = true;
+            } else if (!received_messages.empty()) {
+              bulk_ack_packets_ = 0;
+            }
+          }
+          if (should_flush) {
+            uint32_t now = GetCurrentTimeMs();
+            ikcp_update(kcp_, now);
+            ikcp_flush(kcp_);
+          }
         }
 
-        TryReceiveKcpData();
+        for (const auto& message : received_messages) {
+          if (on_receive_data_) {
+            on_receive_data_(message.data(), message.size());
+          }
+        }
       });
 
   rtp_data_receiver_->SetSendDataFunc([this](const char* data,
@@ -160,8 +190,14 @@ bool DataChannelReceive::InitKcp() {
     return false;
   }
 
-  ikcp_nodelay(kcp_, 1, 2, 2, 1);
-  ikcp_wndsize(kcp_, 2048, 2048);
+  bulk_channel_ = channel_name_.find("file") != std::string::npos;
+  bulk_ack_packets_ = 0;
+  ikcp_nodelay(kcp_, 1, bulk_channel_ ? 2 : 5, 2, 1);
+  ikcp_wndsize(kcp_, bulk_channel_ ? 4096 : 512, bulk_channel_ ? 4096 : 512);
+  if (bulk_channel_) {
+    kcp_->dead_link = 40;
+  }
+
   if (ikcp_setmtu(kcp_, kReliableDataKcpMtu) != 0) {
     LOG_ERROR("Failed to set KCP MTU for data channel [{}], mtu={}",
               channel_name_, kReliableDataKcpMtu);

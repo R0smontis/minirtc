@@ -44,7 +44,9 @@ class RtpDataSender : public ThreadBase {
 
  private:
   std::function<int(const char*, size_t)> data_send_func_ = nullptr;
-  RingBuffer<std::unique_ptr<RtpPacket>> rtp_packet_queue_;
+  // Large enough to absorb a full 2048-segment KCP file burst without dropping.
+  RingBuffer<std::unique_ptr<RtpPacket>> rtp_packet_queue_{8192};
+
 
  private:
   uint32_t ssrc_ = 0;

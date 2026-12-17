@@ -135,6 +135,8 @@ class DataChannelReceive : public MediaChannel {
   std::unique_ptr<RtpDataSender> rtp_data_sender_ = nullptr;
   std::function<void(const char*, size_t)> on_receive_data_ = nullptr;
   ikcpcb* kcp_ = nullptr;
+  bool bulk_channel_ = false;
+  uint32_t bulk_ack_packets_ = 0;
   std::mutex kcp_mutex_;  // Protects all KCP operations
   std::unique_ptr<KcpUpdateTimerReceive> kcp_update_timer_ = nullptr;
 

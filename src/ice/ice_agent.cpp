@@ -63,7 +63,8 @@ IceLocalAddressSummary PreferUnscopedLocalAddresses(NiceAgent* agent) {
 
 // Enlarge UDP send/receive buffers (2 MiB) so low-RTT high-bitrate 4K desktop
 // frame bursts do not overflow the OS default 64 KiB Windows socket buffer.
-constexpr gint kUdpSocketBufferBytes = 2 * 1024 * 1024;
+constexpr gint kUdpSocketBufferBytes = 8 * 1024 * 1024;
+
 
 void ConfigureSingleSocketBuffers(GSocket* sock) {
   if (!sock) return;

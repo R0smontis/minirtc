@@ -1,6 +1,8 @@
 #include "rtp_data_sender.h"
 
 #include <chrono>
+#include <thread>
+
 
 #include "common.h"
 #include "log.h"
@@ -22,12 +24,16 @@ RtpDataSender::~RtpDataSender() { SSRCManager::Instance().DeleteSsrc(ssrc_); }
 void RtpDataSender::Enqueue(
     std::vector<std::unique_ptr<RtpPacket>>& rtp_packets) {
   for (auto& rtp_packet : rtp_packets) {
-    rtp_packet_queue_.push(std::move(rtp_packet));
+    if (!rtp_packet_queue_.push(std::move(rtp_packet))) {
+      // Backpressure rather than silently dropping KCP segments (which would
+      // trigger retransmit storms and cap Gigabit LAN transfers at ~30 MB/s).
+      RequestProcess();
+      for (int spin = 0; spin < 64 && rtp_packet; ++spin) {
+        std::this_thread::yield();
+        if (rtp_packet_queue_.push(std::move(rtp_packet))) break;
+      }
+    }
   }
-  // Interactive control traffic (mouse/keyboard/clipboard) cannot wait for the
-  // periodic poll. Wake the sender thread immediately so the datagram reaches
-  // the UDP socket within microseconds instead of up to one full period. The
-  // periodic timer is still kept as a backstop in case a wakeup is missed.
   RequestProcess();
 }
 
@@ -140,8 +146,9 @@ bool RtpDataSender::Process() {
   // starved bursts well below 1000 Hz input rates; 256 covers a full 60 fps
   // keyframe burst plus interactive data without stalling, while still
   // bounding one pass so other periodic work (e.g. CheckIsTimeSendSR) runs.
-  constexpr size_t kMaxDrainPerPass = 1024;
-  for (size_t i = 0; i < kMaxDrainPerPass; i++) {
+  constexpr size_t kMaxDrainPerPass = 2048;
+  size_t drained = 0;
+  for (; drained < kMaxDrainPerPass; ++drained) {
     std::optional<std::unique_ptr<RtpPacket>> rtp_packet =
         rtp_packet_queue_.pop();
     if (!rtp_packet) {
@@ -149,7 +156,11 @@ bool RtpDataSender::Process() {
     }
     SendRtpPacket(std::move(*rtp_packet));
   }
+  if (drained == kMaxDrainPerPass && !rtp_packet_queue_.isEmpty()) {
+    RequestProcess();
+  }
 
   return true;
+
 }
 }  // namespace minirtc
