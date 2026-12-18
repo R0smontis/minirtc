@@ -23,9 +23,10 @@ namespace minirtc {
 inline constexpr char kRelayUpgradeAttribute[] = "a=x-minirtc-relay-upgrade:1";
 inline constexpr char kRelayRenewalAttribute[] = "a=x-minirtc-relay-renewal:1";
 inline constexpr char kForcedRelayAttribute[] = "a=x-minirtc-force-relay:1";
-inline constexpr uint32_t kDirectPreferenceMs = 3000;
-inline constexpr int64_t kRelayRenewalBackoffMs = 20000;
+inline constexpr uint32_t kDirectPreferenceMs = 2000;
+inline constexpr int64_t kRelayRenewalBackoffMs = 5000;
 inline constexpr int64_t kRelayRenewalWindowMs = 20000;
+
 inline constexpr char kP2pEnhancementAttribute[] =
     "a=x-minirtc-p2p-enhancement:1";
 // Advertise rfc5764 support; legacy or an absent attribute uses the old layout.
@@ -42,6 +43,8 @@ inline constexpr char kUdpPunchRetryAttribute[] =
     "a=x-minirtc-udp-punch-retry:1";
 inline constexpr char kUdpPunchExtendedWindowAttribute[] =
     "a=x-minirtc-udp-punch-window:60000";
+inline constexpr char kUdpPunchMultiAnchorAttribute[] =
+    "a=x-minirtc-udp-punch-multi-anchor:1";
 // A separate fingerprint advertises DTLS authentication without requesting
 // SRTP from peers that use the standard fingerprint as their media switch.
 inline constexpr char kUdpPunchFingerprintAttribute[] =
@@ -130,6 +133,11 @@ inline bool SupportsUdpPunchExtendedWindow(const std::string& sdp) {
          SupportsUniqueIceAttribute(sdp, "a=x-minirtc-udp-punch-window:",
                                    kUdpPunchExtendedWindowAttribute);
 }
+inline bool SupportsUdpPunchMultiAnchor(const std::string& sdp) {
+  return SupportsUdpPunchExtendedWindow(sdp) &&
+         SupportsUniqueIceAttribute(sdp, "a=x-minirtc-udp-punch-multi-anchor:",
+                                   kUdpPunchMultiAnchorAttribute);
+}
 
 inline bool SupportsRelayRenewal(const std::string& sdp) {
   return SupportsUniqueIceAttribute(sdp, "a=x-minirtc-relay-renewal:",
@@ -163,7 +171,9 @@ inline std::string PreserveUdpPunchCapability(const std::string& full,
       full.find("a=x-minirtc-udp-punch-retry:") == std::string::npos &&
       extracted.find("a=x-minirtc-udp-punch-retry:") == std::string::npos &&
       full.find("a=x-minirtc-udp-punch-window:") == std::string::npos &&
-      extracted.find("a=x-minirtc-udp-punch-window:") == std::string::npos)
+      extracted.find("a=x-minirtc-udp-punch-window:") == std::string::npos &&
+      full.find("a=x-minirtc-udp-punch-multi-anchor:") == std::string::npos &&
+      extracted.find("a=x-minirtc-udp-punch-multi-anchor:") == std::string::npos)
     return extracted;
   std::istringstream lines(extracted);
   std::string line, result;
@@ -172,7 +182,8 @@ inline std::string PreserveUdpPunchCapability(const std::string& full,
     if (line.rfind("a=x-minirtc-relay-renewal:", 0) != 0 &&
         line.rfind("a=x-minirtc-udp-punch:", 0) != 0 &&
         line.rfind("a=x-minirtc-udp-punch-retry:", 0) != 0 &&
-        line.rfind("a=x-minirtc-udp-punch-window:", 0) != 0)
+        line.rfind("a=x-minirtc-udp-punch-window:", 0) != 0 &&
+        line.rfind("a=x-minirtc-udp-punch-multi-anchor:", 0) != 0)
       result += line + "\n";
   }
   if (SupportsRelayRenewal(full)) result += std::string(kRelayRenewalAttribute) + "\n";
@@ -181,8 +192,11 @@ inline std::string PreserveUdpPunchCapability(const std::string& full,
     result += std::string(kUdpPunchRetryAttribute) + "\n";
   if (SupportsUdpPunchExtendedWindow(full))
     result += std::string(kUdpPunchExtendedWindowAttribute) + "\n";
+  if (SupportsUdpPunchMultiAnchor(full))
+    result += std::string(kUdpPunchMultiAnchorAttribute) + "\n";
   return result;
 }
+
 
 inline bool HasIceAttribute(const std::string& sdp,
                             const std::string& attribute) {

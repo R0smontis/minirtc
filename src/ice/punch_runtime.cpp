@@ -33,15 +33,50 @@ const char* FamilyName(const NiceAddress& address) {
   const auto version = nice_address_ip_version(&address);
   return version == 4 ? "ipv4" : version == 6 ? "ipv6" : "unknown";
 }
+bool ParseStunMappedIpv4(const uint8_t* data, size_t size,
+                         const std::array<uint8_t, 12>& txid,
+                         std::string& out_ip, uint16_t& out_port) {
+  if (!data || size < 20 || data[0] != 0x01 || data[1] != 0x01 ||
+      data[4] != 0x21 || data[5] != 0x12 || data[6] != 0xa4 ||
+      data[7] != 0x42 || !std::equal(txid.begin(), txid.end(), data + 8))
+    return false;
+  const size_t msg_len = (size_t(data[2]) << 8) | data[3];
+  const size_t end = std::min(size, size_t{20} + msg_len);
+  bool found_mapped = false;
+  for (size_t i = 20; i + 4 <= end;) {
+    const uint16_t attr = (uint16_t(data[i]) << 8) | data[i + 1];
+    const uint16_t len = (uint16_t(data[i + 2]) << 8) | data[i + 3];
+    if (i + 4 + len > end) break;
+    const uint8_t* v = data + i + 4;
+    if ((attr == 0x0020 || (attr == 0x0001 && !found_mapped)) && len >= 8 &&
+        v[1] == 0x01) {
+      const bool xored = attr == 0x0020;
+      const uint16_t raw_port = (uint16_t(v[2]) << 8) | v[3];
+      out_port = xored ? static_cast<uint16_t>(raw_port ^ 0x2112u) : raw_port;
+      const uint8_t b0 = xored ? static_cast<uint8_t>(v[4] ^ 0x21u) : v[4];
+      const uint8_t b1 = xored ? static_cast<uint8_t>(v[5] ^ 0x12u) : v[5];
+      const uint8_t b2 = xored ? static_cast<uint8_t>(v[6] ^ 0xa4u) : v[6];
+      const uint8_t b3 = xored ? static_cast<uint8_t>(v[7] ^ 0x42u) : v[7];
+      out_ip = std::to_string(b0) + "." + std::to_string(b1) + "." +
+               std::to_string(b2) + "." + std::to_string(b3);
+      found_mapped = out_port != 0;
+      if (xored && found_mapped) return true;
+    }
+    i += 4 + ((size_t(len) + 3u) & ~size_t{3});
+  }
+  return found_mapped;
+}
 }  // namespace
 PunchRuntime::PunchRuntime(NiceAgent* a, guint stream, bool offer,
                            uint64_t epoch, const PunchConfig& config,
                            const Keys& keys, Id generation,
                            PunchMappingSnapshot snapshot, int64_t deadline,
-                           uint64_t log_id, uint32_t attempt_limit)
+                           uint64_t log_id, uint32_t attempt_limit,
+                           bool multi_anchor)
     : agent_(a),
       stream_(stream),
       offer_(offer),
+      multi_anchor_(multi_anchor),
       attempt_limit_(attempt_limit),
       epoch_(epoch),
       log_id_(log_id),
@@ -68,8 +103,11 @@ PunchRuntime::PunchRuntime(NiceAgent* a, guint stream, bool offer,
     for (const auto& sample : hello["samples"])
       age = std::max(age, sample["age_ms"].get<int64_t>());
     remote_sample_count_ = static_cast<uint32_t>(hello["samples"].size());
-    if (remote_sample_count_)
-      peer_mapped_port_ = hello["samples"][0]["port"].get<uint16_t>();
+    peer_mapped_ports_.clear();
+    for (const auto& sample : hello["samples"])
+      peer_mapped_ports_.push_back(sample["port"].get<uint16_t>());
+    if (!peer_mapped_ports_.empty())
+      peer_mapped_port_ = peer_mapped_ports_.front();
     remote_snapshot_deadline_ =
         now + local_config_.mapping_sample_max_age_ms - age;
   };
@@ -78,6 +116,13 @@ PunchRuntime::PunchRuntime(NiceAgent* a, guint stream, bool offer,
   };
   hooks.prepare = [this](const Json& p) { return Prepare(p); };
   hooks.poll_prepare = [this]() { return PrepareBatch(); };
+  hooks.anchor_ports = [this]() -> std::vector<uint16_t> {
+    if (!multi_anchor_ || pool_) return {};
+    return anchor_wave_ports_;
+  };
+  hooks.peer_anchor_ports = [this](const std::vector<uint16_t>& ports) {
+    if (multi_anchor_ && pool_ && !ports.empty()) anchor_wave_ports_ = ports;
+  };
   hooks.start = [this](const Id& id, const Json&, int64_t t) { Start(id, t); };
   hooks.stage_changed = [this](const char* stage) {
     LOG_DEBUG("ICE punch session={:016x} event=stage stage={}", log_id_, stage);
@@ -98,7 +143,8 @@ bool PunchRuntime::Begin(int64_t now) {
       snapshot_.local_port, snapshot_.samples.size(), original_deadline_ - now,
       attempt_limit_ > 1);
   auto hello = PunchHello(snapshot_, local_config_, epoch_, now,
-                          original_deadline_ - now, attempt_limit_ > 1);
+                          original_deadline_ - now, attempt_limit_ > 1,
+                          multi_anchor_);
   if (!hello) {
     Stop("ineligible", false);
     return false;
@@ -172,7 +218,12 @@ bool PunchRuntime::Prepare(const Json& p) {
                           agreed_.ice_finish_reserve_ms)
            .probe)
     return reject("budget-or-window");
-  prepare_socket_count_ = pool_ ? agreed_.sockets() : 1;
+  prepare_socket_count_ =
+      pool_ ? agreed_.sockets() : (multi_anchor_ ? kMultiAnchorWaves : 1u);
+  anchor_wave_ports_.clear();
+  anchor_stun_txids_.clear();
+  anchor_stun_sent_ms_ = 0;
+  anchor_stun_retried_ = false;
   NiceCandidate *local = nullptr, *remote = nullptr;
   const NiceAddress* selected_base = nullptr;
   if (nice_agent_get_selected_pair(agent_, stream_, 1, &local, &remote) && local)
@@ -227,10 +278,11 @@ bool PunchRuntime::PeerCandidateAvailable() {
 }
 PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
   using Result = PunchNegotiation::Preparation;
-  // A socket open cannot be preempted. Yield after at most 4 ms or 8 opens
-  // so media I/O and feedback get a dispatch between allocation batches.
-  constexpr int64_t kBatchBudgetUs = 4000;
-  constexpr uint32_t kBatchSocketLimit = 8;
+  // A socket open cannot be preempted. Yield after at most 8 ms or 32 opens
+  // so the 128-socket pool allocates in ~4 ticks (~35 ms) while keeping media
+  // I/O responsive between batches.
+  constexpr int64_t kBatchBudgetUs = 8000;
+  constexpr uint32_t kBatchSocketLimit = 32;
   const int64_t started = g_get_monotonic_time();
   const int64_t now = started / 1000;
   const bool observation_valid =
@@ -275,11 +327,14 @@ PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
         peer_predicted_candidates_);
     lease_ = std::make_unique<PunchRoundLease>(PunchProcessBudget::Shared());
     if (!lease_->id()) return Result::Failed;
-    if (!pool_) {
-      // Sample only what the PROBE allowance can send, before sorting.
+    if (!pool_ && !multi_anchor_) {
+      // Prioritize peer STUN stride/neighborhood ports, then a shuffled
+      // stratified comb covering all CGNAT blocks, then random fill.
       const auto count = std::min(agreed_.target_port_count,
                                   PunchProbeBudget::ProbeLimit(agreed_, kAckReserve));
-      ports_ = SamplePunchPorts(count, excluded_ports_, SecurePunchRandom);
+      ports_ = SamplePunchPortsWithHints(count, excluded_ports_,
+                                         peer_mapped_ports_, SecurePunchRandom);
+
       if (ports_.size() != count) return Result::Failed;
       excluded_ports_.insert(ports_.begin(), ports_.end());
     }
@@ -289,12 +344,13 @@ PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
         log_id_, pool_ ? "pool" : "anchor", Ip(anchor_),
         nice_address_get_port(&anchor_), prepare_socket_count_, ports_.size());
   }
+  const gboolean open_extra = (pool_ || multi_anchor_) ? TRUE : FALSE;
   uint32_t opened = 0;
   while (endpoints_.size() < prepare_socket_count_ &&
          opened < kBatchSocketLimit) {
     Endpoint e{};
-    e.id = nice_agent_punch_open_v1(agent_, stream_, 1, epoch_, &base_, pool_,
-                                    &e.bound);
+    e.id = nice_agent_punch_open_v1(agent_, stream_, 1, epoch_, &base_,
+                                    open_extra, &e.bound);
     if (!e.id) {
       LOG_DEBUG(
           "ICE punch session={:016x} event=prepare-failed reason=socket-open "
@@ -313,8 +369,95 @@ PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
       finished / 1000 >= remote_snapshot_deadline_) {
     return Result::Failed;
   }
-  return endpoints_.size() < prepare_socket_count_ ? Result::Pending
-                                                   : Result::Ready;
+  if (endpoints_.size() < prepare_socket_count_) return Result::Pending;
+  if (multi_anchor_ && !pool_) {
+    if (!anchor_stun_sent_ms_) {
+      anchor_wave_ports_.assign(endpoints_.size(), 0);
+      anchor_stun_txids_.resize(endpoints_.size());
+      SendAnchorStunRequests(finished / 1000, false);
+      return Result::Pending;
+    }
+    size_t mapped = 0;
+    for (uint16_t p : anchor_wave_ports_)
+      if (p) ++mapped;
+    const int64_t elapsed = finished / 1000 - anchor_stun_sent_ms_;
+    if (mapped < endpoints_.size() && !anchor_stun_retried_ && elapsed >= 150) {
+      SendAnchorStunRequests(finished / 1000, true);
+      anchor_stun_retried_ = true;
+    }
+    if (mapped < endpoints_.size() && elapsed < 450) return Result::Pending;
+    if (!mapped) {
+      LOG_INFO(
+          "ICE punch session={:016x} event=prepare-failed "
+          "reason=multi-anchor-stun-timeout",
+          log_id_);
+      return Result::Failed;
+    }
+    // Retain only wave anchor sockets whose mapped IP matched anchor_ip.
+    std::vector<Endpoint> valid_endpoints;
+    std::vector<uint16_t> valid_ports;
+    for (size_t i = 0; i < endpoints_.size(); ++i) {
+      if (anchor_wave_ports_[i]) {
+        valid_endpoints.push_back(endpoints_[i]);
+        valid_ports.push_back(anchor_wave_ports_[i]);
+      }
+    }
+    endpoints_ = std::move(valid_endpoints);
+    anchor_wave_ports_ = std::move(valid_ports);
+    LOG_INFO(
+        "ICE punch session={:016x} event=multi-anchor-ready waves={} ms={}",
+        log_id_, anchor_wave_ports_.size(), elapsed);
+  }
+  return Result::Ready;
+}
+void PunchRuntime::SendAnchorStunRequests(int64_t now_ms, bool retry) {
+  if (snapshot_.samples.empty()) return;
+  const auto& target_sample =
+      (retry && snapshot_.samples.size() > 1) ? snapshot_.samples[1]
+                                              : snapshot_.samples[0];
+  const NiceAddress stun_addr =
+      Address(target_sample.server_ip, target_sample.server_port);
+  for (size_t i = 0; i < endpoints_.size(); ++i) {
+    if (anchor_wave_ports_[i]) continue;
+    uint8_t req[20] = {0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42};
+    if (RAND_bytes(anchor_stun_txids_[i].data(),
+                   static_cast<int>(anchor_stun_txids_[i].size())) != 1)
+      continue;
+    std::copy_n(anchor_stun_txids_[i].begin(), 12, req + 8);
+    nice_agent_punch_send(agent_, stream_, 1, epoch_, endpoints_[i].id,
+                          &stun_addr, req, sizeof(req));
+  }
+  if (!retry) anchor_stun_sent_ms_ = now_ms;
+}
+bool PunchRuntime::HandleAnchorStunResponse(uint64_t handle,
+                                            const uint8_t* bytes, size_t size) {
+  for (size_t i = 0; i < endpoints_.size() && i < anchor_stun_txids_.size();
+       ++i) {
+    if (endpoints_[i].id != handle || anchor_wave_ports_[i]) continue;
+    std::string mapped_ip;
+    uint16_t mapped_port = 0;
+    if (ParseStunMappedIpv4(bytes, size, anchor_stun_txids_[i], mapped_ip,
+                            mapped_port) &&
+        mapped_ip == Ip(anchor_) && mapped_port) {
+      anchor_wave_ports_[i] = mapped_port;
+      return true;
+    }
+  }
+  return false;
+}
+bool PunchRuntime::BuildMultiAnchorWavePorts() {
+  wave_ports_.clear();
+  uint32_t base_phase = 0;
+  if (!SecurePunchRandom(base_phase)) return false;
+  for (size_t w = 0; w < endpoints_.size(); ++w) {
+    auto list = SampleMultiAnchorWavePorts(
+        static_cast<uint32_t>(w), kMultiAnchorProbesPerWave, base_phase,
+        excluded_ports_, peer_mapped_ports_, SecurePunchRandom);
+    if (list.size() != kMultiAnchorProbesPerWave) return false;
+    excluded_ports_.insert(list.begin(), list.end());
+    wave_ports_.push_back(std::move(list));
+  }
+  return !wave_ports_.empty();
 }
 void PunchRuntime::Start(const Id& round, int64_t now) {
   if (stopped_ || budget_) return;
@@ -338,9 +481,28 @@ void PunchRuntime::Start(const Id& round, int64_t now) {
   attempt_ = 1;
   budget_ = std::make_unique<PunchProbeBudget>(agreed_, now, attempt_limit_,
                                                kAckReserve);
-  schedule_ = std::make_unique<PunchRoundRobin>(
-      agreed_, pool_, pool_ ? endpoints_.size() : ports_.size(), now,
-      deadlines_.probe);
+  if (multi_anchor_) {
+    if (pool_ && anchor_wave_ports_.empty()) {
+      anchor_wave_ports_.push_back(nice_address_get_port(&anchor_));
+    }
+    if (!pool_ && !BuildMultiAnchorWavePorts()) {
+      Stop("resources");
+      return;
+    }
+    wave_cycle_start_ms_ = now;
+    active_wave_ = 0;
+    wave_probe_index_ = 0;
+    wave_pool_sweeps_ = 0;
+    LOG_INFO(
+        "ICE punch session={:016x} event=multi-anchor-start role={} waves={} "
+        "wave_ms={} pps={}",
+        log_id_, pool_ ? "pool" : "anchor", anchor_wave_ports_.size(),
+        kMultiAnchorWaveDurationMs, agreed_.probe_pps);
+  } else {
+    schedule_ = std::make_unique<PunchRoundRobin>(
+        agreed_, pool_, pool_ ? endpoints_.size() : ports_.size(), now,
+        deadlines_.probe);
+  }
 }
 void PunchRuntime::Drain() {
   if (draining_ || stopped_) return;
@@ -365,7 +527,9 @@ bool PunchRuntime::StartRetry(int64_t now) {
       MakePunchDeadlines(now, original_deadline_, agreed_.round_duration_ms,
                          agreed_.ice_finish_reserve_ms);
   if (!deadlines.probe) return false;
-  if (!pool_) {
+  if (multi_anchor_) {
+    if (!pool_ && !BuildMultiAnchorWavePorts()) return false;
+  } else if (!pool_) {
     const auto count =
         std::min(agreed_.target_port_count, budget_->probe_limit());
     auto ports = SamplePunchPorts(count, excluded_ports_, SecurePunchRandom);
@@ -384,10 +548,17 @@ bool PunchRuntime::StartRetry(int64_t now) {
   ++attempt_;
   deadlines_ = deadlines;
   draining_ = false;
-  // Late replies remain usable across attempts in the same authenticated round.
-  schedule_ = std::make_unique<PunchRoundRobin>(
-      agreed_, pool_, pool_ ? endpoints_.size() : ports_.size(), now,
-      deadlines_.probe);
+  if (multi_anchor_) {
+    wave_cycle_start_ms_ = now;
+    active_wave_ = 0;
+    wave_probe_index_ = 0;
+    wave_pool_sweeps_ = 0;
+  } else {
+    // Late replies remain usable across attempts in the same authenticated round.
+    schedule_ = std::make_unique<PunchRoundRobin>(
+        agreed_, pool_, pool_ ? endpoints_.size() : ports_.size(), now,
+        deadlines_.probe);
+  }
   return true;
 }
 void PunchRuntime::Stop(const std::string& reason, bool notify) {
@@ -441,8 +612,24 @@ bool PunchRuntime::Tick(int64_t now) {
       return false;
     }
   }
-  if (!draining_ &&
-      (now >= deadlines_.probe || budget_->exhausted() || schedule_->done())) {
+  if (multi_anchor_ && !draining_) {
+    const size_t wave_count = anchor_wave_ports_.size();
+    const size_t target_wave =
+        wave_count && now >= wave_cycle_start_ms_
+            ? static_cast<size_t>((now - wave_cycle_start_ms_) /
+                                  kMultiAnchorWaveDurationMs)
+            : wave_count;
+    if (now >= deadlines_.probe || budget_->exhausted() ||
+        target_wave >= wave_count) {
+      Drain();
+    } else if (target_wave != active_wave_) {
+      active_wave_ = target_wave;
+      wave_probe_index_ = 0;
+      wave_pool_sweeps_ = 0;
+    }
+  } else if (!multi_anchor_ && !draining_ &&
+             (now >= deadlines_.probe || budget_->exhausted() ||
+              schedule_->done())) {
     Drain();
   }
   // At most one bounded burst per event-loop dispatch, ACKs before new probes.
@@ -450,21 +637,54 @@ bool PunchRuntime::Tick(int64_t now) {
     if (!acks_.empty()) {
       auto& ack = acks_.front();
       if (!Emit(ack.handle, ack.to, ack.bytes, now, true)) break;
-      if (pool_) Promote(ack.handle);
+      if (pool_ || multi_anchor_) Promote(ack.handle, &ack.to);
       acks_.pop_front();
       continue;
     }
     if (draining_) break;
-    const auto next = schedule_->Peek(now);
-    if (!next) break;
-    auto& endpoint = endpoints_[pool_ ? *next : 0];
-    if (endpoint.promoted) {
-      schedule_->Commit(now);
-      continue;
+    Endpoint* endpoint_ptr = nullptr;
+    NiceAddress to{};
+    if (multi_anchor_) {
+      if (active_wave_ >= anchor_wave_ports_.size()) break;
+      if (!pool_) {
+        if (active_wave_ >= endpoints_.size() ||
+            active_wave_ >= wave_ports_.size() ||
+            wave_probe_index_ >= wave_ports_[active_wave_].size())
+          break;
+        endpoint_ptr = &endpoints_[active_wave_];
+        if (endpoint_ptr->promoted) {
+          wave_probe_index_ = wave_ports_[active_wave_].size();
+          continue;
+        }
+        to = Address(peer_ip_, wave_ports_[active_wave_][wave_probe_index_]);
+      } else {
+        if (endpoints_.empty() || wave_pool_sweeps_ >= 2) break;
+        const int64_t wave_start =
+            wave_cycle_start_ms_ +
+            static_cast<int64_t>(active_wave_) * kMultiAnchorWaveDurationMs;
+        if (wave_pool_sweeps_ == 1 && now < wave_start + 160) break;
+        endpoint_ptr = &endpoints_[wave_probe_index_];
+        if (endpoint_ptr->promoted) {
+          if (++wave_probe_index_ >= endpoints_.size()) {
+            wave_probe_index_ = 0;
+            ++wave_pool_sweeps_;
+          }
+          continue;
+        }
+        to = Address(Ip(anchor_), anchor_wave_ports_[active_wave_]);
+      }
+    } else {
+      const auto next = schedule_->Peek(now);
+      if (!next) break;
+      endpoint_ptr = &endpoints_[pool_ ? *next : 0];
+      if (endpoint_ptr->promoted) {
+        schedule_->Commit(now);
+        continue;
+      }
+      to = pool_ ? anchor_ : Address(peer_ip_, ports_[*next]);
     }
-    auto to = pool_ ? anchor_ : Address(peer_ip_, ports_[*next]);
     Probe probe;
-    probe.socket = endpoint.id;
+    probe.socket = endpoint_ptr->id;
     if (RAND_bytes(probe.nonce.data(), static_cast<int>(probe.nonce.size())) !=
             1 ||
         !sequence_) {
@@ -474,10 +694,18 @@ bool PunchRuntime::Tick(int64_t now) {
     auto bytes = Encode(
         {Kind::Probe, generation_, round_, sequence_, ProbePayload(probe)},
         offer_ ? keys_.offer_probe : keys_.answer_probe);
-    if (!Emit(endpoint.id, to, bytes, now, false)) break;
+    if (!Emit(endpoint_ptr->id, to, bytes, now, false)) break;
     ++sequence_;
-    outstanding_.emplace(Nonce(probe), Outstanding{endpoint.id, to});
-    schedule_->Commit(now);
+    outstanding_.emplace(Nonce(probe), Outstanding{endpoint_ptr->id, to});
+    if (multi_anchor_) {
+      ++wave_probe_index_;
+      if (pool_ && wave_probe_index_ >= endpoints_.size()) {
+        wave_probe_index_ = 0;
+        ++wave_pool_sweeps_;
+      }
+    } else {
+      schedule_->Commit(now);
+    }
   }
   return !stopped_;
 }
@@ -507,28 +735,30 @@ bool PunchRuntime::Emit(uint64_t handle, const NiceAddress& to,
   }
   return true;  // Attempt committed even if the kernel rejects the send.
 }
-bool PunchRuntime::Promote(uint64_t id) {
-  if (!pool_ || stopped_) return false;
+bool PunchRuntime::Promote(uint64_t id, const NiceAddress* remote_override) {
+  if ((!pool_ && !multi_anchor_) || stopped_) return false;
   auto it = std::find_if(endpoints_.begin(), endpoints_.end(),
                          [&](const Endpoint& e) { return e.id == id; });
   if (it == endpoints_.end() || it->promoted ||
       promoted_ >= agreed_.promoted_endpoint_limit)
     return false;
-  if (!nice_agent_punch_promote(agent_, stream_, 1, epoch_, id, &anchor_)) {
+  const NiceAddress& remote = remote_override ? *remote_override : anchor_;
+  if (!nice_agent_punch_promote(agent_, stream_, 1, epoch_, id, &remote)) {
     if (++promotion_failures_ == 1)
       LOG_DEBUG(
           "ICE punch session={:016x} event=promotion-failed local_port={} "
-          "anchor={}:{}",
-          log_id_, nice_address_get_port(&it->bound), Ip(anchor_),
-          nice_address_get_port(&anchor_));
+          "remote={}:{}",
+          log_id_, nice_address_get_port(&it->bound), Ip(remote),
+          nice_address_get_port(&remote));
     return false;
   }
   it->promoted = true;
   ++promoted_;
-  LOG_DEBUG(
-      "ICE punch session={:016x} event=promoted local_port={} anchor={}:{}",
-      log_id_, nice_address_get_port(&it->bound), Ip(anchor_),
-      nice_address_get_port(&anchor_));
+  LOG_INFO(
+      "ICE punch session={:016x} event=promoted role={} local_port={} "
+      "remote={}:{}",
+      log_id_, pool_ ? "pool" : "anchor", nice_address_get_port(&it->bound),
+      Ip(remote), nice_address_get_port(&remote));
   return true;
 }
 void PunchRuntime::Control(const uint8_t* data, size_t size, int64_t now) {
@@ -539,17 +769,32 @@ void PunchRuntime::Control(const uint8_t* data, size_t size, int64_t now) {
 void PunchRuntime::Direct(uint64_t epoch, uint64_t handle,
                           const NiceCandidate* packet, const uint8_t* bytes,
                           size_t size, int64_t now) {
-  if (stopped_ || !budget_ || now >= deadlines_.finish || epoch != epoch_ ||
-      !packet)
+  if (stopped_ || epoch != epoch_ || !packet) return;
+  // Multi-anchor STUN Binding Responses arrive during PrepareBatch(), before
+  // probing starts (!budget_).
+  if (multi_anchor_ && !pool_ && !budget_ && size >= 20 && bytes[0] == 0x01 &&
+      bytes[1] == 0x01) {
+    HandleAnchorStunResponse(handle, bytes, size);
     return;
+  }
+  if (!budget_ || now >= deadlines_.finish) return;
   ++direct_rx_;
   auto it = std::find_if(endpoints_.begin(), endpoints_.end(),
                          [&](const Endpoint& e) { return e.id == handle; });
   if (it == endpoints_.end() ||
       !nice_address_equal(&it->bound, &packet->base_addr) ||
-      Ip(packet->addr) != peer_ip_ ||
-      (pool_ && !nice_address_equal(&packet->addr, &anchor_)))
+      Ip(packet->addr) != peer_ip_)
     return;
+  if (pool_) {
+    const uint16_t from_port =
+        static_cast<uint16_t>(nice_address_get_port(&packet->addr));
+    const bool valid_anchor =
+        multi_anchor_
+            ? (std::find(anchor_wave_ports_.begin(), anchor_wave_ports_.end(),
+                         from_port) != anchor_wave_ports_.end())
+            : nice_address_equal(&packet->addr, &anchor_);
+    if (!valid_anchor) return;
+  }
   auto p = Decode(bytes, size, offer_ ? keys_.answer_probe : keys_.offer_probe,
                   Domain::Probe, generation_);
   if (!p || p->round != round_) {
@@ -569,15 +814,16 @@ void PunchRuntime::Direct(uint64_t epoch, uint64_t handle,
       return;
     outstanding_.erase(found);
     ++acks_matched_;
-    Promote(handle);
+    Promote(handle, &packet->addr);
   } else {
     if (++probes_rx_ == 1)
-      LOG_DEBUG(
-          "ICE punch session={:016x} event=first-valid-probe local_port={} "
-          "peer={}:{}",
-          log_id_, nice_address_get_port(&it->bound), Ip(packet->addr),
+      LOG_INFO(
+          "ICE punch session={:016x} event=first-valid-probe role={} "
+          "local_port={} peer={}:{}",
+          log_id_, pool_ ? "pool" : "anchor",
+          nice_address_get_port(&it->bound), Ip(packet->addr),
           nice_address_get_port(&packet->addr));
-    if (acks_.size() >= 8 || !sequence_) return;
+    if (acks_.size() >= 12 || !sequence_) return;
     const auto cached = ack_cache_.find(p->sequence);
     if (cached != ack_cache_.end()) {
       acks_.push_back(cached->second);
@@ -588,7 +834,11 @@ void PunchRuntime::Direct(uint64_t epoch, uint64_t handle,
     Ack response{handle, packet->addr, std::move(ack)};
     if (ack_cache_.size() == 256) ack_cache_.erase(ack_cache_.begin());
     ack_cache_.emplace(p->sequence, response);
-    acks_.push_back(std::move(response));
+    acks_.push_back(response);
+    // Queue a second redundant ACK in multi-anchor mode to defeat single-packet
+    // UDP loss on the winning pinhole while simultaneously triggering ICE check.
+    if (multi_anchor_ && acks_.size() < 12) acks_.push_back(std::move(response));
   }
 }
+
 }  // namespace minirtc

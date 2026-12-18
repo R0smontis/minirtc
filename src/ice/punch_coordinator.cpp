@@ -48,7 +48,7 @@ void PunchNegotiation::Pending(Kind kind, const Bytes& bytes, int64_t now) {
   pending_ = bytes;
   pending_kind_ = kind;
   retries_ = 0;
-  retry_at_ = now + 200;
+  retry_at_ = now + 100;
   Emit(bytes);
 }
 bool PunchNegotiation::Begin(const Json& hello, int64_t now, int64_t deadline) {
@@ -106,8 +106,9 @@ void PunchNegotiation::Tick(int64_t now) {
   // can strand the responder without the snapshot whose digest PREPARE names.
   if (pending_kind_ == Kind::Prepare && !Emit(hello_)) return;
   if (!Emit(pending_)) return;
-  constexpr int waits[] = {400, 800, 800};
+  constexpr int waits[] = {200, 400, 600};
   retry_at_ = now + waits[retries_++];
+
 }
 void PunchNegotiation::Start(int64_t now) {
   if (state_ == State::Probing || state_ == State::Stopped) return;
@@ -132,8 +133,12 @@ void PunchNegotiation::FinishPreparation(int64_t now) {
     Emit(hello_);
     Pending(Kind::Prepare, prepare_, now);
   } else {
-    ready_ =
-        Make(Kind::Ready, {{"digest", digest_}, {"budget", plan_["budget"]}});
+    Json ready_json = {{"digest", digest_}, {"budget", plan_["budget"]}};
+    if (hooks_.anchor_ports) {
+      const auto ports = hooks_.anchor_ports();
+      if (!ports.empty()) ready_json["anchor_ports"] = ports;
+    }
+    ready_ = Make(Kind::Ready, ready_json);
     SetState(State::Ready);
     Pending(Kind::Ready, ready_, now);
   }
@@ -228,7 +233,16 @@ void PunchNegotiation::Receive(const uint8_t* data, size_t size, int64_t now) {
     if (value["digest"] != digest_ || value["budget"] != plan_["budget"])
       return;
     if (state_ == State::Preparing) {
-      start_ = Make(Kind::Start, {{"digest", digest_}});
+      if (value.contains("anchor_ports") && hooks_.peer_anchor_ports) {
+        hooks_.peer_anchor_ports(
+            value["anchor_ports"].get<std::vector<uint16_t>>());
+      }
+      Json start_json = {{"digest", digest_}};
+      if (hooks_.anchor_ports) {
+        const auto ports = hooks_.anchor_ports();
+        if (!ports.empty()) start_json["anchor_ports"] = ports;
+      }
+      start_ = Make(Kind::Start, start_json);
       Start(now);
       Pending(Kind::Start, start_, now);
     } else if (state_ == State::Probing && !start_.empty())
@@ -239,6 +253,10 @@ void PunchNegotiation::Receive(const uint8_t* data, size_t size, int64_t now) {
     if (value["digest"] != digest_) return;
     if (state_ == State::Ready) {
       pending_.clear();
+      if (value.contains("anchor_ports") && hooks_.peer_anchor_ports) {
+        hooks_.peer_anchor_ports(
+            value["anchor_ports"].get<std::vector<uint16_t>>());
+      }
       started_ = Make(Kind::Started, {{"digest", digest_}});
       Start(now);
       Emit(started_);
@@ -246,6 +264,7 @@ void PunchNegotiation::Receive(const uint8_t* data, size_t size, int64_t now) {
       Emit(started_);
     return;
   }
+
   if (kind == Kind::Started && offer_ && state_ == State::Probing &&
       value["digest"] == digest_) {
     pending_.clear();

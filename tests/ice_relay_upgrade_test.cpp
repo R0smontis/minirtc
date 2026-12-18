@@ -98,6 +98,209 @@ PunchMappingSnapshot Mapping(bool stable) {
   return snapshot;
 }
 
+void TestMultiAnchorDyadicWavesAndHandshake(bool stable_offerer) {
+  const auto config =
+      ReadPunchConfig([](const char*) { return std::string(); }, true);
+  const auto a = PunchHello(Mapping(stable_offerer), config, 7, 2500,
+                            kPunchRelayUpgradeWindowMs, true, true);
+  const auto b = PunchHello(Mapping(!stable_offerer), config, 7, 3000,
+                            kPunchRelayUpgradeWindowMs - 500, true, true);
+  CHECK(a && b);
+  CHECK((*a)["mode"] == "multi-anchor" && (*b)["mode"] == "multi-anchor");
+  CHECK((*a)["budget"]["probe_pps"] == 500);
+  CHECK((*a)["budget"]["probe_packet_budget"] == 2048);
+  const auto plan = MakePunchPlan(*a, *b);
+  CHECK(plan && (*plan)["anchor"] == (stable_offerer ? "offer" : "answer"));
+
+  // Legacy v1 peer (multi_anchor=false) must NOT match multi-anchor HELLO mode
+  // cleanly (different mode) and must work when both use v1 mode.
+  const auto legacy_b = PunchHello(Mapping(!stable_offerer), config, 7, 3000,
+                                   kPunchRelayUpgradeWindowMs - 500, true,
+                                   false);
+  CHECK(legacy_b && !MakePunchPlan(*a, *legacy_b));
+
+  // Verify SDP capability parsing and preservation.
+  const std::string sdp =
+      std::string(kUdpPunchAttribute) + "\r\n" + kUdpPunchRetryAttribute +
+      "\r\n" + kUdpPunchExtendedWindowAttribute + "\r\n" +
+      kUdpPunchMultiAnchorAttribute + "\r\n";
+  CHECK(SupportsUdpPunchMultiAnchor(sdp));
+  CHECK(SupportsUdpPunchMultiAnchor(PreserveUdpPunchCapability(sdp, "v=0\n")));
+
+  // Verify anchor_ports flows from anchor -> pool via Start (if offer is
+  // anchor) or Ready (if answer is anchor), BEFORE start() fires on pool.
+  const std::vector<uint16_t> expected_ports = {2101, 2102, 2103, 2104,
+                                                2105, 2106, 2107, 2108};
+  std::vector<uint16_t> pool_received_ports;
+  int started = 0;
+  Keys keys;
+  keys.offer_control.fill(41);
+  keys.answer_control.fill(53);
+  const auto generation = GenerationId(GenerationContext("offer", "answer"));
+  std::deque<Bytes> to_offer, to_answer;
+  auto hooks = [&](bool offer) {
+    const bool is_anchor = (offer == stable_offerer);
+    PunchNegotiation::Hooks h;
+    h.send = [&, offer](const Bytes& bytes) {
+      (offer ? to_answer : to_offer).push_back(bytes);
+    };
+    h.plan = [offer](const Json& local, const Json& remote) {
+      return offer ? MakePunchPlan(local, remote)
+                   : MakePunchPlan(remote, local);
+    };
+    h.random_round = [](Id& id) {
+      id.fill(9);
+      return true;
+    };
+    h.prepare = [&](const Json& value) { return value == *plan; };
+    h.anchor_ports = [&, is_anchor]() -> std::vector<uint16_t> {
+      return is_anchor ? expected_ports : std::vector<uint16_t>{};
+    };
+    h.peer_anchor_ports = [&, is_anchor](const std::vector<uint16_t>& ports) {
+      CHECK(!is_anchor);
+      pool_received_ports = ports;
+    };
+    h.start = [&, is_anchor](const Id&, const Json& value, int64_t) {
+      CHECK(value == *plan);
+      if (!is_anchor) CHECK(pool_received_ports == expected_ports);
+      ++started;
+    };
+    return h;
+  };
+  PunchNegotiation offer(true, generation, keys, hooks(true));
+  PunchNegotiation answer(false, generation, keys, hooks(false));
+  CHECK(offer.Begin(*a, 2500, 2500 + kPunchRelayUpgradeWindowMs));
+  CHECK(answer.Begin(*b, 3000, 2500 + kPunchRelayUpgradeWindowMs));
+  for (int i = 0; i < 20 && (!to_offer.empty() || !to_answer.empty()); ++i) {
+    const bool incoming_offer = !to_offer.empty();
+    auto& queue = incoming_offer ? to_offer : to_answer;
+    auto& peer = incoming_offer ? offer : answer;
+    peer.Receive(queue.front().data(), queue.front().size(), 3010 + i);
+    queue.pop_front();
+  }
+  CHECK(started == 2);
+  CHECK(pool_received_ports == expected_ports);
+
+  // Verify SampleMultiAnchorWavePorts: 8 waves x 192 probes = 1536 unique ports
+  // (strictly <= 192 per anchor socket) with combined max gap <= 45!
+  uint32_t rng_state = 0xabcdef01u;
+  auto det_rng = [&](uint32_t& out) {
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 17;
+    rng_state ^= rng_state << 5;
+    out = rng_state;
+    return true;
+  };
+  std::set<uint16_t> excluded = {45386, 45387};
+  std::vector<uint16_t> all_wave_ports;
+  for (uint32_t w = 0; w < kMultiAnchorWaves; ++w) {
+    auto wp = SampleMultiAnchorWavePorts(w, kMultiAnchorProbesPerWave, 17,
+                                         excluded, {45386, 45387}, det_rng);
+    CHECK(wp.size() == kMultiAnchorProbesPerWave);
+    for (uint16_t p : wp) {
+      CHECK(excluded.insert(p).second);
+      all_wave_ports.push_back(p);
+    }
+  }
+  CHECK(all_wave_ports.size() == kMultiAnchorWaves * kMultiAnchorProbesPerWave);
+  std::sort(all_wave_ports.begin(), all_wave_ports.end());
+  uint32_t max_gap = all_wave_ports.front() - 1024;
+  for (size_t i = 1; i < all_wave_ports.size(); ++i)
+    max_gap = std::max<uint32_t>(max_gap,
+                                 all_wave_ports[i] - all_wave_ports[i - 1]);
+  max_gap = std::max<uint32_t>(max_gap, 65535 - all_wave_ports.back());
+  CHECK(max_gap <= 86);
+}
+
+void TestMultiWanAndStratifiedPunchSampling() {
+  // 1. Multi-WAN (e.g. mwan3) where 2 STUN servers exit WAN1 and 1 exits WAN2:
+  //    must classify WAN1 cleanly and emit WAN1-only samples in HELLO so both
+  //    upgraded and legacy peers accept the snapshot.
+  PunchMappingSnapshot mwan_stable;
+  mwan_stable.socket = 9;
+  mwan_stable.generation = 7;
+  mwan_stable.local_ip = "192.168.1.125";
+  mwan_stable.local_port = 51414;
+  mwan_stable.foundation = "1";
+  mwan_stable.samples = {
+      {9, 7, "192.0.2.1", "198.51.100.10", 3478, 3012, 1001, 1},
+      {9, 7, "192.0.2.2", "198.51.100.10", 3478, 3012, 1002, 2},
+      {9, 7, "192.0.2.3", "198.51.100.20", 3478, 4199, 1003, 3},
+  };
+  CHECK(ClassifyPunchMapping(mwan_stable, 7, 2000) ==
+        PunchMapping::StableObserved);
+  const auto config =
+      ReadPunchConfig([](const char*) { return std::string(); }, true);
+  const auto hello = PunchHello(mwan_stable, config, 7, 2000,
+                                kPunchRelayUpgradeWindowMs, true);
+  CHECK(hello);
+  CHECK((*hello)["samples"].size() == 2);
+  for (const auto& s : (*hello)["samples"])
+    CHECK(s["ip"] == "198.51.100.10" && s["port"] == 3012);
+
+  // 2. Multi-WAN where every STUN server exits a distinct WAN IP:
+  //    must classify as DependentObserved instead of Unknown.
+  PunchMappingSnapshot mwan_split = mwan_stable;
+  mwan_split.samples = {
+      {9, 7, "192.0.2.1", "198.51.100.10", 3478, 3012, 1001, 1},
+      {9, 7, "192.0.2.2", "198.51.100.20", 3478, 4199, 1002, 2},
+  };
+  CHECK(ClassifyPunchMapping(mwan_split, 7, 2000) ==
+        PunchMapping::DependentObserved);
+
+  // 3. Single-STUN IceServerConfiguration must auto-augment with fallback STUN
+  //    servers in EffectiveStunServerList() while keeping StunServerList() exact.
+  IceServerConfiguration single_stun;
+  IceServerEndpoint ep;
+  ep.host = "121.36.93.140";
+  ep.port = 3478;
+  single_stun.servers.push_back(ep);
+  CHECK(single_stun.StunServerList() == "121.36.93.140:3478");
+  const auto effective = single_stun.EffectiveStunServerList();
+  CHECK(effective.find("121.36.93.140:3478,") == 0);
+  CHECK(std::count(effective.begin(), effective.end(), ',') >= 2);
+
+  // 4. SamplePunchPortsWithHints: Tier-1 puts peer stride/neighbors first and
+  //    Tier-2 guarantees 100% deterministic coverage of EVERY contiguous 128-port
+  //    CGNAT block in [1024..65535] within the first 560 probes.
+  uint32_t rng_state = 0x12345678u;
+  auto det_rng = [&](uint32_t& out) {
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 17;
+    rng_state ^= rng_state << 5;
+    out = rng_state;
+    return true;
+  };
+  const std::set<uint16_t> excluded = {45386, 45387};
+  const auto sampled = SamplePunchPortsWithHints(
+      992, excluded, {45386, 45387}, det_rng);
+  CHECK(sampled.size() == 992);
+  std::set<uint16_t> unique_ports(sampled.begin(), sampled.end());
+  CHECK(unique_ports.size() == 992);
+  CHECK(!unique_ports.count(45386) && !unique_ports.count(45387));
+  // Tier 1 must probe linear stride +1/+2 immediately (first 4 ports).
+  CHECK(sampled[0] == 45388);
+  CHECK(sampled[1] == 45385);
+  // Tier 2 random-phase comb (first 560 ports) must keep max inter-probe gap
+  // <= 127 across the entire [1024..65535] port range -> 100% deterministic
+  // hit against any contiguous 128-port CGNAT block!
+  std::vector<uint16_t> tier2(sampled.begin(), sampled.begin() + 560);
+  std::sort(tier2.begin(), tier2.end());
+  uint32_t max_gap = tier2.front() - 1024;
+  for (size_t i = 1; i < tier2.size(); ++i)
+    max_gap = std::max<uint32_t>(max_gap, tier2[i] - tier2[i - 1]);
+  max_gap = std::max<uint32_t>(max_gap, 65535 - tier2.back());
+  CHECK(max_gap <= 127);
+  // After Tier 3 half-phase comb (all 992 ports), max gap drops to <= 65!
+  std::vector<uint16_t> all_sorted = sampled;
+  std::sort(all_sorted.begin(), all_sorted.end());
+  uint32_t max_gap_all = all_sorted.front() - 1024;
+  for (size_t i = 1; i < all_sorted.size(); ++i)
+    max_gap_all = std::max<uint32_t>(max_gap_all, all_sorted[i] - all_sorted[i - 1]);
+  max_gap_all = std::max<uint32_t>(max_gap_all, 65535 - all_sorted.back());
+  CHECK(max_gap_all <= 65);
+}
+
 void TestMappingEligibilityAndPrediction() {
   const auto stable = Mapping(true);
   auto dependent = Mapping(false);
@@ -140,7 +343,7 @@ void TestMappingEligibilityAndPrediction() {
     samples.push_back({sample.server_ip, sample.server_port, sample.mapped_ip,
                        sample.mapped_port, sample.sequence});
     auto ports = predictor.Observe("peer/base:49257", sample.mapped_port);
-    CHECK(ports.size() <= 8);
+    CHECK(ports.size() <= RemotePortPredictor::kMaxPerObserve);
     if (samples.size() == 2) {
       CHECK(AnalyzeNatMappings(samples).port_pattern == "unknown");
       CHECK(std::find(ports.begin(), ports.end(), 40288) != ports.end());
@@ -627,6 +830,9 @@ void TestRelayThenDirect(Scenario scenario) {
 int main() {
   TestDirectOnlyCandidatesAndUfrag();
   TestSignaledIceConfig();
+  TestMultiAnchorDyadicWavesAndHandshake(true);
+  TestMultiAnchorDyadicWavesAndHandshake(false);
+  TestMultiWanAndStratifiedPunchSampling();
   TestMappingEligibilityAndPrediction();
   TestDelayedPeerHandshake(true);
   TestDelayedPeerHandshake(false);

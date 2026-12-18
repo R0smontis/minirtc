@@ -37,7 +37,13 @@ class PunchNegotiation {
     // Optional incremental preparation. Called once per owning-context tick;
     // PREPARE/READY are sent only after all local resources are ready.
     std::function<Preparation()> poll_prepare;
+    // Optional multi-anchor wave ports produced during PrepareBatch() on the
+    // anchor side and delivered to the pool side in Ready (if answer is anchor)
+    // or Start (if offer is anchor), before start() fires.
+    std::function<std::vector<uint16_t>()> anchor_ports;
+    std::function<void(const std::vector<uint16_t>&)> peer_anchor_ports;
     std::function<void(const punch::Id&, const punch::Json&, int64_t)> start;
+
     std::function<void(const std::string&)> stop;
     std::function<bool(punch::Id&)> random_round;
     std::function<void(const char*)> stage_changed;

@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <map>
 #include <nlohmann/json.hpp>
+#include <set>
+
 #include <regex>
 
 #include "ice_utils.h"
@@ -84,6 +86,44 @@ struct IceServerConfiguration {
     }
     return endpoints;
   }
+
+  // Ensures at least two distinct STUN endpoints are probed on the same UDP
+  // socket so NAT classification, port prediction, and UDP hole punching work
+  // even when connected to a server configured with only a single STUN host.
+  std::string EffectiveStunServerList() const {
+    std::vector<std::string> list;
+    std::set<std::string> seen;
+    auto add = [&](const std::string& host, uint16_t port) {
+      if (list.size() >= 8) return;
+      const auto ep = StunEndpoint{host, port}.ToString();
+      std::string key = ep;
+      std::transform(key.begin(), key.end(), key.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (seen.insert(key).second) list.push_back(ep);
+    };
+    for (const auto& server : servers) {
+      if (server.turn) continue;
+      add(server.host, server.port);
+    }
+    if (list.size() < 2) {
+      static constexpr const char* kFallbackStunHosts[] = {
+          "stun.miwifi.com",
+          "stun.chat.bilibili.com",
+          "stun.hitv.com",
+      };
+      for (const char* host : kFallbackStunHosts) {
+        if (list.size() >= 4) break;
+        add(host, 3478);
+      }
+    }
+    std::string endpoints;
+    for (const auto& ep : list) {
+      if (!endpoints.empty()) endpoints += ',';
+      endpoints += ep;
+    }
+    return endpoints;
+  }
+
 
   bool Fresh(int64_t now = IceUnixTime()) const {
     if (expires_at <= now + 5) return false;

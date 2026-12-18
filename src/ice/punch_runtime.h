@@ -22,7 +22,8 @@ class PunchRuntime {
   PunchRuntime(NiceAgent*, guint stream, bool offer, uint64_t epoch,
                const PunchConfig&, const punch::Keys&, punch::Id,
                PunchMappingSnapshot snapshot, int64_t deadline_ms,
-               uint64_t log_id, uint32_t attempt_limit);
+               uint64_t log_id, uint32_t attempt_limit,
+               bool multi_anchor = false);
   ~PunchRuntime();
   bool Begin(int64_t now_ms);
   bool Tick(int64_t now_ms);
@@ -54,12 +55,18 @@ class PunchRuntime {
   bool StartRetry(int64_t now_ms);
   bool Emit(uint64_t, const NiceAddress&, const punch::Bytes&, int64_t,
             bool ack);
-  bool Promote(uint64_t);
+  bool Promote(uint64_t, const NiceAddress* remote_override = nullptr);
+  void SendAnchorStunRequests(int64_t now_ms, bool retry);
+  bool HandleAnchorStunResponse(uint64_t handle, const uint8_t* bytes,
+                                size_t size);
+  bool BuildMultiAnchorWavePorts();
   bool DirectSelected();
   guint QueryBaseInterface();
   bool BaseAlive(bool refresh_interface = false);
   uint32_t remote_sample_count_ = 0;
   uint16_t peer_mapped_port_ = 0;
+  std::vector<uint16_t> peer_mapped_ports_;
+
   uint32_t peer_udp_candidates_ = 0, peer_host_candidates_ = 0;
   uint32_t peer_srflx_candidates_ = 0, peer_predicted_candidates_ = 0;
   uint32_t negative_send_errors_ = 0, short_send_errors_ = 0;
@@ -69,7 +76,18 @@ class PunchRuntime {
   bool base_interface_alive_ = false;
   NiceAgent* agent_;
   guint stream_;
-  bool offer_, pool_ = false, stopped_ = false, draining_ = false;
+  bool offer_, multi_anchor_ = false, pool_ = false, stopped_ = false,
+       draining_ = false;
+  std::vector<uint16_t> anchor_wave_ports_;
+  std::vector<std::array<uint8_t, 12>> anchor_stun_txids_;
+  int64_t anchor_stun_sent_ms_ = 0;
+  bool anchor_stun_retried_ = false;
+  std::vector<std::vector<uint16_t>> wave_ports_;
+  int64_t wave_cycle_start_ms_ = 0;
+  size_t active_wave_ = 0;
+  size_t wave_probe_index_ = 0;
+  uint32_t wave_pool_sweeps_ = 0;
+
   const uint32_t attempt_limit_;
   uint32_t attempt_ = 0;
   uint64_t epoch_;

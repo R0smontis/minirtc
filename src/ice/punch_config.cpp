@@ -9,13 +9,14 @@ bool PunchConfig::Validate() const {
   if (trigger_delay_ms > 15000 || !mapping_sample_max_age_ms ||
       mapping_sample_max_age_ms > 15000 || !pool_size || pool_size > 128 ||
       !target_port_count || target_port_count > 1024 || !probe_pps ||
-      probe_pps > 200 || !burst_packets || burst_packets > 8 ||
+      probe_pps > 600 || !burst_packets || burst_packets > 32 ||
       !pool_probe_rounds || pool_probe_rounds > 3 || !round_duration_ms ||
       round_duration_ms > 15000 || ice_finish_reserve_ms < 3000 ||
       ice_finish_reserve_ms > 15000 || !probe_packet_budget ||
-      probe_packet_budget > 1024 || !control_packet_budget ||
+      probe_packet_budget > 2048 || !control_packet_budget ||
       control_packet_budget > 48 || !promoted_endpoint_limit ||
       promoted_endpoint_limit > 8)
+
     return false;
   return true;
 }

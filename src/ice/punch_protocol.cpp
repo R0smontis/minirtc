@@ -68,6 +68,12 @@ bool Endpoint(const Json& j) {
   return Fields(j, {"ip", "port"}) && Ip(j["ip"]) &&
          Number(j["port"], 1, 65535);
 }
+bool AnchorPorts(const Json& j) {
+  if (!j.is_array() || j.empty() || j.size() > kMultiAnchorWaves) return false;
+  for (const auto& p : j)
+    if (!Number(p, 1, 65535)) return false;
+  return true;
+}
 bool Budget(const Json& j) {
   return Fields(j, {"pool_size", "target_port_count", "probe_pps",
                     "burst_packets", "pool_probe_rounds", "round_duration_ms",
@@ -75,11 +81,11 @@ bool Budget(const Json& j) {
                     "control_packet_budget", "promoted_endpoint_limit"}) &&
          Number(j["pool_size"], 1, 128) &&
          Number(j["target_port_count"], 1, 1024) &&
-         Number(j["probe_pps"], 1, 200) && Number(j["burst_packets"], 1, 8) &&
+         Number(j["probe_pps"], 1, 600) && Number(j["burst_packets"], 1, 32) &&
          Number(j["pool_probe_rounds"], 1, 3) &&
          Number(j["round_duration_ms"], 1, 15000) &&
          Number(j["ice_finish_reserve_ms"], 3000, 15000) &&
-         Number(j["probe_packet_budget"], 1, 1024) &&
+         Number(j["probe_packet_budget"], 1, 2048) &&
          Number(j["control_packet_budget"], 1, 48) &&
          Number(j["promoted_endpoint_limit"], 1, 8);
 }
@@ -89,7 +95,8 @@ bool Schema(Kind kind, const Json& j) {
       if (!Fields(j, {"base", "samples", "budget", "remaining_ms", "mode"}) ||
           !Budget(j["budget"]) ||
           !Number(j["remaining_ms"], 1, kPunchRelayUpgradeWindowMs) ||
-          (j["mode"] != "pool-wide" && j["mode"] != "pool-wide-retry"))
+          (j["mode"] != "pool-wide" && j["mode"] != "pool-wide-retry" &&
+           j["mode"] != "multi-anchor"))
         return false;
       const auto& base = j["base"];
       if (!Fields(base, {"ip", "port", "socket", "foundation", "component"}) ||
@@ -117,10 +124,23 @@ bool Schema(Kind kind, const Json& j) {
              Endpoint(j["anchor_endpoint"]) && Ip(j["peer_ip"]) &&
              Budget(j["budget"]) && Number(j["duration_ms"], 1, 15000) &&
              HexDigest(j["offer_hello"]) && HexDigest(j["answer_hello"]);
-    case Kind::Ready:
-      return Fields(j, {"digest", "budget"}) && HexDigest(j["digest"]) &&
-             Budget(j["budget"]);
-    case Kind::Start:
+    case Kind::Ready: {
+      const bool base = j.is_object() && j.contains("digest") &&
+                        j.contains("budget") && HexDigest(j["digest"]) &&
+                        Budget(j["budget"]);
+      if (!base) return false;
+      if (j.size() == 2) return true;
+      return j.size() == 3 && j.contains("anchor_ports") &&
+             AnchorPorts(j["anchor_ports"]);
+    }
+    case Kind::Start: {
+      const bool base =
+          j.is_object() && j.contains("digest") && HexDigest(j["digest"]);
+      if (!base) return false;
+      if (j.size() == 1) return true;
+      return j.size() == 2 && j.contains("anchor_ports") &&
+             AnchorPorts(j["anchor_ports"]);
+    }
     case Kind::Started:
       return Fields(j, {"digest"}) && HexDigest(j["digest"]);
     case Kind::Cancel:

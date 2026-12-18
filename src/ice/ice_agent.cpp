@@ -377,6 +377,9 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
       const auto local_summary = PreferUnscopedLocalAddresses(agent);
       std::lock_guard<std::mutex> filter_lock(remote_candidate_filter_mutex_);
       remote_candidate_filter_.Reset(local_summary);
+      // Disable ICE-TCP host candidates in managed mode so connectivity checks
+      // focus on UDP + TURN/UDP + TURN/TCP without wasting pairs on TCP host.
+      g_object_set(agent, "ice-tcp", FALSE, nullptr);
     }
 
     // The preference window starts on the first check, independently of
@@ -402,7 +405,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
     if (!direct_policy_.enabled() && !IsTurnForced(turn_mode_)) {
       if (g_object_class_find_property(G_OBJECT_GET_CLASS(agent),
                                        "stun-servers")) {
-        const auto endpoints = ice_config_.StunServerList();
+        const auto endpoints = ice_config_.EffectiveStunServerList();
         if (!endpoints.empty()) {
           g_object_set(agent, "stun-servers", endpoints.c_str(), nullptr);
           g_signal_connect(agent, "stun-mapping", G_CALLBACK(OnStunMappingStatic),
@@ -432,8 +435,8 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
     const bool enable_upnp =
         !direct_policy_.enabled() && !IsTurnForced(turn_mode_);
     g_object_set(agent, "upnp", enable_upnp,
-                 "upnp-timeout", 3000u, nullptr);
-    LOG_DEBUG("ICE UPnP mapping [{}], discovery timeout 3000 ms",
+                 "upnp-timeout", 800u, nullptr);
+    LOG_DEBUG("ICE UPnP mapping [{}], discovery timeout 800 ms",
              enable_upnp);
 #endif
 
@@ -729,8 +732,11 @@ std::string IceAgent::GenerateLocalSdp() {
   if (CanAdvertiseUdpPunch()) {
     local_sdp_ += std::string(kUdpPunchAttribute) + "\r\n" +
                   kUdpPunchRetryAttribute + "\r\n" +
-                  kUdpPunchExtendedWindowAttribute + "\r\n" +
-                  kUdpPunchFingerprintAttribute + "sha-256 " +
+                  kUdpPunchExtendedWindowAttribute + "\r\n";
+    if (nice_agent_punch_get_v1_abi() >= 3) {
+      local_sdp_ += std::string(kUdpPunchMultiAnchorAttribute) + "\r\n";
+    }
+    local_sdp_ += std::string(kUdpPunchFingerprintAttribute) + "sha-256 " +
                   dtls_fingerprint_ + "\r\n";
   }
   return local_sdp_;
@@ -856,15 +862,18 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
   punch_attempt_limit_ = limits.attempts;
   relay_renewable_ = limits.renewable;
   punch_remote_supported_ = punch_enabled;
+  punch_multi_anchor_ = punch_enabled && nice_agent_punch_get_v1_abi() >= 3 &&
+                        SupportsUdpPunchMultiAnchor(remote_sdp);
   LOG_INFO(
       "ICE punch session={:016x} event=negotiated sdp_role={} "
       "upgrade_window_ms={} peer_upgrade={} forced_relay={} reliable={} "
       "backend_abi={} local_support={} peer_support={} enabled={} retry={} "
-      "attempt_limit={}",
+      "multi_anchor={} attempt_limit={}",
       log_id, punch_offer_peer_ ? "offer" : "answer", limits.window_ms,
       SupportsRelayUpgrade(remote_sdp), IsTurnForced(turn_mode_),
       use_reliable_ice_, nice_agent_punch_get_v1_abi(), local_punch, peer_punch,
-      punch_enabled, limits.attempts > 1, limits.attempts);
+      punch_enabled, limits.attempts > 1, punch_multi_anchor_.load(),
+      limits.attempts);
   std::string filtered_sdp;
   if (!direct_policy_.enabled()) {
     size_t filtered_inline = 0;
@@ -1851,8 +1860,10 @@ gboolean IceAgent::RenewRelayStatic(gpointer data) {
   self->punch_attempted_ = false;
   self->punch_mapping_updated_ = false;
   self->punch_original_deadline_ms_ = 0;
-  self->punch_attempt_limit_ = 1;
+  self->punch_attempt_limit_ =
+      self->punch_remote_supported_ ? kPunchRetryAttempts : 1u;
   self->punch_early_control_seen_ = false;
+
   if (nice_agent_renew_relay_upgrade(self->agent_, self->stream_id_, 1,
                                      static_cast<guint>(remaining),
                                      self->punch_remote_supported_.load())) {
@@ -1989,7 +2000,8 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
             self->agent_, self->stream_id_, self->punch_offer_peer_,
             self->punch_epoch_, self->punch_config_, keys, generation,
             std::move(*chosen), deadline, self->punch_log_id_.load(),
-            self->punch_attempt_limit_.load());
+            self->punch_attempt_limit_.load(),
+            self->punch_multi_anchor_.load());
         keep = self->punch_runtime_->Begin(now);
       } else {
         const char* reason = deadline <= now ? "upgrade-window-unavailable"

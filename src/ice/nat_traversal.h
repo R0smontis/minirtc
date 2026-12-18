@@ -103,7 +103,8 @@ inline bool IsPublicIpv4ForPrediction(const std::string& ip) {
 
 class RemotePortPredictor {
  public:
-  static constexpr size_t kMaxPredictions = 32;
+  static constexpr size_t kMaxPredictions = 64;
+  static constexpr size_t kMaxPerObserve = 16;
   // group identifies the peer's public IP and original local IP:port.
   // Generated ports are hypotheses. Only authenticated ICE checks can select
   // them.
@@ -118,8 +119,9 @@ class RemotePortPredictor {
     if (state.observed.size() < 2 || predictions_ >= kMaxPredictions) return {};
     // ICE trickles srflx candidates in response order. The STUN send
     // sequence is local to the peer and cannot be inferred from that order.
-    // Extend evenly spaced observations in both directions. This also works
-    // when both NATs depend on the destination and neither can be an anchor.
+    // Extend evenly spaced observations in both directions AND nearby linear
+    // offsets (+1..+8 / -1..-8) to tolerate concurrent CGNAT allocations when
+    // both NATs are destination-dependent (Symmetric <-> Symmetric).
     auto& observed = state.observed;
     std::sort(observed.begin(), observed.end());
     const int gap = int(observed[1]) - observed.front();
@@ -129,7 +131,7 @@ class RemotePortPredictor {
 
     std::vector<uint16_t> result;
     const auto predict = [&](int candidate) {
-      if (result.size() >= 8 || predictions_ >= kMaxPredictions ||
+      if (result.size() >= kMaxPerObserve || predictions_ >= kMaxPredictions ||
           candidate < 1024 || candidate > 65535 ||
           std::binary_search(observed.begin(), observed.end(), candidate) ||
           !state.predicted.insert(static_cast<uint16_t>(candidate)).second)
@@ -137,17 +139,20 @@ class RemotePortPredictor {
       result.push_back(static_cast<uint16_t>(candidate));
       ++predictions_;
     };
-    // Two points only justify a single speculative step, not a linear
-    // classification. Use the rest of the same eight-check budget nearby.
-    if (evenly_spaced && observed.size() == 2 && gap > 1) {
-      predict(observed.back() + gap);
-      predict(observed.front() - gap);
+    if (evenly_spaced && gap > 1) {
+      const int max_steps = observed.size() >= 3 ? 6 : 2;
+      for (int i = 1; i <= max_steps && result.size() < kMaxPerObserve &&
+                      predictions_ < kMaxPredictions;
+           ++i) {
+        predict(observed.back() + gap * i);
+        predict(observed.front() - gap * i);
+      }
     }
-    const int step = evenly_spaced && observed.size() >= 3 ? gap : 1;
-    for (int i = 1; i <= 8 && result.size() < 8 &&
-                    predictions_ < kMaxPredictions; ++i) {
-      predict((evenly_spaced ? observed.back() : port) + step * i);
-      predict((evenly_spaced ? observed.front() : port) - step * i);
+    for (int i = 1; i <= 8 && result.size() < kMaxPerObserve &&
+                    predictions_ < kMaxPredictions;
+         ++i) {
+      predict(observed.back() + i);
+      predict(observed.front() - i);
     }
     return result;
   }

@@ -1,0 +1,134 @@
+diff --git a/agent/punch.c b/agent/punch.c
+index 7ce4957..5b504ce 100644
+--- a/agent/punch.c
++++ b/agent/punch.c
+@@ -112,7 +112,7 @@ guint64 nice_agent_punch_open_v1 (NiceAgent *a, guint sid, guint cid,
+     gint used; NiceAddress address = *base;
+     do {
+       used = g_atomic_int_get (&live_sockets);
+-      if (used >= 256) goto done;
++      if (used >= 512) goto done;
+     } while (!g_atomic_int_compare_and_exchange (&live_sockets, used, used + 1));
+     nice_address_set_port (&address, 0);
+     s = nice_udp_bsd_socket_new (a->main_context, &address, a->recv_tos, &error);
+@@ -136,25 +136,47 @@ static gboolean probe_shape (const guint8 *bytes, gsize len) {
+       bytes[2] == 0x50 && bytes[3] == 0x31 && bytes[4] == 1 &&
+       (bytes[5] == 0x20 || bytes[5] == 0x21) && bytes[6] == 0 && bytes[7] == 20;
+ }
++static gboolean is_stun_endpoint (NiceComponent *c, const NiceAddress *addr) {
++  guint i;
++  for (i = 0; i < c->n_stun_endpoints; i++)
++    if (nice_address_equal (&c->stun_endpoints[i], addr)) return TRUE;
++  return FALSE;
++}
++static gboolean stun_bind_req_shape (const guint8 *b, gsize len) {
++  return b && len == 20 && b[0] == 0x00 && b[1] == 0x01 &&
++      b[2] == 0x00 && b[3] == 0x00 &&
++      b[4] == 0x21 && b[5] == 0x12 && b[6] == 0xa4 && b[7] == 0x42;
++}
++static gboolean stun_bind_resp_shape (const guint8 *b, gsize len) {
++  return b && len >= 20 && len <= 512 && b[0] == 0x01 && b[1] == 0x01 &&
++      b[4] == 0x21 && b[5] == 0x12 && b[6] == 0xa4 && b[7] == 0x42;
++}
+ gint nice_agent_punch_send (NiceAgent *a, guint sid, guint cid,
+     guint64 generation, guint64 handle, const NiceAddress *to,
+     const guint8 *bytes, gsize len) {
+   NiceComponent *c; PunchEndpoint *e; gint result = -1;
++  gboolean is_probe, is_stun;
+   g_return_val_if_fail (g_main_context_is_owner (a->main_context), -1);
+-  if (!to || nice_address_ip_version (to) != 4 ||
+-      !nice_address_get_port (to) || !probe_shape (bytes, len)) return -1;
++  if (!to || nice_address_ip_version (to) != 4 || !nice_address_get_port (to))
++    return -1;
++  is_probe = probe_shape (bytes, len);
++  is_stun = !is_probe && stun_bind_req_shape (bytes, len);
++  if (!is_probe && !is_stun) return -1;
+   agent_lock (a);
+   if (agent_find_component (a, sid, cid, NULL, &c) && active (a, c) &&
+-      (e = lookup (c, generation, handle)) && e->receiving)
++      (e = lookup (c, generation, handle)) && e->receiving &&
++      (is_probe || (e->extra && is_stun_endpoint (c, to))))
+     result = nice_socket_send (e->socket, to, len, (const gchar *) bytes);
+   agent_unlock_and_emit (a); return result;
+ }
+ gboolean nice_agent_punch_promote (NiceAgent *a, guint sid, guint cid,
+     guint64 generation, guint64 handle, const NiceAddress *remote) {
+-  NiceComponent *c; PunchEndpoint *e; GSList *i; NiceCandidate *rc = NULL;
++  NiceComponent *c; PunchEndpoint *e; GSList *i;
++  NiceCandidate *rc = NULL, *same_ip_rc = NULL, *created_rc = NULL;
+   NiceCandidateImpl *lc; gboolean result = FALSE;
+   g_return_val_if_fail (g_main_context_is_owner (a->main_context), FALSE);
+-  if (!remote) return FALSE;
++  if (!remote || nice_address_ip_version (remote) != 4 ||
++      !nice_address_get_port (remote)) return FALSE;
+   agent_lock (a);
+   if (!agent_find_component (a, sid, cid, NULL, &c) || !active (a, c) ||
+       !(e = lookup (c, generation, handle)) || !e->extra || !e->receiving) goto done;
+@@ -166,10 +188,24 @@ gboolean nice_agent_punch_promote (NiceAgent *a, guint sid, guint cid,
+   for (i = c->remote_candidates; i; i = i->next) {
+     NiceCandidate *candidate = i->data;
+     if (candidate->type != NICE_CANDIDATE_TYPE_RELAYED &&
+-        candidate->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
+-        nice_address_equal (&candidate->addr, remote)) { rc = candidate; break; }
++        candidate->transport == NICE_CANDIDATE_TRANSPORT_UDP) {
++      if (nice_address_equal (&candidate->addr, remote)) { rc = candidate; break; }
++      if (!same_ip_rc && nice_address_equal_no_port (&candidate->addr, remote))
++        same_ip_rc = candidate;
++    }
++  }
++  if (!rc) {
++    /* Multi-anchor waves discover peer anchor/CGNAT ports via authenticated
++     * DTLS-HMAC probes; authorize only an IP already signaled by ICE. */
++    if (!same_ip_rc) goto done;
++    created_rc = nice_candidate_copy (same_ip_rc);
++    created_rc->type = NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE;
++    created_rc->addr = *remote;
++    g_snprintf (created_rc->foundation, NICE_CANDIDATE_MAX_FOUNDATION,
++        "pr-%u", nice_address_get_port (remote));
++    c->remote_candidates = g_slist_append (c->remote_candidates, created_rc);
++    rc = created_rc;
+   }
+-  if (!rc) goto done;
+   lc = (NiceCandidateImpl *) nice_candidate_new (NICE_CANDIDATE_TYPE_HOST);
+   lc->c.stream_id = sid; lc->c.component_id = cid;
+   lc->c.transport = NICE_CANDIDATE_TRANSPORT_UDP;
+@@ -182,7 +218,12 @@ gboolean nice_agent_punch_promote (NiceAgent *a, guint sid, guint cid,
+   c->local_candidates = g_slist_append (c->local_candidates, lc);
+   if (!conn_check_add_for_candidate_pair (a, sid, c, &lc->c, rc)) {
+     c->local_candidates = g_slist_remove (c->local_candidates, lc);
+-    nice_candidate_free (&lc->c); goto done;
++    nice_candidate_free (&lc->c);
++    if (created_rc) {
++      c->remote_candidates = g_slist_remove (c->remote_candidates, created_rc);
++      nice_candidate_free (created_rc);
++    }
++    goto done;
+   }
+   e->promoted = TRUE; result = TRUE;
+ done:
+@@ -205,7 +246,10 @@ gboolean nice_punch_recv (NiceAgent *a, NiceComponent *c, NiceSocket *s,
+   for (i = c->punch_endpoints; i; i = i->next) {
+     PunchEndpoint *e = i->data;
+     if (e->socket != s) continue;
+-    if (e->receiving && active (a, c) && probe_shape (bytes, len)) {
++    if (e->receiving && active (a, c) &&
++        (probe_shape (bytes, len) ||
++         (e->extra && !e->promoted && stun_bind_resp_shape (bytes, len) &&
++          is_stun_endpoint (c, from)))) {
+       agent_signal_punch_packet (a, c, e->generation, e->id, from, &s->addr, bytes, len);
+       return TRUE;
+     }
+diff --git a/agent/punch.h b/agent/punch.h
+index 7eee263..a081711 100644
+--- a/agent/punch.h
++++ b/agent/punch.h
+@@ -7,7 +7,8 @@
+ #define NICE_PUNCH_H
+ #include "agent.h"
+ G_BEGIN_DECLS
+-#define NICE_PUNCH_V1_ABI 2
++#define NICE_PUNCH_V1_ABI 3
++
+ /* Identifies the bounded pool backend required by the v1 protocol. */
+ guint nice_agent_punch_get_v1_abi (void);
+ guint64 nice_agent_punch_open_v1 (NiceAgent *, guint, guint, guint64 generation,

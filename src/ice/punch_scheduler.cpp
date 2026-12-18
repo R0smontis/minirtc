@@ -9,29 +9,68 @@
 
 namespace minirtc {
 using namespace punch;
-PunchMapping ClassifyPunchMapping(const PunchMappingSnapshot& s, uint64_t gen,
-                                  int64_t now, uint32_t age) {
+namespace {
+struct DominantMappedIp {
+  std::string ip;
+  std::set<std::string> servers;
+  std::set<uint16_t> ports;
+  int64_t newest_ms = 0;
+  std::vector<PunchMappingSample> samples;
+};
+
+// Multi-WAN load balancers (e.g. OpenWrt mwan3) can route STUN probes to
+// different WAN egress IPs. Grouping by mapped_ip preserves NAT classification
+// on the dominant WAN instead of failing closed to Unknown.
+std::optional<DominantMappedIp> ExtractDominantMappedIp(
+    const PunchMappingSnapshot& s, uint64_t gen, int64_t now, uint32_t age,
+    size_t* out_total_distinct_servers = nullptr) {
   if (!s.socket || !gen || s.generation != gen || !s.local_port ||
       !ValidIpv4(s.local_ip) || s.component != 1 || s.foundation.empty() ||
       s.samples.size() < 2 || s.samples.size() > 32)
-    return PunchMapping::Unknown;
-  std::set<std::string> servers;
-  std::set<uint16_t> ports;
-  std::string ip;
+    return std::nullopt;
+  std::map<std::string, DominantMappedIp> by_ip;
+  std::set<std::string> all_servers;
   for (const auto& sample : s.samples) {
     if (sample.socket != s.socket || sample.generation != gen ||
         sample.received_ms > now || now - sample.received_ms > age ||
         !IsPublicIpv4ForPrediction(sample.server_ip) || !sample.server_port ||
         !IsPublicIpv4ForPrediction(sample.mapped_ip) || !sample.mapped_port)
-      return PunchMapping::Unknown;
-    if (!ip.empty() && ip != sample.mapped_ip) return PunchMapping::Unknown;
-    ip = sample.mapped_ip;
-    servers.insert(sample.server_ip);
-    ports.insert(sample.mapped_port);
+      return std::nullopt;
+    all_servers.insert(sample.server_ip);
+    auto& group = by_ip[sample.mapped_ip];
+    group.ip = sample.mapped_ip;
+    group.servers.insert(sample.server_ip);
+    group.ports.insert(sample.mapped_port);
+    group.newest_ms = std::max(group.newest_ms, sample.received_ms);
+    group.samples.push_back(sample);
   }
-  if (servers.size() < 2) return PunchMapping::Unknown;
-  return ports.size() == 1 ? PunchMapping::StableObserved
-                           : PunchMapping::DependentObserved;
+  if (out_total_distinct_servers) *out_total_distinct_servers = all_servers.size();
+  if (all_servers.size() < 2 || by_ip.empty()) return std::nullopt;
+  auto best = by_ip.begin();
+  for (auto it = std::next(best); it != by_ip.end(); ++it) {
+    const auto lhs = std::make_tuple(it->second.servers.size(),
+                                     it->second.newest_ms, it->second.ip);
+    const auto rhs = std::make_tuple(best->second.servers.size(),
+                                     best->second.newest_ms, best->second.ip);
+    if (lhs > rhs) best = it;
+  }
+  return best->second;
+}
+}  // namespace
+
+PunchMapping ClassifyPunchMapping(const PunchMappingSnapshot& s, uint64_t gen,
+                                  int64_t now, uint32_t age) {
+  size_t total_servers = 0;
+  const auto dominant =
+      ExtractDominantMappedIp(s, gen, now, age, &total_servers);
+  if (!dominant || total_servers < 2) return PunchMapping::Unknown;
+  if (dominant->servers.size() < 2) {
+    // Every STUN destination exited a different WAN IP (multi-WAN balancing):
+    // external mapping depends on destination, so classify as dependent.
+    return PunchMapping::DependentObserved;
+  }
+  return dominant->ports.size() == 1 ? PunchMapping::StableObserved
+                                     : PunchMapping::DependentObserved;
 }
 std::optional<PunchMappingSnapshot> SelectPunchMapping(
     const std::vector<PunchMappingSnapshot>& snapshots,
@@ -93,16 +132,23 @@ Json PunchBudgetJson(const PunchConfig& c) {
 }
 std::optional<Json> PunchHello(const PunchMappingSnapshot& s,
                                const PunchConfig& c, uint64_t gen, int64_t now,
-                               int64_t remaining, bool retry) {
-  if (!c.enabled() || !c.Validate() || remaining <= 0 ||
+                               int64_t remaining, bool retry,
+                               bool multi_anchor) {
+  const PunchConfig effective = multi_anchor ? MultiAnchorPunchConfig(c) : c;
+  if (!effective.enabled() || !effective.Validate() || remaining <= 0 ||
       remaining > kPunchRelayUpgradeWindowMs ||
-      ClassifyPunchMapping(s, gen, now, c.mapping_sample_max_age_ms) ==
+      ClassifyPunchMapping(s, gen, now, effective.mapping_sample_max_age_ms) ==
           PunchMapping::Unknown)
     return {};
   Json samples = Json::array();
   // At most three distinct destinations keep HELLO below the datagram cap.
-  // Preserve contradictory ports in preference to duplicate stable samples.
-  auto ordered = s.samples;
+  // Filter to the dominant mapped_ip when it has >=2 distinct STUN servers so
+  // both upgraded and legacy peers classify multi-WAN snapshots cleanly.
+  size_t total_servers = 0;
+  const auto dominant = ExtractDominantMappedIp(
+      s, gen, now, c.mapping_sample_max_age_ms, &total_servers);
+  auto ordered =
+      (dominant && dominant->servers.size() >= 2) ? dominant->samples : s.samples;
   std::stable_sort(
       ordered.begin(), ordered.end(),
       [](const auto& a, const auto& b) { return a.sequence < b.sequence; });
@@ -132,9 +178,11 @@ std::optional<Json> PunchHello(const PunchMappingSnapshot& s,
                   {"foundation", s.foundation},
                   {"component", s.component}}},
                 {"samples", samples},
-                {"budget", PunchBudgetJson(c)},
+                {"budget", PunchBudgetJson(effective)},
                 {"remaining_ms", remaining},
-                {"mode", retry ? "pool-wide-retry" : "pool-wide"}};
+                {"mode", multi_anchor
+                             ? "multi-anchor"
+                             : (retry ? "pool-wide-retry" : "pool-wide")}};
   if (ControlPayload(Kind::Hello, hello).empty()) return {};
   return hello;
 }
@@ -201,36 +249,272 @@ bool SecurePunchRandom(uint32_t& value) {
   return RAND_bytes(reinterpret_cast<unsigned char*>(&value), sizeof(value)) ==
          1;
 }
+namespace {
+bool UnbiasedRandomIndex(uint64_t bound, const PunchRandom& random,
+                         uint64_t& out) {
+  if (bound <= 1) {
+    out = 0;
+    return true;
+  }
+  const uint64_t range = uint64_t{1} << 32;
+  const uint64_t limit = range - range % bound;
+  for (unsigned attempt = 0; attempt < 32; ++attempt) {
+    uint32_t value = 0;
+    if (!random(value)) return false;
+    if (value < limit) {
+      out = value % bound;
+      return true;
+    }
+  }
+  return false;
+}
+
+template <typename T>
+bool ShuffleRange(std::vector<T>& items, size_t start, size_t end,
+                  const PunchRandom& random) {
+  for (size_t i = start; i + 1 < end; ++i) {
+    uint64_t offset = 0;
+    if (!UnbiasedRandomIndex(end - i, random, offset)) return false;
+    std::swap(items[i], items[i + static_cast<size_t>(offset)]);
+  }
+  return true;
+}
+}  // namespace
+
+std::vector<uint16_t> SamplePunchPortsWithHints(
+    size_t count, const std::set<uint16_t>& exclude,
+    const std::vector<uint16_t>& peer_observed_ports,
+    const PunchRandom& random) {
+  if (!count || count > 1024 || !random) return {};
+  constexpr uint32_t kPortMin = 1024;
+  constexpr uint32_t kPortMax = 65535;
+  constexpr uint32_t kPortSpan = kPortMax - kPortMin + 1;
+
+  std::vector<uint8_t> used(65536, 0);
+  size_t available_total = 0;
+  for (uint32_t p = kPortMin; p <= kPortMax; ++p) {
+    if (exclude.count(static_cast<uint16_t>(p))) {
+      used[p] = 1;
+    } else {
+      ++available_total;
+    }
+  }
+  if (count > available_total) return {};
+
+  std::vector<uint16_t> result;
+  result.reserve(count);
+  auto try_add = [&](int32_t candidate) -> bool {
+    if (result.size() >= count || candidate < static_cast<int32_t>(kPortMin) ||
+        candidate > static_cast<int32_t>(kPortMax) || used[candidate])
+      return false;
+    used[candidate] = 1;
+    result.push_back(static_cast<uint16_t>(candidate));
+    return true;
+  };
+
+  // Tier 1: Peer STUN linear-stride & tight neighborhood probes first
+  // (up to 48 ports, transmitted within the first ~240 ms at 200 pps).
+  if (!peer_observed_ports.empty()) {
+    std::vector<uint16_t> hints = peer_observed_ports;
+    std::sort(hints.begin(), hints.end());
+    hints.erase(std::unique(hints.begin(), hints.end()), hints.end());
+    const size_t tier1_cap = std::min<size_t>(count, 48);
+    if (hints.size() >= 2) {
+      const int32_t step = static_cast<int32_t>(hints.back()) -
+                           static_cast<int32_t>(hints[hints.size() - 2]);
+      if (step >= 1 && step <= 256) {
+        for (int32_t k = 1; k <= 12 && result.size() < tier1_cap; ++k) {
+          try_add(static_cast<int32_t>(hints.back()) + k * step);
+          if (result.size() < tier1_cap)
+            try_add(static_cast<int32_t>(hints.front()) - k * step);
+        }
+      }
+    }
+    for (int32_t d = 1; d <= 20 && result.size() < tier1_cap; ++d) {
+      for (auto it = hints.rbegin();
+           it != hints.rend() && result.size() < tier1_cap; ++it) {
+        try_add(static_cast<int32_t>(*it) + d);
+        if (result.size() < tier1_cap) try_add(static_cast<int32_t>(*it) - d);
+      }
+    }
+  }
+
+  // Tier 2: Random-phase shuffled comb with stride = 126 (< pool_size = 128).
+  // Unlike independent per-bucket random picks (whose inter-probe gap can reach
+  // 2*stride and miss ~30% of contiguous 128-port CGNAT blocks), a fixed-stride
+  // random-phase comb guarantees max gap <= 126 across [1024..65535] -> 100%
+  // deterministic hit on any contiguous 128-port carrier CGNAT block within
+  // ~2.6 s, while preserving exact uniform marginal probability for random NATs.
+  uint32_t comb_stride = 126;
+  uint64_t comb_phase = 0;
+  if (result.size() < count) {
+    const size_t remaining = count - result.size();
+    if (remaining < 512) {
+      comb_stride = static_cast<uint32_t>(
+          std::max<uint64_t>(1, (kPortSpan + remaining - 1) / remaining));
+    }
+    if (!UnbiasedRandomIndex(comb_stride, random, comb_phase)) return {};
+    const size_t tier2_start = result.size();
+    for (uint32_t base = kPortMin + static_cast<uint32_t>(comb_phase);
+         base <= kPortMax && result.size() < count; base += comb_stride) {
+      if (try_add(static_cast<int32_t>(base))) continue;
+      // If exact tooth is excluded/used, pick the closest unused port inside
+      // this stride window so the max-gap bound holds even across retries.
+      for (uint32_t d = 1; d < comb_stride && result.size() < count; ++d) {
+        if (base + d <= kPortMax && try_add(static_cast<int32_t>(base + d)))
+          break;
+        if (base >= kPortMin + d && try_add(static_cast<int32_t>(base - d)))
+          break;
+      }
+    }
+    if (!ShuffleRange(result, tier2_start, result.size(), random)) return {};
+  }
+
+  // Tier 3: Shuffled half-phase comb (offset +comb_stride/2), cutting the max
+  // inter-probe gap in half (~63 ports) to defeat packet loss and sparse CGNAT
+  // blocks, followed by uniform random fill for any remaining budget.
+  if (result.size() < count && comb_stride >= 2) {
+    const size_t tier3_start = result.size();
+    const uint32_t half_phase =
+        (static_cast<uint32_t>(comb_phase) + comb_stride / 2) % comb_stride;
+    for (uint32_t base = kPortMin + half_phase;
+         base <= kPortMax && result.size() < count; base += comb_stride) {
+      if (try_add(static_cast<int32_t>(base))) continue;
+      for (uint32_t d = 1; d < comb_stride / 2 && result.size() < count; ++d) {
+        if (base + d <= kPortMax && try_add(static_cast<int32_t>(base + d)))
+          break;
+        if (base >= kPortMin + d && try_add(static_cast<int32_t>(base - d)))
+          break;
+      }
+    }
+    if (!ShuffleRange(result, tier3_start, result.size(), random)) return {};
+  }
+
+  if (result.size() < count) {
+    const size_t need = count - result.size();
+    std::vector<uint16_t> pool;
+    pool.reserve(available_total - result.size());
+    for (uint32_t p = kPortMin; p <= kPortMax; ++p) {
+      if (!used[p]) pool.push_back(static_cast<uint16_t>(p));
+    }
+    if (need > pool.size()) return {};
+    for (size_t i = 0; i < need; ++i) {
+      uint64_t offset = 0;
+      if (!UnbiasedRandomIndex(pool.size() - i, random, offset)) return {};
+      std::swap(pool[i], pool[i + static_cast<size_t>(offset)]);
+      result.push_back(pool[i]);
+    }
+  }
+
+  return result;
+}
+
 std::vector<uint16_t> SamplePunchPorts(size_t count,
                                        const std::set<uint16_t>& exclude,
                                        const PunchRandom& random) {
-  if (!count || count > 1024 || !random) return {};
-  std::vector<uint16_t> ports;
-  for (uint32_t p = 1024; p <= 65535; ++p)
-    if (!exclude.count(static_cast<uint16_t>(p)))
-      ports.push_back(static_cast<uint16_t>(p));
-  if (count > ports.size()) return {};
-  for (size_t i = 0; i < count; ++i) {
-    const uint64_t bound = ports.size() - i, range = uint64_t{1} << 32;
-    const uint64_t limit = range - range % bound;
-    uint32_t value = 0;
-    bool accepted = false;
-    for (unsigned attempt = 0; attempt < 32; ++attempt) {
-      if (!random(value)) return {};
-      if (value < limit) {
-        accepted = true;
-        break;
+  return SamplePunchPortsWithHints(count, exclude, {}, random);
+}
+
+std::vector<uint16_t> SampleMultiAnchorWavePorts(
+    uint32_t wave, size_t count, uint32_t base_phase,
+    const std::set<uint16_t>& exclude,
+    const std::vector<uint16_t>& peer_observed_ports,
+    const PunchRandom& random) {
+  if (!count || count > 512 || !random) return {};
+  constexpr uint32_t kPortMin = 1024;
+  constexpr uint32_t kPortMax = 65535;
+  constexpr uint32_t kPortSpan = kPortMax - kPortMin + 1;
+  const uint32_t stride =
+      static_cast<uint32_t>(std::max<size_t>(1, kPortSpan / count));
+  static constexpr uint32_t kDyadicNum[8] = {0, 4, 2, 6, 1, 5, 3, 7};
+  const uint32_t phase =
+      (base_phase + (stride * kDyadicNum[wave % 8]) / 8) % stride;
+
+  std::vector<uint8_t> used(65536, 0);
+  size_t available_total = 0;
+  for (uint32_t p = kPortMin; p <= kPortMax; ++p) {
+    if (exclude.count(static_cast<uint16_t>(p)))
+      used[p] = 1;
+    else
+      ++available_total;
+  }
+  if (count > available_total) return {};
+
+  std::vector<uint16_t> result;
+  result.reserve(count);
+  auto try_add = [&](int32_t candidate) -> bool {
+    if (result.size() >= count || candidate < static_cast<int32_t>(kPortMin) ||
+        candidate > static_cast<int32_t>(kPortMax) || used[candidate])
+      return false;
+    used[candidate] = 1;
+    result.push_back(static_cast<uint16_t>(candidate));
+    return true;
+  };
+
+  if (wave == 0 && !peer_observed_ports.empty()) {
+    std::vector<uint16_t> hints = peer_observed_ports;
+    std::sort(hints.begin(), hints.end());
+    hints.erase(std::unique(hints.begin(), hints.end()), hints.end());
+    const size_t hint_cap = std::min<size_t>(count / 8, 24);
+    if (hints.size() >= 2) {
+      const int32_t step = static_cast<int32_t>(hints.back()) -
+                           static_cast<int32_t>(hints[hints.size() - 2]);
+      if (step >= 1 && step <= 256) {
+        for (int32_t k = 1; k <= 6 && result.size() < hint_cap; ++k) {
+          try_add(static_cast<int32_t>(hints.back()) + k * step);
+          if (result.size() < hint_cap)
+            try_add(static_cast<int32_t>(hints.front()) - k * step);
+        }
       }
     }
-    if (!accepted) return {};
-    std::swap(ports[i], ports[i + value % bound]);
+    for (int32_t d = 1; d <= 12 && result.size() < hint_cap; ++d) {
+      for (auto it = hints.rbegin();
+           it != hints.rend() && result.size() < hint_cap; ++it) {
+        try_add(static_cast<int32_t>(*it) + d);
+        if (result.size() < hint_cap) try_add(static_cast<int32_t>(*it) - d);
+      }
+    }
   }
-  ports.resize(count);
-  // Sort only the sampled subset: preserve random coverage of the full range
-  // while probing its discrete ports in ascending order.
-  std::sort(ports.begin(), ports.end());
-  return ports;
+
+  const size_t comb_start = result.size();
+  const size_t comb_slots = count - comb_start;
+  const uint32_t eff_stride =
+      (comb_start > 0 && comb_slots > 0)
+          ? static_cast<uint32_t>(
+                std::max<size_t>(1, (kPortSpan + comb_slots - 1) / comb_slots))
+          : stride;
+  const uint32_t eff_phase = phase % eff_stride;
+  for (uint32_t base = kPortMin + eff_phase;
+       base <= kPortMax && result.size() < count; base += eff_stride) {
+
+    if (try_add(static_cast<int32_t>(base))) continue;
+    for (uint32_t d = 1; d < stride && result.size() < count; ++d) {
+      if (base + d <= kPortMax && try_add(static_cast<int32_t>(base + d)))
+        break;
+      if (base >= kPortMin + d && try_add(static_cast<int32_t>(base - d)))
+        break;
+    }
+  }
+  if (!ShuffleRange(result, comb_start, result.size(), random)) return {};
+
+  if (result.size() < count) {
+    const size_t need = count - result.size();
+    std::vector<uint16_t> pool;
+    pool.reserve(available_total - result.size());
+    for (uint32_t p = kPortMin; p <= kPortMax; ++p)
+      if (!used[p]) pool.push_back(static_cast<uint16_t>(p));
+    if (need > pool.size()) return {};
+    for (size_t i = 0; i < need; ++i) {
+      uint64_t offset = 0;
+      if (!UnbiasedRandomIndex(pool.size() - i, random, offset)) return {};
+      std::swap(pool[i], pool[i + static_cast<size_t>(offset)]);
+      result.push_back(pool[i]);
+    }
+  }
+  return result;
 }
+
+
 PunchDeadlines MakePunchDeadlines(int64_t now, int64_t original,
                                   uint32_t duration, uint32_t reserve) {
   if (now < 0 || original <= now || original - now <= reserve || !duration ||

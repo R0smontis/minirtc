@@ -18,7 +18,8 @@ namespace minirtc {
 // remains owned by libnice SocketSource, including after a selected promotion.
 class PunchProcessBudget {
  public:
-  explicit PunchProcessBudget(int64_t now_ms) : bucket_(200, 8, now_ms) {}
+  explicit PunchProcessBudget(int64_t now_ms) : bucket_(600, 32, now_ms) {}
+
   uint64_t Acquire();
   void Release(uint64_t round);
   bool Take(uint64_t round, bool ack, int64_t now_ms);

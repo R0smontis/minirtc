@@ -226,7 +226,9 @@ class IceAgent {
   const PunchConfig punch_config_ = ProcessPunchConfig();
   const bool punch_offer_peer_;
   std::atomic<bool> punch_remote_supported_{false};
+  std::atomic<bool> punch_multi_anchor_{false};
   std::atomic<uint32_t> punch_attempt_limit_{1};
+
   std::atomic<bool> punch_negotiated_once_{false};
   std::map<std::string, PunchMappingSnapshot> punch_snapshots_;
   uint64_t punch_epoch_ = 1, punch_snapshot_id_ = 0;

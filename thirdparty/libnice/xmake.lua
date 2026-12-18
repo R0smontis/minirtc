@@ -26,11 +26,14 @@ package("libnice")
         "2cc57c81135dfdd84854a40edecb52efdf5dc6cd2636cd4573b0fd60179b9a23")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "relay_nomination_0.1.24.patch"),
         "a7b348db85da59b1c53b07f5427f7565d97c5e8bca0367b7047ceaa3fcd3865b")
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "udp_punch_multi_anchor_0.1.24.patch"),
+        "b87c086c2b5b92d69de68418aa6f24e6f1aaa777d692a6a5fd2a21898dca1f2e")
     add_configs("direct_ready_revision", {description = "Immediate regular nomination and READY for validated direct pairs", default = "1", type = "string", readonly = true})
     add_configs("relay_ready_revision", {description = "Direct preference, strict direct ICE and renewable relay upgrades", default = "4", type = "string", readonly = true})
     add_configs("direct_peer_ipv6", {description = "Pinned IPv6 peer and link-local scope", default = true, type = "boolean", readonly = true})
     add_configs("direct_peer", {description = "Pinned LAN peer address boundary", default = true, type = "boolean", readonly = true})
-    add_configs("udp_punch_revision", {description = "MiniRTC bounded UDP punch backend", default = "1", type = "string", readonly = true})
+    add_configs("udp_punch_revision", {description = "MiniRTC bounded UDP punch backend", default = "2", type = "string", readonly = true})
+
     add_configs("turn_close_receive", {description = "Receive TURN replies while closing streams", default = true, type = "boolean", readonly = true})
     -- Include the extension in the package identity to invalidate old binaries.
     add_configs("relay_upgrade", {description = "MiniRTC negotiated relay upgrade extension", default = true, type = "boolean", readonly = true})
