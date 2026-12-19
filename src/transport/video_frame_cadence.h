@@ -34,12 +34,13 @@ class VideoFrameCadence {
     }
     if (now_us - last_accepted_us_ < interval_us / 3) return false;
     if (now_us + interval_us / 4 < next_frame_us_) return false;
-    if (now_us >= next_frame_us_ + interval_us) {
-      // Capture paused for at least one full frame interval past the scheduled
-      // slot: re-anchor cleanly so resume never emits a catch-up burst.
+    if (now_us - last_accepted_us_ >= 3 * interval_us) {
       next_frame_us_ = now_us + interval_us;
     } else {
-      next_frame_us_ += interval_us;
+      // A delayed desktop copy can be followed by a fresh frame in the
+      // next scan. Preserve the scheduled phase until one entire slot is
+      // late; at that point keep one credit, never a backlog.
+      next_frame_us_ = (std::max)(next_frame_us_ + interval_us, now_us);
     }
     last_accepted_us_ = now_us;
     return true;

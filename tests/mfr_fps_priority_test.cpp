@@ -265,6 +265,24 @@ void TestVideoFrameCadenceSubharmonicAndPause() {
   Expect(fps_144_to_120 >= 119.5 && fps_144_to_120 <= 120.5,
          "144 Hz -> 120 fps must deliver ~120 fps");
 
+  // The 160 Hz Windows desktop under GPU load delivers short/long pairs.
+  // They are fresh frames below the negotiated cap, not a 144 Hz clock.
+  {
+    VideoFrameCadence cadence;
+    int accepted = 0;
+    for (int i = 0; i < 100; ++i) {
+      accepted += cadence.Accept(i * 21000, 120);
+      accepted += cadence.Accept(i * 21000 + 5000, 120);
+    }
+    Expect(accepted >= 198, "short/long readbacks must preserve 95 fps under a 120 cap");
+  }
+  for (int cap : {120, 144}) {
+    VideoFrameCadence cadence;
+    int accepted = 0;
+    for (int i = 0; i < 1600; ++i) accepted += cadence.Accept(i * 6250, cap);
+    Expect(accepted >= 10 * cap - 1 && accepted <= 10 * cap + 1,
+           "160 Hz scan-out must feed negotiated high-refresh cadence");
+  }
   // 120 Hz -> 60 fps must keep exact 16.67 ms cadence.
   {
     VideoFrameCadence cadence;
