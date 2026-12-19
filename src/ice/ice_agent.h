@@ -230,6 +230,19 @@ class IceAgent {
   std::atomic<bool> punch_multi_anchor_{false};
   std::atomic<uint32_t> punch_attempt_limit_{1};
 
+  // In strict P2P mode (MiniRtcTurnDisabled) over WAN, allow a silent TURN
+  // bootstrap strictly for DTLS + authenticated multi-anchor UDP punch control
+  // while blocking all application media/data and suppressing Connected/Ready
+  // until a direct pair is selected (failing closed with no relay fallback on
+  // timeout) (03-03 / 03-04).
+  std::atomic<bool> punch_only_relay_{false};
+  std::atomic<bool> direct_pair_promoted_{false};
+  bool deferred_dtls_done_ = false;
+  GSource* punch_only_fail_source_ = nullptr;
+  void SchedulePunchOnlyTimeout(int64_t delay_ms);
+  void CancelPunchOnlyTimeout();
+  static gboolean PunchOnlyTimeoutStatic(gpointer data);
+
   std::atomic<bool> punch_negotiated_once_{false};
   std::map<std::string, PunchMappingSnapshot> punch_snapshots_;
   uint64_t punch_epoch_ = 1, punch_snapshot_id_ = 0;

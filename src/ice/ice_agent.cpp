@@ -235,6 +235,10 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
   fast_renewal_ = false;
   first_renewal_ms_ = 0;
   renewal_round_ = 0;
+  punch_only_relay_ = false;
+  direct_pair_promoted_ = false;
+  deferred_dtls_done_ = false;
+  punch_only_fail_source_ = nullptr;
   punch_log_id_ = 0;
   punch_early_control_seen_ = false;
   punch_remote_supported_ = false;
@@ -383,12 +387,29 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
       g_object_set(agent, "ice-tcp", FALSE, nullptr);
     }
 
+    const bool enable_punch_only_relay =
+        !direct_policy_.enabled() && !use_reliable_ice_ &&
+        turn_mode_ == MiniRtcTurnMode::MiniRtcTurnDisabled &&
+        ice_config_.Fresh() &&
+        !ResolveTurnServerEndpoints(ice_config_, MiniRtcTurnAutoUdpTcp).empty() &&
+        PunchEligible(punch_config_, PunchPlatformSupported(),
+                      nice_agent_punch_get_v1_abi(), use_reliable_ice_,
+                      true, n_components_) &&
+        g_object_class_find_property(G_OBJECT_GET_CLASS(agent),
+                                     "relay-upgrade-timeout") != nullptr &&
+        g_object_class_find_property(G_OBJECT_GET_CLASS(agent),
+                                     "stun-servers") != nullptr;
+    punch_only_relay_.store(enable_punch_only_relay, std::memory_order_release);
+
     // The preference window starts on the first check, independently of
     // whether the remote SDP advertises the background upgrade extension.
     g_object_set(agent, "max-connectivity-checks", 512u,
                  "relay-nomination-delay",
-                 turn_mode_ == MiniRtcTurnAutoUdpTcp ? kDirectPreferenceMs : 0u,
-                 "direct-only", turn_mode_ == MiniRtcTurnDisabled, nullptr);
+                 (turn_mode_ == MiniRtcTurnAutoUdpTcp || enable_punch_only_relay)
+                     ? kDirectPreferenceMs : 0u,
+                 "direct-only",
+                 turn_mode_ == MiniRtcTurnDisabled && !enable_punch_only_relay,
+                 nullptr);
     if (!direct_policy_.enabled()) {
       // libnice defaults to Rc=3 (last UDP STUN check at 1.5s, timeout 2.0s),
       // which gives up before slow NAT/ISP UDP pinholes (~3-6s) open.
@@ -476,11 +497,13 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
       nice_agent_set_stream_name(agent, stream_id_, "video");
     }
 
-    if (IsTurnEnabled(turn_mode_)) {
+    if (IsTurnEnabled(turn_mode_) || enable_punch_only_relay) {
       size_t udp_relays = 0;
       size_t tcp_relays = 0;
+      const auto effective_turn =
+          enable_punch_only_relay ? MiniRtcTurnAutoUdpTcp : turn_mode_;
       for (const auto& server :
-           ResolveTurnServerEndpoints(ice_config_, turn_mode_)) {
+           ResolveTurnServerEndpoints(ice_config_, effective_turn)) {
         const auto type =
             server.tcp ? NICE_RELAY_TYPE_TURN_TCP : NICE_RELAY_TYPE_TURN_UDP;
         if (AddTurnRelay(agent, stream_id_, server.host, server.port,
@@ -493,24 +516,29 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
       }
       const bool relay_registered = (udp_relays + tcp_relays) > 0;
       if (relay_registered) {
-        LOG_INFO("Registered TURN relays: udp={} tcp={}", udp_relays,
-                 tcp_relays);
+        LOG_INFO("Registered TURN relays: udp={} tcp={} punch_only_relay={}",
+                 udp_relays, tcp_relays, enable_punch_only_relay);
       }
 
       if (!relay_registered || !ice_config_.Fresh()) {
-        LOG_WARN("No TURN endpoint could be registered from signaling configuration");
-        if (IsTurnForced(turn_mode_) || !ice_config_.Fresh()) {
-          init_failed_.store(true);
-          g_object_unref(agent);
-          agent_.store(nullptr);
-          g_main_loop_unref(loop);
-          gloop_.store(nullptr);
-          g_main_context_pop_thread_default(context);
-          g_main_context_unref(context);
-          gcontext_.store(nullptr);
-          notify_init(-1);
-          exit_nice_thread_ = true;
-          return;
+        if (enable_punch_only_relay) {
+          punch_only_relay_.store(false, std::memory_order_release);
+          g_object_set(agent, "direct-only", TRUE, nullptr);
+        } else {
+          LOG_WARN("No TURN endpoint could be registered from signaling configuration");
+          if (IsTurnForced(turn_mode_) || !ice_config_.Fresh()) {
+            init_failed_.store(true);
+            g_object_unref(agent);
+            agent_.store(nullptr);
+            g_main_loop_unref(loop);
+            gloop_.store(nullptr);
+            g_main_context_pop_thread_default(context);
+            g_main_context_unref(context);
+            gcontext_.store(nullptr);
+            notify_init(-1);
+            exit_nice_thread_ = true;
+            return;
+          }
         }
       }
     }
@@ -571,6 +599,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
 gboolean IceAgent::CloseNiceAgentStatic(gpointer data) {
   auto* self = static_cast<IceAgent*>(data);
   NiceAgent* agent = self->agent_.load();
+  self->CancelPunchOnlyTimeout();
   self->CancelRelayRenewal();
   self->StopPunch();
   self->dtls_timer_.Stop();
@@ -721,7 +750,8 @@ std::string IceAgent::GenerateLocalSdp() {
   } else if (!direct_policy_.enabled() && !use_reliable_ice_ &&
              g_object_class_find_property(G_OBJECT_GET_CLASS(agent_.load()),
                                           "relay-upgrade-timeout") != nullptr) {
-    if (turn_mode_ == MiniRtcTurnAutoUdpTcp) {
+    if (turn_mode_ == MiniRtcTurnAutoUdpTcp ||
+        punch_only_relay_.load(std::memory_order_acquire)) {
       local_sdp_ += std::string(kRelayUpgradeAttribute) + "\r\n";
       local_sdp_ += std::string(kRelayRenewalAttribute) + "\r\n";
       local_sdp_ += std::string(kFastRenewalAttribute) + "\r\n";
@@ -747,10 +777,13 @@ std::string IceAgent::GenerateLocalSdp() {
 bool IceAgent::CanAdvertiseUdpPunch() const {
   if (direct_policy_.enabled()) return false;
   auto* agent = agent_.load();
+  const bool allow_punch =
+      turn_mode_ == MiniRtcTurnMode::MiniRtcTurnAutoUdpTcp ||
+      punch_only_relay_.load(std::memory_order_acquire);
   return agent && !destroyed_ &&
          PunchEligible(punch_config_, PunchPlatformSupported(),
                        nice_agent_punch_get_v1_abi(), use_reliable_ice_,
-                       turn_mode_ == MiniRtcTurnMode::MiniRtcTurnAutoUdpTcp, n_components_) &&
+                       allow_punch, n_components_) &&
          g_object_class_find_property(G_OBJECT_GET_CLASS(agent),
                                       "relay-upgrade-timeout") &&
          g_object_class_find_property(G_OBJECT_GET_CLASS(agent),
@@ -805,7 +838,17 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
       (!punch_remote_ufrag_.empty() && punch_remote_ufrag_ != remote_ufrag)) {
     return -1;
   }
-  const auto fingerprints = SplitIceFingerprint(remote_sdp, turn_mode_ == MiniRtcTurnDisabled);
+  bool use_punch_only_relay = punch_only_relay_.load(std::memory_order_acquire);
+  if (use_punch_only_relay &&
+      (!SupportsRelayUpgrade(remote_sdp) || !SupportsUdpPunch(remote_sdp))) {
+    // Peer cannot participate in relay-bootstrapped UDP punching; enforce
+    // strict direct-only ICE immediately so no relay path is ever formed.
+    use_punch_only_relay = false;
+    punch_only_relay_.store(false, std::memory_order_release);
+    g_object_set(agent_.load(), "direct-only", TRUE, nullptr);
+  }
+  const auto fingerprints = SplitIceFingerprint(
+      remote_sdp, turn_mode_ == MiniRtcTurnDisabled && !use_punch_only_relay);
   if (!fingerprints || fingerprints->sdp.empty()) return -1;
   const auto& fingerprint = fingerprints->fingerprint.empty()
                                 ? fingerprints->punch_fingerprint
@@ -836,7 +879,8 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
   const bool direct_checks = !direct_policy_.enabled() && !use_reliable_ice_ &&
                              !IsTurnForced(turn_mode_) && !remote_forced;
   const bool upgrade = direct_checks && has_upgrade_extension &&
-                       SupportsRelayUpgrade(remote_sdp) && turn_mode_ == MiniRtcTurnAutoUdpTcp;
+                       SupportsRelayUpgrade(remote_sdp) &&
+                       (turn_mode_ == MiniRtcTurnAutoUdpTcp || use_punch_only_relay);
   p2p_enhancement_enabled_.store(
       direct_checks && SupportsP2pEnhancement(remote_sdp) &&
       g_object_class_find_property(G_OBJECT_GET_CLASS(agent_.load()),
@@ -914,7 +958,9 @@ int IceAgent::AddRemoteCandidate(const std::string& candidate_sdp) {
 
   // Match the inline policy even if a later duplicate typ token would
   // otherwise change libnice's parsed candidate type back to host.
-  if (turn_mode_ == MiniRtcTurnDisabled && IsRelayIceCandidate(candidate_sdp))
+  if (turn_mode_ == MiniRtcTurnDisabled &&
+      !punch_only_relay_.load(std::memory_order_acquire) &&
+      IsRelayIceCandidate(candidate_sdp))
     return 0;
 
   NiceCandidate* candidate = nice_agent_parse_remote_candidate_sdp(
@@ -925,6 +971,7 @@ int IceAgent::AddRemoteCandidate(const std::string& candidate_sdp) {
   }
 
   if (turn_mode_ == MiniRtcTurnDisabled &&
+      !punch_only_relay_.load(std::memory_order_acquire) &&
       candidate->type == NICE_CANDIDATE_TYPE_RELAYED) {
     nice_candidate_free(candidate);
     return 0;
@@ -1221,6 +1268,13 @@ int IceAgent::Send(const char* data, size_t size) {
     return -1;
   }
 
+  if (punch_only_relay_.load(std::memory_order_acquire) &&
+      !direct_pair_promoted_.load(std::memory_order_acquire)) {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(data);
+    if (!IsDtlsRecord(bytes, size) && !punch::IsMagic(bytes, size)) {
+      return -1;
+    }
+  }
   const gint ret = nice_agent_send(
       agent, stream_id_, 1, static_cast<guint>(size), data);
 
@@ -1653,6 +1707,10 @@ void IceAgent::OnNiceRecv(NiceAgent* agent, guint stream_id, guint component_id,
     return;
   }
 
+  if (punch_only_relay_.load(std::memory_order_acquire) &&
+      !direct_pair_promoted_.load(std::memory_order_acquire)) {
+    return;
+  }
   if (on_recv_) {
     on_recv_(agent, stream_id, component_id, size, buffer, user_ptr_);
   }
@@ -1745,6 +1803,7 @@ void IceAgent::OnNiceStateChanged(guint stream_id, guint component_id,
   // Late ICE state changes must not revive a failed DTLS connection.
   if (dtls_failed_) return;
   if (state == NICE_COMPONENT_STATE_FAILED || state == NICE_COMPONENT_STATE_DISCONNECTED) {
+    CancelPunchOnlyTimeout();
     CancelRelayRenewal();
     if (relay_selected_ms_) StopPunch();
   }
@@ -1753,6 +1812,15 @@ void IceAgent::OnNiceStateChanged(guint stream_id, guint component_id,
     dtls_timer_.Stop();
   }
   if (state == NICE_COMPONENT_STATE_READY) MaybeStartPunch();
+  if (punch_only_relay_.load(std::memory_order_acquire) &&
+      !direct_pair_promoted_.load(std::memory_order_acquire) &&
+      (state == NICE_COMPONENT_STATE_CONNECTED ||
+       state == NICE_COMPONENT_STATE_READY)) {
+    // Keep the upper transport in connecting/ice_checking while the relay
+    // bootstrap is strictly running UDP hole punching.
+    SchedulePunchOnlyTimeout(15000);
+    return;
+  }
   if (on_state_changed_) {
     on_state_changed_(agent_, stream_id, component_id, state, user_ptr_);
   }
@@ -1779,8 +1847,53 @@ bool IceAgent::CompleteDtlsHandshake() {
   dtls_timer_.Stop();
   MaybeStartPunch();
   LOG_INFO("DTLS peer fingerprint verified");
+  if (punch_only_relay_.load(std::memory_order_acquire) &&
+      !direct_pair_promoted_.load(std::memory_order_acquire)) {
+    deferred_dtls_done_ = true;
+    SchedulePunchOnlyTimeout(15000);
+    return true;
+  }
   if (on_cb_dtls_done_) on_cb_dtls_done_(user_ptr_);
   return true;
+}
+
+void IceAgent::SchedulePunchOnlyTimeout(int64_t delay_ms) {
+  if (punch_only_fail_source_ || !gcontext_ || destroyed_ ||
+      direct_pair_promoted_.load(std::memory_order_acquire))
+    return;
+  punch_only_fail_source_ = g_timeout_source_new(static_cast<guint>(delay_ms));
+  g_source_set_callback(punch_only_fail_source_, PunchOnlyTimeoutStatic, this, nullptr);
+  g_source_attach(punch_only_fail_source_, gcontext_);
+}
+
+void IceAgent::CancelPunchOnlyTimeout() {
+  if (!punch_only_fail_source_) return;
+  g_source_destroy(punch_only_fail_source_);
+  g_source_unref(punch_only_fail_source_);
+  punch_only_fail_source_ = nullptr;
+}
+
+gboolean IceAgent::PunchOnlyTimeoutStatic(gpointer data) {
+  auto* self = static_cast<IceAgent*>(data);
+  if (self->punch_only_fail_source_) {
+    g_source_unref(self->punch_only_fail_source_);
+    self->punch_only_fail_source_ = nullptr;
+  }
+  if (self->destroyed_ || self->send_disabled_ ||
+      self->direct_pair_promoted_.load(std::memory_order_acquire)) {
+    return G_SOURCE_REMOVE;
+  }
+  LOG_WARN("ICE strict P2P punch timed out without direct path; failing closed");
+  self->CancelRelayRenewal();
+  self->StopPunch();
+  self->dtls_failed_ = true;
+  self->dtls_timer_.Stop();
+  self->StopSending();
+  if (self->on_state_changed_) {
+    self->on_state_changed_(self->agent_, self->stream_id_, 1,
+                            NICE_COMPONENT_STATE_FAILED, self->user_ptr_);
+  }
+  return G_SOURCE_REMOVE;
 }
 
 void IceAgent::OnNiceSelectedPairStatic(NiceAgent* agent, guint stream,
@@ -1793,28 +1906,56 @@ void IceAgent::OnNiceSelectedPairStatic(NiceAgent* agent, guint stream,
   self->DispatchIceCallback(
       [self, agent, stream, component, local = std::string(local ? local : ""),
        remote = std::string(remote ? remote : "")] {
+        bool just_promoted_direct = false;
+        bool relay_selected = false;
         if (stream == self->stream_id_ && component == NICE_COMPONENT_TYPE_RTP) {
           NiceCandidate *selected_local = nullptr, *selected_remote = nullptr;
           if (nice_agent_get_selected_pair(agent, stream, component,
                                            &selected_local, &selected_remote) &&
               selected_local && selected_remote) {
-            const bool relay = selected_local->type == NICE_CANDIDATE_TYPE_RELAYED ||
-                               selected_remote->type == NICE_CANDIDATE_TYPE_RELAYED;
-            if (relay && !self->relay_selected_ms_) {
+            relay_selected = selected_local->type == NICE_CANDIDATE_TYPE_RELAYED ||
+                             selected_remote->type == NICE_CANDIDATE_TYPE_RELAYED;
+            if (relay_selected && !self->relay_selected_ms_) {
               self->relay_selected_ms_ = g_get_monotonic_time() / 1000;
-            } else if (!relay && self->relay_selected_ms_) {
-              self->CancelRelayRenewal();
-              self->StopPunch();
-              self->relay_selected_ms_ = 0;
+            } else if (!relay_selected) {
+              if (self->relay_selected_ms_) {
+                self->CancelRelayRenewal();
+                self->StopPunch();
+                self->relay_selected_ms_ = 0;
+              }
+              if (!self->direct_pair_promoted_.exchange(true, std::memory_order_acq_rel)) {
+                just_promoted_direct = self->punch_only_relay_.load(std::memory_order_acquire);
+                self->CancelPunchOnlyTimeout();
+              }
             }
           }
           self->MaybeStartDtls();
           self->MaybeStartPunch();
           ConfigureStreamSocketBuffers(agent, stream, component);
         }
+        if (self->punch_only_relay_.load(std::memory_order_acquire) &&
+            relay_selected &&
+            !self->direct_pair_promoted_.load(std::memory_order_acquire)) {
+          self->SchedulePunchOnlyTimeout(15000);
+          return;
+        }
         if (self->on_new_selected_pair_)
           self->on_new_selected_pair_(agent, stream, component, local.c_str(),
                                       remote.c_str(), self->user_ptr_);
+        if (just_promoted_direct) {
+          const auto state =
+              nice_agent_get_component_state(agent, stream, component);
+          if (self->on_state_changed_ &&
+              (state == NICE_COMPONENT_STATE_CONNECTED ||
+               state == NICE_COMPONENT_STATE_READY)) {
+            self->on_state_changed_(agent, stream, component, state,
+                                    self->user_ptr_);
+          }
+          if (self->deferred_dtls_done_ && self->on_cb_dtls_done_) {
+            self->deferred_dtls_done_ = false;
+            self->on_cb_dtls_done_(self->user_ptr_);
+          }
+        }
       });
 }
 
@@ -1950,8 +2091,9 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
     if (self->punch_runtime_)
       keep = self->punch_runtime_->Tick(now);
     else if (now < self->punch_original_deadline_ms_ &&
-             (now - self->relay_selected_ms_ <
-                  self->punch_config_.trigger_delay_ms ||
+             ((!self->punch_only_relay_.load(std::memory_order_acquire) &&
+               now - self->relay_selected_ms_ <
+                   self->punch_config_.trigger_delay_ms) ||
               nice_agent_get_component_state(self->agent_, self->stream_id_,
                                              1) ==
                   NICE_COMPONENT_STATE_CONNECTED)) {
