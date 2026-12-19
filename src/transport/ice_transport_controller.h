@@ -280,6 +280,13 @@ class IceTransportController
   // Each receive channel owns one counter. The output callback keeps its
   // reservation alive across asynchronous decode, including drops and resets.
   static constexpr int kMaxDecodeBacklog = 2;
+  // A Surface decoder may hold several inputs before its first output. Do
+  // not mistake those in-flight buffers for work queued on our CPU thread.
+#ifdef __ANDROID__
+  static constexpr int kMaxPendingDecodeOutputs = 6;
+#else
+  static constexpr int kMaxPendingDecodeOutputs = kMaxDecodeBacklog;
+#endif
   struct DecodeBacklog {
     std::atomic<int> pending{0};
     std::weak_ptr<VideoChannelReceive> receiver;
@@ -291,7 +298,7 @@ class IceTransportController
     explicit DecodeReservation(const std::shared_ptr<DecodeBacklog>& backlog)
         : backlog(backlog), previously_pending(backlog->pending.fetch_add(1)) {}
     ~DecodeReservation() {
-      if (backlog->pending.fetch_sub(1) == kMaxDecodeBacklog) {
+      if (backlog->pending.fetch_sub(1) == kMaxPendingDecodeOutputs) {
         if (auto receiver = backlog->receiver.lock()) receiver->NotifyDecodeSlotAvailable();
       }
     }
@@ -484,6 +491,9 @@ class IceTransportController
     // second thread ever touches it (the gap restart itself runs on the
     // capture thread; the encode-queue thread never reads this field).
     int64_t video_stage_prev_arrival_ms = 0;
+#ifdef _WIN32
+    int64_t next_capture_sample_ms = 0;
+#endif
     int64_t frame_admission_window_started_ms = 0;
     uint64_t frame_admission_window_capture_start = 0;
     uint64_t frame_admission_window_pacer_rejected_start = 0;

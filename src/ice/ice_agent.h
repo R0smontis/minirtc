@@ -187,6 +187,7 @@ class IceAgent {
   void ProbePredictedRemoteCandidates();
   int64_t relay_selected_ms_ = 0;
   std::atomic<bool> relay_renewable_{false};
+  std::atomic<bool> fast_renewal_{false};
   GSource* renewal_source_ = nullptr;
   int64_t first_renewal_ms_ = 0;
   uint64_t renewal_round_ = 0;

@@ -26,6 +26,8 @@ class AndroidVideoDecoder final : public MediaCodec {
 
  private:
   int Fallback(const char* reason);
+  bool RestartHevcHardware();
+  int64_t last_restart_us_ = 0;
   std::shared_ptr<SystemClock> clock_;
   VideoCodecType type_;
   bool native_video_output_;

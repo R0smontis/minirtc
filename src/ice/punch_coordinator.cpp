@@ -91,7 +91,8 @@ void PunchNegotiation::Tick(int64_t now) {
     return;
   }
   if (pending_.empty() || now < retry_at_) return;
-  if (retries_ == 3) {
+  constexpr int waits[] = {200, 400, 600, 800, 1000, 1200};
+  if (retries_ == 6) {
     // Exhausting HELLO sends is not the ICE upgrade deadline. A peer may
     // still be finishing normal checks before it can begin negotiation.
     // Keep receiving authenticated messages, with the same snapshot, replay
@@ -106,7 +107,6 @@ void PunchNegotiation::Tick(int64_t now) {
   // can strand the responder without the snapshot whose digest PREPARE names.
   if (pending_kind_ == Kind::Prepare && !Emit(hello_)) return;
   if (!Emit(pending_)) return;
-  constexpr int waits[] = {200, 400, 600};
   retry_at_ = now + waits[retries_++];
 
 }
@@ -173,8 +173,13 @@ void PunchNegotiation::Receive(const uint8_t* data, size_t size, int64_t now) {
         Stop("conflict");
         return;
       }
-      // A duplicate HELLO can solicit the cached PREPARE; the responder never
-      // echoes duplicate HELLOs, avoiding a response loop.
+      // A late offer may have missed our HELLO while waiting for READY.
+      // Only the responder echoes, and only until PREPARE arrives.
+      if (!offer_ && state_ == State::Hello && now >= retry_at_ &&
+          attempts_ + 4 < limit_) {
+        Emit(hello_);
+        retry_at_ = now + 200;
+      }
       if (offer_ && !prepare_.empty() && state_ == State::Preparing) {
         Emit(hello_);
         Emit(prepare_);

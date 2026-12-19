@@ -23,7 +23,11 @@ namespace minirtc {
 inline constexpr char kRelayUpgradeAttribute[] = "a=x-minirtc-relay-upgrade:1";
 inline constexpr char kRelayRenewalAttribute[] = "a=x-minirtc-relay-renewal:1";
 inline constexpr char kForcedRelayAttribute[] = "a=x-minirtc-force-relay:1";
-inline constexpr uint32_t kDirectPreferenceMs = 2000;
+// A validated local pair wins immediately. Do not hold TURN for Internet ICE.
+inline constexpr uint32_t kDirectPreferenceMs = 1;
+inline constexpr char kFastRenewalAttribute[] = "a=x-minirtc-fast-renewal:1";
+inline constexpr int64_t kFastRenewalBackoffMs = 1000;
+inline constexpr uint32_t kFastRenewalWindowMs = 12000;
 inline constexpr int64_t kRelayRenewalBackoffMs = 5000;
 inline constexpr int64_t kRelayRenewalWindowMs = 20000;
 
@@ -144,14 +148,25 @@ inline bool SupportsRelayRenewal(const std::string& sdp) {
                                     kRelayRenewalAttribute);
 }
 
+inline bool SupportsFastRenewal(const std::string& sdp) {
+  return SupportsUniqueIceAttribute(sdp, "a=x-minirtc-fast-renewal:",
+                                    kFastRenewalAttribute);
+}
+
 struct RelayUpgradeLimits {
   uint32_t window_ms = 0;
   uint32_t attempts = 1;
   bool renewable = false;
+  bool fast = false;
 };
 inline RelayUpgradeLimits NegotiateRelayUpgrade(bool upgrade, bool punch,
                                                const std::string& remote_sdp) {
   if (!upgrade) return {};
+  // Both sides derive round numbers from these windows. Never change the
+  // clock of a legacy peer or shorten an unrenewable upgrade attempt.
+  if (SupportsRelayRenewal(remote_sdp) && SupportsFastRenewal(remote_sdp) &&
+      (!punch || SupportsUdpPunchExtendedWindow(remote_sdp)))
+    return {kFastRenewalWindowMs, punch ? 2u : 1u, true, true};
   if (SupportsRelayRenewal(remote_sdp) &&
       (!punch || SupportsUdpPunchExtendedWindow(remote_sdp)))
     return {kPunchRelayUpgradeWindowMs, punch ? kPunchRetryAttempts : 1u, true};
@@ -165,6 +180,8 @@ inline RelayUpgradeLimits NegotiateRelayUpgrade(bool upgrade, bool punch,
 inline std::string PreserveUdpPunchCapability(const std::string& full,
                                               const std::string& extracted) {
   if (full.find("a=x-minirtc-relay-renewal:") == std::string::npos &&
+      full.find("a=x-minirtc-fast-renewal:") == std::string::npos &&
+      extracted.find("a=x-minirtc-fast-renewal:") == std::string::npos &&
       extracted.find("a=x-minirtc-relay-renewal:") == std::string::npos &&
       full.find("a=x-minirtc-udp-punch:") == std::string::npos &&
       extracted.find("a=x-minirtc-udp-punch:") == std::string::npos &&
@@ -180,6 +197,7 @@ inline std::string PreserveUdpPunchCapability(const std::string& full,
   while (std::getline(lines, line)) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line.rfind("a=x-minirtc-relay-renewal:", 0) != 0 &&
+        line.rfind("a=x-minirtc-fast-renewal:", 0) != 0 &&
         line.rfind("a=x-minirtc-udp-punch:", 0) != 0 &&
         line.rfind("a=x-minirtc-udp-punch-retry:", 0) != 0 &&
         line.rfind("a=x-minirtc-udp-punch-window:", 0) != 0 &&
@@ -187,6 +205,7 @@ inline std::string PreserveUdpPunchCapability(const std::string& full,
       result += line + "\n";
   }
   if (SupportsRelayRenewal(full)) result += std::string(kRelayRenewalAttribute) + "\n";
+  if (SupportsFastRenewal(full)) result += std::string(kFastRenewalAttribute) + "\n";
   if (SupportsUdpPunch(full)) result += std::string(kUdpPunchAttribute) + "\n";
   if (SupportsUdpPunchRetry(full))
     result += std::string(kUdpPunchRetryAttribute) + "\n";

@@ -218,8 +218,11 @@ bool PunchRuntime::Prepare(const Json& p) {
                           agreed_.ice_finish_reserve_ms)
            .probe)
     return reject("budget-or-window");
-  prepare_socket_count_ =
-      pool_ ? agreed_.sockets() : (multi_anchor_ ? kMultiAnchorWaves : 1u);
+  // Multi-WAN routers can choose a different public IP for each new socket.
+  // Sample spare sockets locally; advertise at most the agreed eight waves,
+  // exclusively for the peer-authorized IP. Never expand the probe budget.
+  prepare_socket_count_ = pool_ ? agreed_.sockets()
+                                : (multi_anchor_ ? 3 * kMultiAnchorWaves : 1u);
   anchor_wave_ports_.clear();
   anchor_stun_txids_.clear();
   anchor_stun_sent_ms_ = 0;
@@ -352,6 +355,10 @@ PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
     e.id = nice_agent_punch_open_v1(agent_, stream_, 1, epoch_, &base_,
                                     open_extra, &e.bound);
     if (!e.id) {
+      if (!pool_ && multi_anchor_ && endpoints_.size() >= kMultiAnchorWaves) {
+        prepare_socket_count_ = static_cast<uint32_t>(endpoints_.size());
+        break;
+      }
       LOG_DEBUG(
           "ICE punch session={:016x} event=prepare-failed reason=socket-open "
           "opened={} target={}",
@@ -381,11 +388,11 @@ PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
     for (uint16_t p : anchor_wave_ports_)
       if (p) ++mapped;
     const int64_t elapsed = finished / 1000 - anchor_stun_sent_ms_;
-    if (mapped < endpoints_.size() && !anchor_stun_retried_ && elapsed >= 150) {
+    if (mapped < kMultiAnchorWaves && !anchor_stun_retried_ && elapsed >= 150) {
       SendAnchorStunRequests(finished / 1000, true);
       anchor_stun_retried_ = true;
     }
-    if (mapped < endpoints_.size() && elapsed < 450) return Result::Pending;
+    if (mapped < kMultiAnchorWaves && elapsed < 450) return Result::Pending;
     if (!mapped) {
       LOG_INFO(
           "ICE punch session={:016x} event=prepare-failed "
@@ -400,6 +407,7 @@ PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
       if (anchor_wave_ports_[i]) {
         valid_endpoints.push_back(endpoints_[i]);
         valid_ports.push_back(anchor_wave_ports_[i]);
+        if (valid_ports.size() == kMultiAnchorWaves) break;
       }
     }
     endpoints_ = std::move(valid_endpoints);
@@ -420,7 +428,7 @@ void PunchRuntime::SendAnchorStunRequests(int64_t now_ms, bool retry) {
   for (size_t i = 0; i < endpoints_.size(); ++i) {
     if (anchor_wave_ports_[i]) continue;
     uint8_t req[20] = {0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42};
-    if (RAND_bytes(anchor_stun_txids_[i].data(),
+    if (!retry && RAND_bytes(anchor_stun_txids_[i].data(),
                    static_cast<int>(anchor_stun_txids_[i].size())) != 1)
       continue;
     std::copy_n(anchor_stun_txids_[i].begin(), 12, req + 8);

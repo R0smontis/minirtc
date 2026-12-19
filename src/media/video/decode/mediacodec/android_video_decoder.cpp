@@ -53,9 +53,18 @@ int AndroidVideoDecoder::Fallback(const char* reason) {
   return 0;
 }
 
+bool AndroidVideoDecoder::RestartHevcHardware() {
+  if (type_ != VideoCodecType::H265 || !hardware_acceleration_) return false;
+  const auto now = clock_->CurrentTimeUs();
+  if (last_restart_us_ && now - last_restart_us_ < 10000000) return false;
+  last_restart_us_ = now;
+  hardware_.Stop();  // Keep parameter sets and the drain thread for the IDR.
+  return true;
+}
+
 void AndroidVideoDecoder::RecoverAtKeyFrame() {
   std::lock_guard lock(mutex_);
-  if (!software_ && !using_android_software_)
+  if (!software_ && !using_android_software_ && !RestartHevcHardware())
     Fallback("hardware decoder stopped producing frames");
 }
 
@@ -78,6 +87,8 @@ int AndroidVideoDecoder::Decode(
   if (result == AndroidMediaCodec::Result::Ok) return 0;
   if (result == AndroidMediaCodec::Result::InvalidInput ||
       result == AndroidMediaCodec::Result::NeedKeyFrame)
+    return -1;
+  if (result == AndroidMediaCodec::Result::CodecError && RestartHevcHardware())
     return -1;
   if (Fallback(result == AndroidMediaCodec::Result::ConfigureFailed
                    ? "unsupported stream size or configure failure"

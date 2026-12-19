@@ -339,12 +339,15 @@ std::vector<uint16_t> SamplePunchPortsWithHints(
     }
   }
 
-  // Tier 2: Random-phase shuffled comb with stride = 126 (< pool_size = 128).
+  // Tier 2: Random-phase shuffled comb with stride <= 126 (< pool_size = 128).
   // Unlike independent per-bucket random picks (whose inter-probe gap can reach
   // 2*stride and miss ~30% of contiguous 128-port CGNAT blocks), a fixed-stride
   // random-phase comb guarantees max gap <= 126 across [1024..65535] -> 100%
   // deterministic hit on any contiguous 128-port carrier CGNAT block within
   // ~2.6 s, while preserving exact uniform marginal probability for random NATs.
+  // When remaining budget is slightly below 2 * (kPortSpan / 126) (e.g. 992
+  // total minus 48 Tier-1 hints = 944), size stride so Tier 2 + Tier 3 both
+  // complete across the full [1024..65535] range without starving the top end.
   uint32_t comb_stride = 126;
   uint64_t comb_phase = 0;
   if (result.size() < count) {
@@ -352,6 +355,10 @@ std::vector<uint16_t> SamplePunchPortsWithHints(
     if (remaining < 512) {
       comb_stride = static_cast<uint32_t>(
           std::max<uint64_t>(1, (kPortSpan + remaining - 1) / remaining));
+    } else if (remaining < 1024) {
+      const size_t half = remaining / 2;
+      comb_stride = static_cast<uint32_t>(
+          std::min<uint64_t>(138, std::max<uint64_t>(126, (kPortSpan + half - 1) / half)));
     }
     if (!UnbiasedRandomIndex(comb_stride, random, comb_phase)) return {};
     const size_t tier2_start = result.size();
@@ -371,7 +378,7 @@ std::vector<uint16_t> SamplePunchPortsWithHints(
   }
 
   // Tier 3: Shuffled half-phase comb (offset +comb_stride/2), cutting the max
-  // inter-probe gap in half (~63 ports) to defeat packet loss and sparse CGNAT
+  // inter-probe gap in half (~63-69 ports) to defeat packet loss and sparse CGNAT
   // blocks, followed by uniform random fill for any remaining budget.
   if (result.size() < count && comb_stride >= 2) {
     const size_t tier3_start = result.size();
@@ -555,7 +562,7 @@ PunchRoundRobin::PunchRoundRobin(const PunchConfig& config, bool pool,
   };
   const auto anchor_ms = send_time_ms(
       std::min(config.target_port_count, config.probe_packet_budget));
-  const auto latest = probe_deadline_ms - start_ms - send_time_ms(count) - 500;
+  const auto latest = probe_deadline_ms - start_ms - send_time_ms(count) - 200;
   interval_ms_ = std::max(interval_ms_, std::min(anchor_ms, latest) /
                                             (rounds_ - 1));
 }

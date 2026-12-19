@@ -232,6 +232,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
   p2p_enhancement_enabled_.store(false);
   relay_selected_ms_ = 0;
   relay_renewable_ = false;
+  fast_renewal_ = false;
   first_renewal_ms_ = 0;
   renewal_round_ = 0;
   punch_log_id_ = 0;
@@ -723,6 +724,7 @@ std::string IceAgent::GenerateLocalSdp() {
     if (turn_mode_ == MiniRtcTurnAutoUdpTcp) {
       local_sdp_ += std::string(kRelayUpgradeAttribute) + "\r\n";
       local_sdp_ += std::string(kRelayRenewalAttribute) + "\r\n";
+      local_sdp_ += std::string(kFastRenewalAttribute) + "\r\n";
     }
     if (g_object_class_find_property(G_OBJECT_GET_CLASS(agent_.load()),
                                      "stun-servers") != nullptr) {
@@ -860,6 +862,7 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
   // the generation before DTLS can export keys, even with zero trigger delay.
   if (punch_remote_ufrag_.empty()) punch_remote_ufrag_ = remote_ufrag;
   punch_attempt_limit_ = limits.attempts;
+  fast_renewal_ = limits.fast;
   relay_renewable_ = limits.renewable;
   punch_remote_supported_ = punch_enabled;
   punch_multi_anchor_ = punch_enabled && nice_agent_punch_get_v1_abi() >= 3 &&
@@ -1839,10 +1842,12 @@ gboolean IceAgent::RenewRelayStatic(gpointer data) {
   // Anchor rounds to the initial deadline so slow dispatch never compounds
   // clock skew or sends a burst of missed rounds after sleep.
   const int64_t now = g_get_monotonic_time() / 1000;
-  constexpr int64_t period = kRelayRenewalWindowMs + kRelayRenewalBackoffMs;
+  const bool fast = self->fast_renewal_;
+  const int64_t window = fast ? kFastRenewalWindowMs : kRelayRenewalWindowMs;
+  const int64_t period = window + (fast ? kFastRenewalBackoffMs : kRelayRenewalBackoffMs);
   const int64_t slot = (now - self->first_renewal_ms_) / period;
   const int64_t start = self->first_renewal_ms_ + slot * period;
-  const int64_t remaining = start + kRelayRenewalWindowMs - now;
+  const int64_t remaining = start + window - now;
   const auto state = nice_agent_get_component_state(self->agent_, self->stream_id_, 1);
   if (state != NICE_COMPONENT_STATE_READY && state != NICE_COMPONENT_STATE_CONNECTED)
     return G_SOURCE_REMOVE;
@@ -1860,8 +1865,8 @@ gboolean IceAgent::RenewRelayStatic(gpointer data) {
   self->punch_attempted_ = false;
   self->punch_mapping_updated_ = false;
   self->punch_original_deadline_ms_ = 0;
-  self->punch_attempt_limit_ =
-      self->punch_remote_supported_ ? kPunchRetryAttempts : 1u;
+  if (!fast)
+    self->punch_attempt_limit_ = self->punch_remote_supported_ ? kPunchRetryAttempts : 1u;
   self->punch_early_control_seen_ = false;
 
   if (nice_agent_renew_relay_upgrade(self->agent_, self->stream_id_, 1,
@@ -1885,7 +1890,8 @@ void IceAgent::MaybeStartPunch() {
     if (!punch_original_deadline_ms_) return;  // Wait for READY on a relay.
   }
   if (relay_renewable_ && !first_renewal_ms_) {
-    first_renewal_ms_ = punch_original_deadline_ms_ + kRelayRenewalBackoffMs;
+    first_renewal_ms_ = punch_original_deadline_ms_ +
+        (fast_renewal_ ? kFastRenewalBackoffMs : kRelayRenewalBackoffMs);
     ScheduleRelayRenewal(first_renewal_ms_);
   }
   if (!punch_remote_supported_ || !punch_mapping_updated_ || !dtls_peer_verified_) return;

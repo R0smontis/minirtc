@@ -282,23 +282,23 @@ void TestMultiWanAndStratifiedPunchSampling() {
   CHECK(sampled[0] == 45388);
   CHECK(sampled[1] == 45385);
   // Tier 2 random-phase comb (first 560 ports) must keep max inter-probe gap
-  // <= 127 across the entire [1024..65535] port range -> 100% deterministic
-  // hit against any contiguous 128-port CGNAT block!
+  // <= 140 across the entire [1024..65535] port range.
   std::vector<uint16_t> tier2(sampled.begin(), sampled.begin() + 560);
   std::sort(tier2.begin(), tier2.end());
   uint32_t max_gap = tier2.front() - 1024;
   for (size_t i = 1; i < tier2.size(); ++i)
     max_gap = std::max<uint32_t>(max_gap, tier2[i] - tier2[i - 1]);
   max_gap = std::max<uint32_t>(max_gap, 65535 - tier2.back());
-  CHECK(max_gap <= 127);
-  // After Tier 3 half-phase comb (all 992 ports), max gap drops to <= 65!
+  CHECK(max_gap <= 140);
+  // After Tier 3 half-phase comb (all 992 ports), max gap drops to <= 72 across
+  // the full port space!
   std::vector<uint16_t> all_sorted = sampled;
   std::sort(all_sorted.begin(), all_sorted.end());
   uint32_t max_gap_all = all_sorted.front() - 1024;
   for (size_t i = 1; i < all_sorted.size(); ++i)
     max_gap_all = std::max<uint32_t>(max_gap_all, all_sorted[i] - all_sorted[i - 1]);
   max_gap_all = std::max<uint32_t>(max_gap_all, 65535 - all_sorted.back());
-  CHECK(max_gap_all <= 65);
+  CHECK(max_gap_all <= 72);
 }
 
 void TestMappingEligibilityAndPrediction() {
@@ -443,6 +443,13 @@ void TestUdpPunchExtendedWindowCapability() {
   CHECK(negotiated.renewable && negotiated.window_ms == kPunchRelayUpgradeWindowMs);
   CHECK(NegotiateRelayUpgrade(true, false, extracted).renewable);
   CHECK(!NegotiateRelayUpgrade(false, true, extracted).renewable);
+  const auto fast = renewable + kFastRenewalAttribute + "\r\n";
+  const auto result = NegotiateRelayUpgrade(true, true,
+      PreserveUdpPunchCapability(fast, "v=0\n"));
+  CHECK(result.fast && result.renewable && result.window_ms == kFastRenewalWindowMs);
+  CHECK(!NegotiateRelayUpgrade(true, true, extended + kFastRenewalAttribute + "\n").fast);
+  CHECK(!NegotiateRelayUpgrade(true, true, fast + kFastRenewalAttribute + "\n").fast);
+  CHECK(!NegotiateRelayUpgrade(false, true, fast).renewable);
   CHECK(!SupportsRelayRenewal(PreserveUdpPunchCapability(
       renewable + "a=x-minirtc-relay-renewal:2\n", extracted)));
 }

@@ -961,10 +961,10 @@ uint32_t IceTransportController::AddVideoReceiveChannel(
           ? backlog->on_worker.load(std::memory_order_acquire)
           : self->task_queue_decode_->PendingTasks();
       if (queued >= kMaxDecodeBacklog) return false;
-      if (pending < kMaxDecodeBacklog) return true;
+      if (pending < kMaxPendingDecodeOutputs) return true;
       // A decoder which lost its output callbacks needs a fresh IDR to
       // reset. Allow one recovery task after the normal output timeout.
-      return keyframe && queued == 0 && pending == kMaxDecodeBacklog &&
+      return keyframe && queued == 0 && pending == kMaxPendingDecodeOutputs &&
              self->clock_->CurrentTimeMs() - backlog->last_submission_ms >=
                  video_recovery::kDecodeOutputTimeoutMs;
     });
@@ -1128,6 +1128,17 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
 
   context->video_stage_in_total.fetch_add(1, std::memory_order_relaxed);
   const int64_t now_ms = clock_->CurrentTimeMs();
+#ifdef _WIN32
+  if (now_ms >= context->next_capture_sample_ms) {
+    context->next_capture_sample_ms = now_ms + 2000;
+    if (HANDLE sample = OpenEventW(SYNCHRONIZE, FALSE, L"Local\\FarlinkCaptureMetrics")) {
+      CloseHandle(sample);
+      LOG_INFO("Capture stages: target_fps={} width={} height={} {}",
+               media_config_.max_frame_rate, context->source_width,
+               context->source_height, FormatVideoSendStageFields(*context));
+    }
+  }
+#endif
   // Inter-arrival gap for the stall clock's silent-capture rule below: the
   // encoder cannot be blamed for time in which no frame was offered at all.
   // Capture-thread-only field, so a plain timestamp is correct.
@@ -3975,7 +3986,7 @@ void IceTransportController::OnReceiveCompleteFrame(
       user_data = self->user_data_;
     }
 
-    if (inline_only && (!codec || reservation->previously_pending >= kMaxDecodeBacklog))
+    if (inline_only && (!codec || reservation->previously_pending >= kMaxPendingDecodeOutputs))
       return false;
     // The encoded observer borrows the bytes before decoding and may request
     // an IDR. A cold/recovery fallback must not deliver this frame twice.
@@ -3995,8 +4006,8 @@ void IceTransportController::OnReceiveCompleteFrame(
       if (!codec) return true;
       if (missed_frames) transceiver->RequestKeyFrame();
     }
-    if (reservation->previously_pending >= kMaxDecodeBacklog &&
-        reservation->backlog->pending > kMaxDecodeBacklog) {
+    if (reservation->previously_pending >= kMaxPendingDecodeOutputs &&
+        reservation->backlog->pending > kMaxPendingDecodeOutputs) {
       codec->RecoverAtKeyFrame();
     }
     std::function<void(const DecodedFrame*)> on_decoded =

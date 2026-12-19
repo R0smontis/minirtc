@@ -677,6 +677,7 @@ AndroidMediaCodec::Result AndroidMediaCodec::Decode(
     return Result::InvalidInput;
   int w = width_, h = height_;
   bool has_picture = true;
+  bool hevc_random_access = false;
   std::array<bool, 3> has_parameter_set{};
   if (type_ == VideoCodecType::H264) {
     parser_.ParseBitstream(frame.Buffer(), frame.Size());
@@ -691,6 +692,7 @@ AndroidMediaCodec::Result AndroidMediaCodec::Decode(
         frame.Buffer(), frame.Size(), [&](const uint8_t* nal, size_t size,
                                            unsigned type) {
           if (type <= 31) has_picture = true;
+          if (type >= 16 && type <= 23) hevc_random_access = true;
           if (type >= 32 && type <= 34) {
             const size_t index = type - 32;
             has_parameter_set[index] = true;
@@ -725,13 +727,16 @@ AndroidMediaCodec::Result AndroidMediaCodec::Decode(
     }
   }
   if (!IsValidSize(w, h)) return Result::NeedKeyFrame;
-  if ((!state_ || width_ != w || height_ != h) && !Configure(w, h)) {
+  const bool reconfigure = !state_ || width_ != w || height_ != h;
+  if (reconfigure && type_ == VideoCodecType::H265 && !hevc_random_access)
+    return Result::NeedKeyFrame;
+  if (reconfigure && !Configure(w, h)) {
     return Result::ConfigureFailed;
   }
   std::vector<uint8_t> hevc_input;
   const uint8_t* input_data = frame.Buffer();
   size_t input_size = frame.Size();
-  if (type_ == VideoCodecType::H265) {
+  if (hevc_random_access) {
     size_t prefix_size = 0;
     for (size_t i = 0; i < hevc_parameter_sets_.size(); ++i)
       if (!has_parameter_set[i]) prefix_size += hevc_parameter_sets_[i].size();
@@ -757,7 +762,13 @@ AndroidMediaCodec::Result AndroidMediaCodec::Decode(
     std::lock_guard<std::mutex> codec_lock(state_->mutex);
     auto& s = *state_;
     if (!s.failed) {
-      const ssize_t index = AMediaCodec_dequeueInputBuffer(s.codec, 10000);
+      // Never block the output drainer under this lock for an entire frame.
+      const ssize_t index = AMediaCodec_dequeueInputBuffer(s.codec, 2000);
+      if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
+        // A busy input queue isn't a hardware failure. Request an IDR for
+        // this dropped access unit; DrainOne still detects a wedged codec.
+        return Result::NeedKeyFrame;
+      }
       if (index >= 0) {
         size_t capacity = 0;
         auto* input = AMediaCodec_getInputBuffer(s.codec, index, &capacity);
