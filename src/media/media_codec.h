@@ -80,11 +80,20 @@ inline int NormalizeVideoFrameRateTier(int frame_rate) {
   return best;
 }
 
-// True when the frame rate is one of the supported tiers.
+inline constexpr int kMinCustomVideoFrameRate = 15;
+inline constexpr int kMaxCustomVideoFrameRate = 240;
+
+// True when the frame rate is one of the supported fixed tiers.
 inline bool IsValidVideoFrameRate(int frame_rate) {
   for (int index = 0; index < kVideoFrameRateTierCount; ++index)
     if (kVideoFrameRateTiers[index] == frame_rate) return true;
   return false;
+}
+
+// True when the frame rate is within the supported custom FPS range (15..240).
+inline bool IsValidCustomVideoFrameRate(int frame_rate) {
+  return frame_rate >= kMinCustomVideoFrameRate &&
+         frame_rate <= kMaxCustomVideoFrameRate;
 }
 
 // Human-readable wire codec family for session observability lines.
