@@ -1817,8 +1817,9 @@ void IceAgent::OnNiceStateChanged(guint stream_id, guint component_id,
       (state == NICE_COMPONENT_STATE_CONNECTED ||
        state == NICE_COMPONENT_STATE_READY)) {
     // Keep the upper transport in connecting/ice_checking while the relay
-    // bootstrap is strictly running UDP hole punching.
-    SchedulePunchOnlyTimeout(15000);
+    // bootstrap is strictly running UDP hole punching. Allow room for round 1
+    // plus a fast renewal round over mobile CGNAT before failing closed.
+    SchedulePunchOnlyTimeout(30000);
     return;
   }
   if (on_state_changed_) {
@@ -1850,7 +1851,7 @@ bool IceAgent::CompleteDtlsHandshake() {
   if (punch_only_relay_.load(std::memory_order_acquire) &&
       !direct_pair_promoted_.load(std::memory_order_acquire)) {
     deferred_dtls_done_ = true;
-    SchedulePunchOnlyTimeout(15000);
+    SchedulePunchOnlyTimeout(30000);
     return true;
   }
   if (on_cb_dtls_done_) on_cb_dtls_done_(user_ptr_);
@@ -1936,7 +1937,7 @@ void IceAgent::OnNiceSelectedPairStatic(NiceAgent* agent, guint stream,
         if (self->punch_only_relay_.load(std::memory_order_acquire) &&
             relay_selected &&
             !self->direct_pair_promoted_.load(std::memory_order_acquire)) {
-          self->SchedulePunchOnlyTimeout(15000);
+          self->SchedulePunchOnlyTimeout(30000);
           return;
         }
         if (self->on_new_selected_pair_)

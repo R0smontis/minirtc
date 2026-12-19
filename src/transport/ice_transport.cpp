@@ -1265,8 +1265,10 @@ int IceTransport::SendOffer() {
                   {"user_id", user_id_},
                   {"remote_user_id", remote_user_id_},
                   {"sdp", local_sdp_.c_str()}};
-  if (!direct_policy_.enabled() && turn_mode_ == MiniRtcTurnDisabled)
+  if (!direct_policy_.enabled() && turn_mode_ == MiniRtcTurnDisabled) {
     message["direct_only"] = true;
+    message["punch_bootstrap"] = true;
+  }
   LOG_DEBUG("Generated offer SDP: {} bytes", local_sdp_.size());
   if (!ice_ws_transport_ || ice_ws_transport_->Send(message.dump()) != 0) return -1;
   LOG_INFO("Sending offer");

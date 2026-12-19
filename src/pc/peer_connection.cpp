@@ -543,6 +543,10 @@ int PeerConnection::SendJoinRequestLocked(const JoinRequest& request) {
   const auto host = transmission_id.substr(0, transmission_id.find('@'));
   if (request.direct_only) {
     message["direct_only"] = true;
+    // Request silent TURN punch-bootstrap credentials so IceAgent can run
+    // punch_only_relay_ (DTLS + UDP hole-punch coordination only; all media
+    // and data remain strictly blocked unless a direct P2P pair is promoted).
+    message["punch_bootstrap"] = true;
     direct_only_joins_.insert(host);
   } else {
     direct_only_joins_.erase(host);
