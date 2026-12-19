@@ -258,6 +258,20 @@ class VideoPlayoutBuffer {
   // while retaining single-frame protection on noisy direct Wi-Fi.
   static int DirectPathMaxTargetMs(int max_frame_rate);
 
+  // Soft pressure skips conversion, not decoding. Never hide a keyframe or
+  // the final picture, and keep providing output during sustained overload.
+  static bool SkipLatePresentation(int fps, int64_t queued_ms, bool keyframe,
+                                   bool next_complete, bool previous_skipped) {
+    return next_complete && !keyframe && !previous_skipped &&
+           queued_ms > 2 * DirectPathMaxTargetMs(fps);
+  }
+
+  // Last resort only: after a broken chain, wait for an independent picture.
+  // Unclassified routes and TURN retain their original repair budget.
+  static int AdmissionBudgetMs(int fps, bool direct) {
+    return direct ? std::max(64, 6 * DirectPathMaxTargetMs(fps)) : 200;
+  }
+
   // Emit every frame whose playout instant has passed (plus whatever the
   // backlog-acceleration policy releases), in RTP order. on_frame receives
   // ownership of each released frame. Returns true if at least one frame was

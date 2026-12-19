@@ -9,9 +9,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "sdr_color.h"
+
+struct MiniRtcNativeVideoFrame;
 
 namespace minirtc {
 
@@ -45,6 +48,8 @@ class NativeD3D11HevcDecoder {
   // presentation resources survive a temporary full-chroma stream.
   HRESULT Init444(int bit_depth, UINT width, UINT height);
   HRESULT Read444(const DecodedSurface& surface, uint8_t* const planes[], const int strides[]);
+  // Borrowed until the next decode. Retaining pins the output, never the DPB.
+  const MiniRtcNativeVideoFrame* Convert444(const DecodedSurface& surface);
   void Reset();
   bool HasSynced() const { return have_sync_; }
 
@@ -216,6 +221,9 @@ class NativeD3D11HevcDecoder {
   Microsoft::WRL::ComPtr<ID3D11VideoDecoder> decoder_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> dec_array_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> staging_444_;
+  struct Output444;
+  std::shared_ptr<Output444> output_444_;
+  bool gpu_444_disabled_ = false;
   GUID profile_ = D3D11_DECODER_PROFILE_HEVC_VLD_MAIN;
   DXGI_FORMAT format_ = DXGI_FORMAT_NV12;
   std::vector<Microsoft::WRL::ComPtr<ID3D11VideoDecoderOutputView>> out_views_;

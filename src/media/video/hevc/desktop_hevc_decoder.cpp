@@ -58,11 +58,13 @@ class Picture {
 class DesktopHevcDecoder final : public MediaCodec {
  public:
   DesktopHevcDecoder(std::shared_ptr<SystemClock> clock, std::unique_ptr<MediaCodec> hardware,
-                     [[maybe_unused]] bool hardware_acceleration)
+                     [[maybe_unused]] bool hardware_acceleration,
+                     [[maybe_unused]] bool native_video_output)
       : clock_(std::move(clock)), hardware_(std::move(hardware)),
         backend_(hardware_ ? Backend::native : Backend::ffmpeg) {
 #if defined(_WIN32)
     allow_d3d444_ = hardware_acceleration;
+    gpu_output_ = native_video_output;
 #endif
   }
   ~DesktopHevcDecoder() override {
@@ -213,6 +215,27 @@ class DesktopHevcDecoder final : public MediaCodec {
     HRESULT hr = d3d444_->Decode(input.Buffer(), input.Size(), surface);
     if (hr != S_OK) return hr;
     if ((surface.width | surface.height) & 1) return E_INVALIDARG;
+    if (backend_.exchange(Backend::d3d444) != Backend::d3d444) {
+      avcodec_free_context(&context_);
+      LOG_INFO("Using D3D11VA HEVC 4:4:4 ({} bit)", 8 + depth_);
+    }
+    // Even when skipping presentation, Decode above must update the DPB.
+    if (input.SkipPresentation()) return S_OK;
+    if (gpu_output_) {
+      if (const auto* texture = d3d444_->Convert444(surface)) {
+        DecodedFrame decoded;
+        decoded.SetNativeFrame(texture);
+        decoded.SetSize(static_cast<size_t>(surface.width) * surface.height * 4);
+        decoded.SetDecodedWidth(surface.width);
+        decoded.SetDecodedHeight(surface.height);
+        decoded.SetCapturedTimestamp(input.CapturedTimestamp());
+        decoded.SetReceivedTimestamp(input.ReceivedTimestamp());
+        decoded.SetDecodeStartTimestamp(input.DecodeStartTimestamp());
+        decoded.SetDecodedTimestamp(clock_->CurrentTimeUs());
+        callback(&decoded);
+        return S_OK;
+      }
+    }
     if (!AcquirePicture()) return E_OUTOFMEMORY;
     auto& f = *picture_->frame;
     const auto format = depth_ == 2 ? AV_PIX_FMT_YUV444P10LE : AV_PIX_FMT_YUV444P;
@@ -229,10 +252,6 @@ class DesktopHevcDecoder final : public MediaCodec {
     if (FAILED(hr)) return hr;
     f.pts = input.CapturedTimestamp();
     f.color_range = surface.color.full_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
-    if (backend_.exchange(Backend::d3d444) != Backend::d3d444) {
-      avcodec_free_context(&context_);
-      LOG_INFO("Using D3D11VA HEVC 4:4:4 ({} bit)", 8 + depth_);
-    }
     return Deliver(input, callback) ? S_OK : E_FAIL;
   }
 #endif
@@ -307,6 +326,7 @@ class DesktopHevcDecoder final : public MediaCodec {
 #if defined(_WIN32)
   std::unique_ptr<NativeD3D11HevcDecoder> d3d444_;
   bool allow_d3d444_ = false;
+  bool gpu_output_ = false;
   int width_ = 0, height_ = 0, depth_ = 0;
 #endif
   bool true_color_ = false;
@@ -319,8 +339,9 @@ class DesktopHevcDecoder final : public MediaCodec {
 
 std::unique_ptr<MediaCodec> CreateDesktopHevcDecoder(std::shared_ptr<SystemClock> clock,
                                                      std::unique_ptr<MediaCodec> hardware,
-                                                     bool hardware_acceleration) {
+                                                     bool hardware_acceleration,
+                                                     bool native_video_output) {
   return std::make_unique<DesktopHevcDecoder>(std::move(clock), std::move(hardware),
-                                               hardware_acceleration);
+                                               hardware_acceleration, native_video_output);
 }
 }  // namespace minirtc

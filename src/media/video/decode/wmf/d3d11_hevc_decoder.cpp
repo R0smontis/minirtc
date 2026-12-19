@@ -454,6 +454,8 @@ HRESULT NativeD3D11HevcDecoder::Init(ID3D11Device* device,
 }
 
 void NativeD3D11HevcDecoder::Reset() {
+  output_444_.reset();
+  gpu_444_disabled_ = false;
   staging_444_.Reset();
   format_ = DXGI_FORMAT_NV12;
   profile_ = D3D11_DECODER_PROFILE_HEVC_VLD_MAIN;

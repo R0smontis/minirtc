@@ -176,7 +176,7 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateInitializedVideoDecoder(
 #if defined(MINIRTC_DESKTOP_HEVC)
     if (codec_type == VideoCodecType::H265)
       return TryInitDecoder(CreateDesktopHevcDecoder(clock, std::move(hardware),
-                                                    hardware_acceleration));
+                                                    hardware_acceleration, native_video_output));
 #endif
     if (hardware || codec_type == VideoCodecType::H265) return hardware;
     return TryInitDecoder(

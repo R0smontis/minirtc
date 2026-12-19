@@ -1,5 +1,6 @@
 #include "d3d11_video_decoder.h"
 #include "d3d11_hevc_decoder.h"
+#include "d3d11_true_color.h"
 #include "sdr_color.h"
 #include <codecapi.h>
 #include <d3d10_1.h>
@@ -256,7 +257,7 @@ class D3D11BgraFrame {
  public:
   static D3D11BgraFrame* Create(ID3D11Device* device,
                                 ID3D11DeviceContext* context, UINT width,
-                                UINT height) {
+                                UINT height, uint8_t source_444_bits = 0) {
     if (!device || !context || !width || !height) {
       return nullptr;
     }
@@ -269,16 +270,27 @@ class D3D11BgraFrame {
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (source_444_bits) desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
     ComPtr<ID3D11Texture2D> texture;
-    if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) {
-      return nullptr;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) return nullptr;
+    ComPtr<ID3D11RenderTargetView> target;
+    HANDLE handle = nullptr;
+    if (source_444_bits) {
+      ComPtr<IDXGIResource> resource;
+      if (FAILED(texture.As(&resource)) || FAILED(resource->GetSharedHandle(&handle)) ||
+          !handle || FAILED(device->CreateRenderTargetView(texture.Get(), nullptr, &target)))
+        return nullptr;
     }
-    return new D3D11BgraFrame(device, context, std::move(texture), width,
-                              height);
+    auto* frame = new D3D11BgraFrame(device, context, std::move(texture), width, height);
+    frame->target_ = std::move(target);
+    frame->descriptor_.payload.d3d11_bgra.shared_handle = handle;
+    frame->descriptor_.payload.d3d11_bgra.source_444_bits = source_444_bits;
+    return frame;
   }
 
   const MiniRtcNativeVideoFrame* Descriptor() const { return &descriptor_; }
   ID3D11Texture2D* Texture() const { return texture_.Get(); }
+  ID3D11RenderTargetView* Target() const { return target_.Get(); }
   bool IsFree() const { return refs_.load(std::memory_order_acquire) == 1; }
   void Retain() { refs_.fetch_add(1, std::memory_order_relaxed); }
   void Release() {
@@ -297,7 +309,7 @@ class D3D11BgraFrame {
     descriptor_.type = MiniRtcNativeVideoFrameD3D11Bgra;
     descriptor_.width = width;
     descriptor_.height = height;
-    descriptor_.payload.d3d11_bgra = {texture_.Get(), device_.Get()};
+    descriptor_.payload.d3d11_bgra = {texture_.Get(), device_.Get(), nullptr, 0};
     descriptor_.owner = this;
     descriptor_.retain = [](void* owner) {
       static_cast<D3D11BgraFrame*>(owner)->Retain();
@@ -351,10 +363,61 @@ class D3D11BgraFrame {
   ComPtr<ID3D11Texture2D> texture_;
   std::mutex readback_mutex_;
   ComPtr<ID3D11Texture2D> staging_;
+  ComPtr<ID3D11RenderTargetView> target_;
   std::atomic<uint32_t> refs_{1};
   MiniRtcNativeVideoFrame descriptor_{};
 };
 }  // namespace
+
+struct NativeD3D11HevcDecoder::Output444 {
+  D3D11TrueColor converter;
+  std::array<D3D11BgraFrame*, kD3D11BgraPoolSize> slots{};
+  UINT width = 0, height = 0;
+  size_t next = 0;
+  ~Output444() {
+    for (auto* slot : slots) if (slot) slot->Release();
+  }
+};
+
+const MiniRtcNativeVideoFrame* NativeD3D11HevcDecoder::Convert444(
+    const DecodedSurface& surface) {
+  if (gpu_444_disabled_) return nullptr;
+  if (!output_444_ || output_444_->width != surface.width ||
+      output_444_->height != surface.height) {
+    output_444_ = std::make_shared<Output444>();
+    output_444_->width = surface.width;
+    output_444_->height = surface.height;
+    if (EnvFlagEnabled("FARLINK_D3D11_CPU_READBACK") ||
+        !output_444_->converter.Init(device_.Get(), format_, surface.width, surface.height)) {
+      gpu_444_disabled_ = true;
+      output_444_.reset();
+      LOG_INFO("HEVC 4:4:4 GPU conversion unavailable; retaining planar output");
+      return nullptr;
+    }
+  }
+  auto& pool = *output_444_;
+  for (size_t i = 0; i < pool.slots.size(); ++i) {
+    auto& slot = pool.slots[pool.next];
+    pool.next = (pool.next + 1) % pool.slots.size();
+    if (!slot) {
+      slot = D3D11BgraFrame::Create(device_.Get(), context_.Get(), surface.width,
+                                    surface.height, format_ == DXGI_FORMAT_Y410 ? 10 : 8);
+      if (!slot) {
+        gpu_444_disabled_ = true;
+        output_444_.reset();
+        LOG_WARN("HEVC 4:4:4 shared surface creation failed; retaining planar output");
+        return nullptr;
+      }
+    }
+    if (!slot->IsFree()) continue;
+    pool.converter.Draw(context_.Get(), surface.texture, surface.subresource,
+                        surface.crop_x, surface.crop_y, surface.color.full_range,
+                        slot->Target());
+    context_->Flush();
+    return slot->Descriptor();
+  }
+  return nullptr;
+}
 
 HRESULT NativeD3D11HevcDecoder::Init444(int bit_depth, UINT width, UINT height) {
   if ((bit_depth != 8 && bit_depth != 10) || !width || !height || width > 8192 ||

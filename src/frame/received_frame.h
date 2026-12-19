@@ -46,8 +46,13 @@ class ReceivedFrame : public VideoFrame {
 
   void SetKeyFrame(bool is_keyframe) { is_keyframe_ = is_keyframe; }
 
+  // A reference decoder must still consume this access unit in order.
+  bool SkipPresentation() const { return skip_presentation_; }
+  void SetSkipPresentation(bool skip) { skip_presentation_ = skip; }
+
  private:
   bool is_keyframe_ = false;
+  bool skip_presentation_ = false;
   int64_t received_timestamp_us_ = 0;
   int64_t decode_start_timestamp_us_ = 0;
   int64_t captured_timestamp_us_ = 0;

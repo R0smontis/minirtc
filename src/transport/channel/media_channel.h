@@ -57,6 +57,7 @@ class MediaChannel {
   virtual void SetMaxFrameRate(int max_frame_rate) {}
   // Current video playout target delay in ms, or -1 when unsupported/disabled.
   virtual int VideoPlayoutTargetDelayMs() const { return -1; }
+  virtual int ReceivedVideoFps() const { return -1; }
   // Current audio playout (jitter buffer) target delay in ms, or -1 when the
   // channel has no audio playout buffer.
   virtual int AudioPlayoutTargetDelayMs() const { return -1; }

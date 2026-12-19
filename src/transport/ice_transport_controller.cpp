@@ -4671,6 +4671,7 @@ void IceTransportController::PopulateVideoCodecStats(
     std::shared_lock lock(stream_receivers_mutex_);
     int target_delay_ms = -1;
     int audio_target_delay_ms = -1;
+    int received_fps = -1;
     for (const auto& [_, context] : stream_receivers_) {
       if (context && context->type == StreamType::kVideo && context->codec)
         decoders.push_back(context->codec);
@@ -4681,6 +4682,8 @@ void IceTransportController::PopulateVideoCodecStats(
       // or no receiver) never overrides a real measurement.
       if (context && context->type == StreamType::kVideo &&
           context->transceiver) {
+        const int fps = context->transceiver->ReceivedVideoFps();
+        if (fps >= 0) received_fps = std::max(0, received_fps) + fps;
         const int channel_delay = context->transceiver->VideoPlayoutTargetDelayMs();
         if (channel_delay >= 0)
           target_delay_ms = target_delay_ms < 0
@@ -4699,6 +4702,7 @@ void IceTransportController::PopulateVideoCodecStats(
                                       : std::max(audio_target_delay_ms, audio_delay);
       }
     }
+    stats.video_received_fps = received_fps;
     stats.video_target_delay_ms = target_delay_ms;
     stats.audio_target_delay_ms = audio_target_delay_ms;
   }

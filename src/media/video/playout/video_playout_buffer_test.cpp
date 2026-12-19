@@ -832,6 +832,19 @@ void TestWindowSubThresholdLanSpreadStaysZero() {
   CHECK(buf.TargetDelayMs() >= 6);
 }
 
+void TestDecoderAdmissionPressure() {
+  // At 120 Hz, a late delta with a ready successor can advance the DPB
+  // without a texture, but never skip two outputs or leave a stale last frame.
+  CHECK(!VideoPlayoutBuffer::SkipLatePresentation(120, 16, false, true, false));
+  CHECK(VideoPlayoutBuffer::SkipLatePresentation(120, 17, false, true, false));
+  CHECK(!VideoPlayoutBuffer::SkipLatePresentation(120, 35, true, true, false));
+  CHECK(!VideoPlayoutBuffer::SkipLatePresentation(120, 35, false, true, true));
+  CHECK(!VideoPlayoutBuffer::SkipLatePresentation(120, 35, false, false, false));
+  CHECK(!VideoPlayoutBuffer::SkipLatePresentation(60, 20, false, true, false));
+  CHECK(VideoPlayoutBuffer::AdmissionBudgetMs(120, true) < 100);
+  CHECK(VideoPlayoutBuffer::AdmissionBudgetMs(120, false) >= 200);
+}
+
 void TestDirectPathMaxTargetScalesWithFrameRate() {
   CHECK(VideoPlayoutBuffer::DirectPathMaxTargetMs(0) == 16);
   CHECK(VideoPlayoutBuffer::DirectPathMaxTargetMs(30) == 16);
@@ -911,6 +924,7 @@ void TestWindowDeadzoneSnapOnDecay() {
 }  // namespace
 
 int main() {
+  TestDecoderAdmissionPressure();
   // Legacy EWMA control arm.
   TestEwmaZeroJitterPassthrough();
   TestEwmaJitterSmoothing();

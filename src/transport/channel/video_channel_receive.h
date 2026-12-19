@@ -67,6 +67,9 @@ class VideoChannelReceive : public MediaChannel {
 
   /// Current playout target delay in ms, or -1 when disabled/no receiver.
   int VideoPlayoutTargetDelayMs() const override;
+  int ReceivedVideoFps() const override {
+    return rtp_video_receiver_ ? rtp_video_receiver_->ReceivedVideoFps() : -1;
+  }
 
   void OnSenderReport(const SenderReport &sender_report) override {
     if (rtp_video_receiver_) {

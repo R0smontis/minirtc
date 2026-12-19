@@ -19,6 +19,7 @@ std::unique_ptr<MediaCodec> CreateDesktopHevcEncoder(std::shared_ptr<SystemClock
                                                      bool hardware_acceleration);
 std::unique_ptr<MediaCodec> CreateDesktopHevcDecoder(std::shared_ptr<SystemClock> clock,
                                                      std::unique_ptr<MediaCodec> hardware,
-                                                     bool hardware_acceleration);
+                                                     bool hardware_acceleration,
+                                                     bool native_video_output = false);
 
 }  // namespace minirtc

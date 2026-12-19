@@ -109,6 +109,8 @@ int main() {
   has_capacity = false;
   fir_packets.store(0, std::memory_order_relaxed);
   receiver.SetPeriod(std::chrono::milliseconds(10));
+  receiver.SetRelayPath(false);
+  receiver.SetMaxFrameRate(120);
   if (!frame(118, 15000, 1, 10) || !frame(120, 16500, 1, 11) ||
       !frame(122, 18000, 1, 12) || !frame(124, 19500, 1, 13))
     return 1;

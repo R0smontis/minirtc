@@ -36,11 +36,6 @@ uint16_t SequenceNumberAt(uint16_t start_sequence_number, uint32_t offset) {
 }
 
 constexpr int64_t kMaxFrameAssemblyMs = 1500;
-// Cap how long complete delta frames may accumulate behind decoder admission
-// backpressure before discarding stale backlog and requesting a fresh IDR.
-// Measured from frame completion so NACK repair on high-RTT links keeps the
-// full kMaxFrameAssemblyMs window.
-constexpr int64_t kMaxCompleteDeltaBacklogMs = 200;
 
 bool IsH264KeyFrame(const uint8_t* data, size_t size) {
   if (!data || size < 4) {
@@ -242,6 +237,13 @@ bool RtpVideoReceiver::GetFrameSequenceRange(
   return true;
 }
 
+int RtpVideoReceiver::ReceivedVideoFps() const {
+  const auto last = last_complete_us_.load(std::memory_order_relaxed);
+  if (!last) return -1;
+  if (system_clock_->CurrentTimeUs() - last >= 1000000) return 0;
+  return received_fps_.load(std::memory_order_relaxed);
+}
+
 void RtpVideoReceiver::CommitPendingFrame(
     uint32_t timestamp, std::unique_ptr<ReceivedFrame> frame,
     bool is_keyframe, uint16_t end_sequence_number,
@@ -255,6 +257,24 @@ void RtpVideoReceiver::CommitPendingFrame(
     pending_it = pending_frames_.try_emplace(timestamp).first;
   }
   PendingFrame& pending_frame = pending_it->second;
+  if (!pending_frame.is_complete) {
+    const auto now = frame->ReceivedTimestamp();
+    const auto elapsed = now - rate_start_us_;
+    if (!rate_start_us_ || now - last_complete_us_.load(std::memory_order_relaxed) >= 1000000) {
+      rate_frames_ = 0;
+      rate_start_us_ = now;
+      received_fps_.store(-1, std::memory_order_relaxed);
+    } else {
+      ++rate_frames_;
+      if (elapsed >= 1000000) {
+        received_fps_.store(static_cast<int>((rate_frames_ * 1000000LL + elapsed / 2) / elapsed),
+                            std::memory_order_relaxed);
+        rate_start_us_ = now;
+        rate_frames_ = 0;
+      }
+    }
+    last_complete_us_.store(now, std::memory_order_relaxed);
+  }
   const int64_t first_arrival_time =
       pending_frame.arrival_time != 0 ? pending_frame.arrival_time
                                       : clock_->CurrentTime().ms();
@@ -1360,6 +1380,9 @@ void RtpVideoReceiver::DispatchCompleteFrame(
   } else {
     frame->SetDecodeStartTimestamp(frame->ReceivedTimestamp());
   }
+  // Pump can release several previously queued pictures in one pass.
+  if (previous_skipped_) frame->SetSkipPresentation(false);
+  previous_skipped_ = frame->SkipPresentation();
   on_receive_complete_frame_(std::move(frame));
 }
 
@@ -1411,16 +1434,24 @@ bool RtpVideoReceiver::Process() {
   MaybeLogRecoveryStats();
   MaybeRetryKeyFrameRequest();
 
+  const bool direct = applied_relay_path_ == 0;
+  const auto admission_budget = VideoPlayoutBuffer::AdmissionBudgetMs(applied_max_frame_rate_, direct);
   while (!deferred_playout_.empty() && AdmitPlayoutFrame(*deferred_playout_.front())) {
     auto frame = std::move(deferred_playout_.front());
     deferred_playout_.pop_front();
+    if (direct && !deferred_playout_.empty()) {
+      const auto age_ms = (system_clock_->CurrentTimeUs() - frame->ReceivedTimestamp()) / 1000;
+      frame->SetSkipPresentation(VideoPlayoutBuffer::SkipLatePresentation(
+          applied_max_frame_rate_, age_ms - playout_buffer_.TargetDelayMs(),
+          frame->IsKeyFrame(), true, previous_skipped_));
+    }
     DispatchCompleteFrame(std::move(frame));
   }
   if (deferred_playout_.size() > 2 && !deferred_playout_.front()->IsKeyFrame()) {
     const int64_t now_us = system_clock_ ? system_clock_->CurrentTimeUs() : 0;
     const int64_t oldest_us = deferred_playout_.front()->ReceivedTimestamp();
     const int64_t max_backlog_ms =
-        kMaxCompleteDeltaBacklogMs + std::max(0, playout_buffer_.TargetDelayMs());
+        admission_budget + std::max(0, playout_buffer_.TargetDelayMs());
     if (now_us > 0 && oldest_us > 0 &&
         (now_us - oldest_us) > max_backlog_ms * 1000) {
       size_t dropped = 0;
@@ -1502,7 +1533,7 @@ bool RtpVideoReceiver::Process() {
       const bool complete_delta_backlog_exceeded =
           it->second.is_complete && !it->second.is_keyframe &&
           !has_blocking_nacks && pending_frames_.size() > 2 &&
-          completed_age_ms > kMaxCompleteDeltaBacklogMs;
+          completed_age_ms > admission_budget;
       bool newer_complete_keyframe_available = false;
       if ((!it->second.is_complete || has_blocking_nacks || awaiting_keyframe_ ||
            it->second.admission_blocked_since_ms.has_value() ||
@@ -1566,6 +1597,12 @@ bool RtpVideoReceiver::Process() {
           last_complete_frame_ts_ = it->first;
           completed_keyframe = it->second.is_keyframe;
           completed_frame = std::move(it->second.frame);
+          const auto next = std::next(it);
+          if (direct && !has_blocking_nacks) {
+            completed_frame->SetSkipPresentation(VideoPlayoutBuffer::SkipLatePresentation(
+                applied_max_frame_rate_, completed_age_ms, completed_keyframe,
+                next != pending_frames_.end() && next->second.is_complete, previous_skipped_));
+          }
           pending_frames_.erase(it);
         }
       } else if (complete_delta_backlog_exceeded ||

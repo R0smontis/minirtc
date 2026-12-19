@@ -120,6 +120,7 @@ class RtpVideoReceiver : public ThreadBase {
                ? -1
                : playout_target_delay_ms_.load();
   }
+  int ReceivedVideoFps() const;
   uint32_t GetSsrc() { return ssrc_; }
   uint32_t GetRemoteSsrc() { return remote_ssrc_.load(); }
 
@@ -299,6 +300,12 @@ class RtpVideoReceiver : public ThreadBase {
   std::atomic<int> video_gap_compensation_request_{-1};
   int applied_video_gap_compensation_ = -1;  // Process() thread only
   std::atomic<int> playout_target_delay_ms_{0};
+  // The pending-frames lock serializes completion, before decoder admission.
+  int64_t rate_start_us_ = 0;
+  uint32_t rate_frames_ = 0;
+  std::atomic<int64_t> last_complete_us_{0};
+  std::atomic<int> received_fps_{-1};
+  bool previous_skipped_ = false;  // Process() thread only
   bool env_disable_video_jitter_buffer_ = false;
   bool env_pin_playout_max_target_ = false;
   std::atomic<int> relay_path_request_{-1};

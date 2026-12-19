@@ -283,6 +283,9 @@ typedef union {
   struct {
     void* texture;
     void* device;
+    /// Optional borrowed DXGI handle. Zero bits means ordinary 4:2:0 input.
+    void* shared_handle;
+    uint8_t source_444_bits;
   } d3d11_bgra;
   /// ID3D11Texture2D (DXGI_FORMAT_NV12, D3D11_BIND_SHADER_RESOURCE) and its
   /// owning ID3D11Device. Both pointers are borrowed for the lifetime of the
@@ -468,6 +471,8 @@ typedef struct MiniRtcNetTrafficStats {
   uint8_t turn_transports = 0;
   /// Selected local relay under a transport-exclusive TURN policy (UDP=1, TCP=2).
   uint8_t selected_forced_turn = 0;
+  /// Complete compressed video frames per second, before decoder admission.
+  int32_t video_received_fps = -1;
 } MiniRtcNetTrafficStats;
 
 // -----------------------------------------------------------------------------
