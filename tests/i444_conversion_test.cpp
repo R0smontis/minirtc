@@ -120,5 +120,18 @@ int main() {
   frame.payload.cpu_i444 = {{storage.data() + 1, storage.data() + 1601, storage.data() + 3201},
                             {63, 68, 79}, 8, 0};
   CheckNv12(frame);
+  {
+    minirtc::I444FramePool pq_pool;
+    const uint32_t packed[6] = {0, 512u << 10, 0, 1023u | (66u << 10) | (955u << 20), 3u, 0};
+    const auto* pq = pq_pool.UnpackPq(reinterpret_cast<const uint8_t*>(packed), 12, 2, 2);
+    if (!pq || !minirtc::ValidI444(*pq) || minirtc::I444Size(*pq) != 24) return 1;
+    const auto& codes = pq->payload.cpu_i444;
+    if (!codes.hdr10 || !codes.msb_aligned || codes.bit_depth != 10 ||
+        reinterpret_cast<const uint16_t*>(codes.planes[0])[2] != (1023 << 6) ||
+        reinterpret_cast<const uint16_t*>(codes.planes[1])[2] != (66 << 6) ||
+        reinterpret_cast<const uint16_t*>(codes.planes[2])[2] != (955 << 6)) return 1;
+    const auto* sdr = pq_pool.Acquire(2, 2)->Descriptor();
+    if (sdr->payload.cpu_i444.hdr10 || minirtc::I444Size(*sdr) != 12) return 1;
+  }
   std::puts("i444_conversion_test passed");
 }

@@ -69,9 +69,11 @@ class DesktopHevcEncoder final : public MediaCodec {
     // supply NV12. Never upsample and mislabel it as true color. A format
     // transition restarts the encoder with a fresh SPS and IDR.
     const bool want_444 = planar && config_.video_chroma_format == MiniRtcVideoChromaFormat::Yuv444;
+    const bool pq = want_444 && source->type == MiniRtcNativeVideoFrameCpuI444 &&
+                    source->payload.cpu_i444.hdr10;
     if (width != config_.init_width || height != config_.init_height || want_444 != true_color_ ||
-        backend_.load() == Backend::none) {
-      if (Open(width, height, want_444) != 0) return -1;
+        pq != hdr10_ || backend_.load() == Backend::none) {
+      if (Open(width, height, want_444, pq) != 0) return -1;
     }
 #if defined(__APPLE__)
     if (auto native = std::atomic_load(&native_)) {
@@ -93,8 +95,9 @@ class DesktopHevcEncoder final : public MediaCodec {
       if (!cpu.MaterializeNativeFrame()) return -1;
       return Encode(cpu, std::move(callback));
     }
-    if (want_444 && (!source || !ValidI444(*source) || source->payload.cpu_i444.bit_depth != 8 ||
-                     source->payload.cpu_i444.video_range)) return -1;
+    if (want_444 && (!source || !ValidI444(*source) || source->payload.cpu_i444.video_range ||
+                     source->payload.cpu_i444.bit_depth != (pq ? 10 : 8) ||
+                     (pq && !source->payload.cpu_i444.msb_aligned))) return -1;
 #if defined(MINIRTC_HEVC_CUDA_INPUT)
     if (auto native = std::atomic_load(&native_)) {
       if (native->Encode(frame, callback) == 0) return 0;
@@ -131,7 +134,7 @@ class DesktopHevcEncoder final : public MediaCodec {
     }
     if (sw_ && params_->rc.bitrate != Kbps()) {
       ConfigureRate();
-      if (x265_encoder_reconfig(sw_, params_) < 0) return -1;
+      if (api_->encoder_reconfig(sw_, params_) < 0) return -1;
     }
     return 0;
   }
@@ -195,35 +198,36 @@ class DesktopHevcEncoder final : public MediaCodec {
     avcodec_free_context(&gpu_);
     av_frame_free(&input_);
     av_packet_free(&packet_);
-    if (sw_) x265_encoder_close(std::exchange(sw_, nullptr));
-    if (params_) x265_param_free(std::exchange(params_, nullptr));
+    if (sw_) api_->encoder_close(std::exchange(sw_, nullptr));
+    if (params_) api_->param_free(std::exchange(params_, nullptr));
     backend_.store(Backend::none);
   }
   int Fallback() {
     LOG_WARN("Hardware HEVC 4:4:4 unavailable, switching to x265");
-    hardware_ = false;
-    return Open(config_.init_width, config_.init_height, true);
+    if (!hdr10_) hardware_ = false;
+    return Open(config_.init_width, config_.init_height, true, hdr10_, true);
   }
-  int Open(int width, int height, bool true_color) {
+  int Open(int width, int height, bool true_color, bool hdr10 = false, bool software = false) {
     Close();
     if (width <= 0 || height <= 0 || width > 16384 || height > 16384 ||
         ((width | height) & 1) || config_.max_frame_rate <= 0) return -1;
     config_.init_width = width;
     config_.init_height = height;
     true_color_ = true_color;
+    hdr10_ = hdr10;
     force_idr_ = true;
     resolution_.store((static_cast<uint64_t>(width) << 32) | static_cast<uint32_t>(height));
-    if (hardware_ && true_color) {
+    if (hardware_ && true_color && !software) {
 #if defined(__APPLE__)
       auto encoder = std::make_shared<VideoToolboxEncoder>(clock_, VideoCodecType::H265);
-      if (encoder->Init(config_) == 0) {
+      if (!hdr10 && encoder->Init(config_) == 0) {
         std::atomic_store(&native_, std::shared_ptr<MediaCodec>(std::move(encoder)));
         backend_.store(Backend::apple);
         return 0;
       }
 #else
 #if defined(MINIRTC_HEVC_CUDA_INPUT)
-      if (try_cuda_) {
+      if (!hdr10 && try_cuda_) {
         if (auto encoder = OpenCudaHevc444Encoder(clock_, config_)) {
           std::atomic_store(&native_, std::move(encoder));
           backend_.store(Backend::nvenc);
@@ -243,15 +247,17 @@ class DesktopHevcEncoder final : public MediaCodec {
         Close();
       }
 #endif
-      hardware_ = false;
+      if (!hdr10) hardware_ = false;
     }
-    params_ = x265_param_alloc();
-    if (!params_ || x265_param_default_preset(params_, "ultrafast", "zerolatency") < 0) return -1;
+    api_ = x265_api_get(hdr10 ? 10 : 8);
+    if (!api_ || api_->bit_depth != (hdr10 ? 10 : 8)) return -1;
+    params_ = api_->param_alloc();
+    if (!params_ || api_->param_default_preset(params_, "ultrafast", "zerolatency") < 0) return -1;
     auto& p = *params_;
     p.sourceWidth = width;
     p.sourceHeight = height;
     p.internalCsp = true_color ? X265_CSP_I444 : X265_CSP_I420;
-    p.internalBitDepth = 8;
+    p.internalBitDepth = hdr10 ? 10 : 8;
     p.fpsNum = static_cast<uint32_t>(config_.max_frame_rate);
     p.fpsDenom = 1;
     p.bRepeatHeaders = 1;
@@ -266,12 +272,13 @@ class DesktopHevcEncoder final : public MediaCodec {
     p.vui.bEnableVideoSignalTypePresentFlag = 1;
     p.vui.bEnableVideoFullRangeFlag = true_color ? 1 : 0;
     p.vui.bEnableColorDescriptionPresentFlag = 1;
-    p.vui.colorPrimaries = true_color ? 1 : 6;
-    p.vui.transferCharacteristics = 1;
-    p.vui.matrixCoeffs = true_color ? 1 : 6;
+    p.vui.colorPrimaries = hdr10 ? 9 : true_color ? 1 : 6;
+    p.vui.transferCharacteristics = hdr10 ? 16 : 1;
+    p.vui.matrixCoeffs = hdr10 ? 9 : true_color ? 1 : 6;
     ConfigureRate();
-    if (x265_param_apply_profile(&p, true_color ? "main444-8" : "main") < 0) return -1;
-    sw_ = x265_encoder_open(&p);
+    if (api_->param_apply_profile(&p, hdr10 ? "main444-10" : true_color ? "main444-8" : "main") < 0)
+      return -1;
+    sw_ = api_->encoder_open(&p);
     if (!sw_) return -1;
     backend_.store(true_color ? Backend::x265_444 : Backend::x265_420);
     return 0;
@@ -292,7 +299,9 @@ class DesktopHevcEncoder final : public MediaCodec {
     if (avcodec_get_supported_config(nullptr, codec, AV_CODEC_CONFIG_PIX_FORMAT, 0,
                                      &formats, &count) < 0) return false;
     const auto* list = static_cast<const AVPixelFormat*>(formats);
-    if (!list || std::find(list, list + count, AV_PIX_FMT_YUV444P) == list + count) return false;
+    // NVENC consumes the top ten bits of YUV444P16LE, not low-aligned I410.
+    const auto format = hdr10_ ? AV_PIX_FMT_YUV444P16LE : AV_PIX_FMT_YUV444P;
+    if (!list || std::find(list, list + count, format) == list + count) return false;
     gpu_ = avcodec_alloc_context3(codec);
     input_ = av_frame_alloc();
     packet_ = av_packet_alloc();
@@ -301,12 +310,12 @@ class DesktopHevcEncoder final : public MediaCodec {
     gpu_->height = config_.init_height;
     gpu_->time_base = {1, config_.max_frame_rate};
     gpu_->framerate = {config_.max_frame_rate, 1};
-    gpu_->pix_fmt = AV_PIX_FMT_YUV444P;
+    gpu_->pix_fmt = format;
     gpu_->profile = AV_PROFILE_HEVC_REXT;
     gpu_->color_range = AVCOL_RANGE_JPEG;
-    gpu_->color_primaries = AVCOL_PRI_BT709;
-    gpu_->color_trc = AVCOL_TRC_BT709;
-    gpu_->colorspace = AVCOL_SPC_BT709;
+    gpu_->color_primaries = hdr10_ ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
+    gpu_->color_trc = hdr10_ ? AVCOL_TRC_SMPTE2084 : AVCOL_TRC_BT709;
+    gpu_->colorspace = hdr10_ ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
     gpu_->max_b_frames = 0;
     // A desktop stream sends an IDR when the transport asks for one. A
     // periodic one re-encodes the whole picture at another quality, which
@@ -332,7 +341,7 @@ class DesktopHevcEncoder final : public MediaCodec {
         av_opt_set(options, "split_encode_mode", "auto", 0);
     }
     // Opening checks the actual driver and NV_ENC_CAPS_SUPPORT_YUV444_ENCODE.
-    return avcodec_open2(gpu_, codec, nullptr) == 0 && gpu_->pix_fmt == AV_PIX_FMT_YUV444P;
+    return avcodec_open2(gpu_, codec, nullptr) == 0 && gpu_->pix_fmt == format;
   }
 
   // With no B frames the queue normally contains just the current input. A
@@ -348,7 +357,8 @@ class DesktopHevcEncoder final : public MediaCodec {
       if (input.idr && !key_) return false;
       if (key_) {
         const auto sps = HevcAccessUnitChroma(packet_->data, static_cast<size_t>(packet_->size));
-        if (!sps || sps->chroma_format_idc != 3) return false;
+        if (!sps || sps->chroma_format_idc != 3 || (hdr10_ &&
+            (sps->bit_depth_luma_minus8 != 2 || sps->bit_depth_chroma_minus8 != 2))) return false;
       }
       output_.UpdateBuffer(packet_->data, static_cast<size_t>(packet_->size));
       av_packet_unref(packet_);
@@ -374,12 +384,12 @@ class DesktopHevcEncoder final : public MediaCodec {
       input_->data[i] = const_cast<uint8_t*>(p.planes[i]);
       input_->linesize[i] = p.strides[i];
     }
-    const size_t pixels = size_t(gpu_->height) * gpu_->width;
-    const bool packed = p.strides[0] == gpu_->width && p.strides[1] == gpu_->width &&
-                        p.strides[2] == gpu_->width && p.planes[1] == p.planes[0] + pixels &&
-                        p.planes[2] == p.planes[1] + pixels;
+    const size_t row = size_t(gpu_->width) * (hdr10_ ? 2 : 1);
+    const size_t plane = size_t(gpu_->height) * row;
+    const bool packed = p.strides[0] == row && p.strides[1] == row && p.strides[2] == row &&
+                        p.planes[1] == p.planes[0] + plane && p.planes[2] == p.planes[1] + plane;
     for (int i = 0; i < (packed ? 1 : 3); ++i) {
-      const size_t bytes = packed ? 3 * pixels : size_t(gpu_->height - 1) * p.strides[i] + gpu_->width;
+      const size_t bytes = packed ? 3 * plane : size_t(gpu_->height - 1) * p.strides[i] + row;
       auto owner = std::make_unique<NativeVideoFrameRef>(&source);
       input_->buf[i] = av_buffer_create(input_->data[i], bytes,
           [](void* opaque, uint8_t*) { delete static_cast<NativeVideoFrameRef*>(opaque); },
@@ -416,7 +426,8 @@ class DesktopHevcEncoder final : public MediaCodec {
 
   bool EncodeSoftware(const RawFrame& frame, const MiniRtcNativeVideoFrame* source) {
     x265_picture input{};
-    x265_picture_init(params_, &input);
+    api_->picture_init(params_, &input);
+    if (hdr10_) input.bitDepth = 16;
     input.pts = sequence_++;
     input.sliceType = force_idr_ ? X265_TYPE_IDR : X265_TYPE_AUTO;
     if (true_color_) {
@@ -442,7 +453,7 @@ class DesktopHevcEncoder final : public MediaCodec {
     }
     x265_nal* nals = nullptr;
     uint32_t count = 0;
-    if (x265_encoder_encode(sw_, &nals, &count, &input, nullptr) <= 0 || !count) return false;
+    if (api_->encoder_encode(sw_, &nals, &count, &input, nullptr) <= 0 || !count) return false;
     size_t length = 0;
     key_ = false;
     for (uint32_t i = 0; i < count; ++i) {
@@ -471,6 +482,8 @@ class DesktopHevcEncoder final : public MediaCodec {
   int64_t sequence_ = 0;
   EncodedFrame output_;
   VideoFrame split_uv_;
+  bool hdr10_ = false;
+  const x265_api* api_ = nullptr;
   x265_param* params_ = nullptr;
   x265_encoder* sw_ = nullptr;
   AVCodecContext* gpu_ = nullptr;

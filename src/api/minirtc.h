@@ -227,15 +227,16 @@ typedef struct {
   uint32_t uv_stride;
 } MiniRtcCpuNv12Frame;
 
-/// Full-resolution planar Y, Cb, Cr. Strides are in bytes. Input is 8-bit
-/// full-range BT.709. Decoders can also return 10-bit little-endian samples
-/// in the low bits of 16-bit words. All planes share the descriptor's owner.
-/// The plane record fits the existing native payload union on 32/64-bit CPUs.
+/// Full-resolution planar Y, Cb, Cr. Strides are bytes. SDR input is full-range
+/// BT.709. HDR capture uses the high ten bits of 16-bit words for encoder DMA;
+/// decoded I410 uses the low ten bits. Depth alone does not imply HDR.
 typedef struct {
   const uint8_t* planes[3];
   uint16_t strides[3];
   uint8_t bit_depth;
   uint8_t video_range;  ///< Zero for full range, one for video range.
+  uint8_t hdr10;        ///< BT.2020 non-constant luminance, ST 2084 transfer.
+  uint8_t msb_aligned;
 } MiniRtcCpuI444Frame;
 
 /// NV12 in CUDA memory; device addresses must not be dereferenced on the CPU.
@@ -286,6 +287,8 @@ typedef union {
     /// Optional borrowed DXGI handle. Zero bits means ordinary 4:2:0 input.
     void* shared_handle;
     uint8_t source_444_bits;
+    /// Optional RGB10A2 BT.2020/PQ companion to the SDR preview. Same lease.
+    void* hdr10_texture;
   } d3d11_bgra;
   /// ID3D11Texture2D (DXGI_FORMAT_NV12, D3D11_BIND_SHADER_RESOURCE) and its
   /// owning ID3D11Device. Both pointers are borrowed for the lifetime of the

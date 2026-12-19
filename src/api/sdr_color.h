@@ -342,6 +342,7 @@ inline void NormalizeFullRange601Lut(uint8_t* nv12, int width, int height) {
 struct SdrColor {
   bool full_range = false;
   bool bt709 = false;
+  bool hdr10 = false;
 
   bool NeedsConversion() const { return full_range || bt709; }
 

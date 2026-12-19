@@ -12,7 +12,7 @@ namespace minirtc {
 // copy the visible slice to an SRV, never map the DPB or sample a future reference.
 class D3D11TrueColor {
  public:
-  bool Init(ID3D11Device* device, DXGI_FORMAT format, UINT width, UINT height) {
+  bool Init(ID3D11Device* device, DXGI_FORMAT format, UINT width, UINT height, bool hdr10) {
     if (format != DXGI_FORMAT_AYUV && format != DXGI_FORMAT_Y410) return false;
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = width;
@@ -44,7 +44,11 @@ class D3D11TrueColor {
       }
       Texture2D<float4> source444 : register(t0);
       cbuffer Range : register(b0) { int limited; };
+      #if HDR10
+      float4 ps(float4 pos : SV_Position, out float4 pq : SV_Target1) : SV_Target0 {
+      #else
       float4 ps(float4 pos : SV_Position) : SV_Target {
+      #endif
         float3 p = source444.Load(int3(int2(pos.xy), 0)).rgb;
         // AYUV is V,U,Y,A in byte order; Y410 is U:10,Y:10,V:10,A:2.
         #if TEN_BIT
@@ -54,15 +58,32 @@ class D3D11TrueColor {
           int3 yuv = int3(round(p.bgr * 255.0));
           const int shift = 0;
         #endif
+        #if HDR10
+        float luma = (yuv.x - (limited ? 64 : 0)) / (limited ? 876.0 : 1023.0);
+        float2 uv = (float2(yuv.yz) - 512.0) / (limited ? 896.0 : 1023.0);
+        float3 code = saturate(luma + float3(1.4746 * uv.y,
+            -0.164553 * uv.x - 0.571353 * uv.y, 1.8814 * uv.x));
+        pq = float4(code, 1.0);
+        // Keep a tone-mapped Flutter surface for menus, thumbnails and SDR outputs.
+        float3 p1 = pow(code, 1.0 / 78.84375);
+        float3 nits = 10000.0 * pow(max(p1 - 0.8359375, 0.0) /
+            (18.8515625 - 18.6875 * p1), 1.0 / 0.1593017578125);
+        float3 srgb = max(mul(float3x3(1.66049,-0.58764,-0.07285,
+            -0.12455,1.13290,-0.00835, -0.01815,-0.10058,1.11873), nits), 0.0);
+        float peak = max(srgb.x, max(srgb.y, srgb.z));
+        return float4(pow(saturate(srgb / (203.0 + max(0.0, peak - 152.0))), 1.0 / 2.2), 1.0);
+        #else
         int y = (yuv.x - (limited ? 16 << shift : 0)) * (limited ? 19077 : 16384) + (8192 << shift);
         int u = yuv.y - (128 << shift), v = yuv.z - (128 << shift);
         int3 rgb = int3(y + (limited ? 29372 : 25802) * v,
                         y - (limited ? 3494 : 3069) * u - (limited ? 8731 : 7670) * v,
                         y + (limited ? 34610 : 30402) * u);
         return float4(float3(rgb >> (14 + shift)) / 255.0, 1);
+        #endif
       }
     )hlsl";
     const D3D_SHADER_MACRO defines[] = {{"TEN_BIT", format == DXGI_FORMAT_Y410 ? "1" : "0"},
+                                        {"HDR10", hdr10 ? "1" : "0"},
                                         {nullptr, nullptr}};
     Microsoft::WRL::ComPtr<ID3DBlob> code;
     if (FAILED(compile(source, sizeof(source) - 1, nullptr, defines, nullptr, "vs", "vs_4_0",
@@ -88,7 +109,7 @@ class D3D11TrueColor {
   }
 
   void Draw(ID3D11DeviceContext* ctx, ID3D11Texture2D* dpb, UINT slice, UINT x, UINT y,
-            bool full_range, ID3D11RenderTargetView* target) const {
+            bool full_range, ID3D11RenderTargetView* target, ID3D11RenderTargetView* pq) const {
     const D3D11_BOX crop{x, y, 0, x + width_, y + height_, 1};
     ctx->CopySubresourceRegion(input_.Get(), 0, 0, 0, 0, dpb, slice, &crop);
     const D3D11_VIEWPORT viewport{0, 0, static_cast<float>(width_), static_cast<float>(height_), 0, 1};
@@ -98,7 +119,8 @@ class D3D11TrueColor {
     ctx->PSSetShader(ps_.Get(), nullptr, 0);
     ctx->PSSetShaderResources(0, 1, srv_.GetAddressOf());
     ctx->PSSetConstantBuffers(0, 1, ranges_[full_range ? 0 : 1].GetAddressOf());
-    ctx->OMSetRenderTargets(1, &target, nullptr);
+    ID3D11RenderTargetView* targets[] = {target, pq};
+    ctx->OMSetRenderTargets(pq ? 2 : 1, targets, nullptr);
     ctx->Draw(3, 0);
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
     ID3D11ShaderResourceView* empty = nullptr;

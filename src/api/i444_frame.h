@@ -40,6 +40,7 @@ inline bool ValidI444(const MiniRtcNativeVideoFrame& frame) {
     return false;
   const auto& p = frame.payload.cpu_i444;
   if (p.bit_depth != 8 && p.bit_depth != 10) return false;
+  if ((p.hdr10 || p.msb_aligned) && p.bit_depth != 10) return false;
   for (int i = 0; i < 3; ++i)
     if (!p.planes[i] || p.strides[i] < frame.width * (p.bit_depth == 10 ? 2u : 1u))
       return false;
@@ -386,7 +387,7 @@ class I444FramePool {
   class Buffer {
    public:
     uint8_t* Plane(int index) {
-      return pixels_.get() + static_cast<size_t>(index) * frame_.width * frame_.height;
+      return pixels_.get() + static_cast<size_t>(index) * frame_.payload.cpu_i444.strides[0] * frame_.height;
     }
     const MiniRtcNativeVideoFrame* Descriptor() const { return &frame_; }
 
@@ -408,22 +409,28 @@ class I444FramePool {
     for (auto* buffer : slots_) if (buffer) Buffer::Release(buffer);
   }
 
-  Buffer* Acquire(int width, int height) {
+  Buffer* Acquire(int width, int height, bool hdr10 = false) {
     if (width <= 0 || height <= 0 || width > 16384 || height > 16384 ||
         ((width | height) & 1)) return nullptr;
     for (auto*& slot : slots_) {
       if (!slot) slot = new Buffer;
       if (slot->refs_.load(std::memory_order_acquire) != 1) continue;
       auto& f = slot->frame_;
-      if (f.width != static_cast<uint32_t>(width) || f.height != static_cast<uint32_t>(height)) {
-        slot->pixels_.reset(new uint8_t[static_cast<size_t>(width) * height * 3]);
+      if (f.width != static_cast<uint32_t>(width) || f.height != static_cast<uint32_t>(height) ||
+          f.payload.cpu_i444.hdr10 != hdr10) {
+        const auto stride = static_cast<uint16_t>(width * (hdr10 ? 2 : 1));
+        slot->pixels_.reset(new uint8_t[static_cast<size_t>(stride) * height * 3]);
         f.struct_size = sizeof(f);
         f.type = MiniRtcNativeVideoFrameCpuI444;
         f.width = static_cast<uint32_t>(width);
         f.height = static_cast<uint32_t>(height);
-        const auto stride = static_cast<uint16_t>(width);
-        f.payload.cpu_i444 = {{slot->Plane(0), slot->Plane(1), slot->Plane(2)},
-                              {stride, stride, stride}, 8, 0};
+        auto& p = f.payload.cpu_i444;
+        p.bit_depth = hdr10 ? 10 : 8;
+        p.hdr10 = p.msb_aligned = hdr10;
+        for (int i = 0; i < 3; ++i) {
+          p.strides[i] = stride;
+          p.planes[i] = slot->Plane(i);
+        }
         f.owner = slot;
         f.retain = [](void* p) { static_cast<Buffer*>(p)->refs_.fetch_add(1, std::memory_order_relaxed); };
         f.release = &Buffer::Release;
@@ -434,6 +441,28 @@ class I444FramePool {
       return slot;
     }
     return nullptr;
+  }
+
+  // R10G10B10A2 with Y, Cb and Cr written directly by the capture shader.
+  const MiniRtcNativeVideoFrame* UnpackPq(const uint8_t* data, int pitch, int width, int height) {
+    if (!data || width <= 0 || width > 16384 || pitch < width * 4) return nullptr;
+    auto* buffer = Acquire(width, height, true);
+    if (!buffer) return nullptr;
+    i444_detail::ForRows(width, height, [&](int first, int end) {
+      for (int row = first; row < end; ++row) {
+        const auto* src = reinterpret_cast<const uint32_t*>(data + size_t(row) * pitch);
+        auto* y = reinterpret_cast<uint16_t*>(buffer->Plane(0)) + row * width;
+        auto* u = reinterpret_cast<uint16_t*>(buffer->Plane(1)) + row * width;
+        auto* v = reinterpret_cast<uint16_t*>(buffer->Plane(2)) + row * width;
+        for (int x = 0; x < width; ++x) {
+          const uint32_t word = src[x];
+          y[x] = static_cast<uint16_t>(word << 6);
+          u[x] = static_cast<uint16_t>((word >> 4) & 0xffc0);
+          v[x] = static_cast<uint16_t>((word >> 14) & 0xffc0);
+        }
+      }
+    });
+    return buffer->Descriptor();
   }
 
   const MiniRtcNativeVideoFrame* Convert(const uint8_t* bgra, int pitch, int width,

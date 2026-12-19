@@ -593,8 +593,11 @@ bool NativeD3D11HevcDecoder::ParseSps(const uint8_t* nal, size_t len, Sps& out,
         s.color.full_range = (full_range != 0);
       }
       if (colour_desc) {
-        br.SkipBits(16);  // colour_primaries + transfer_characteristics
+        const uint32_t primaries = br.ReadBits(8);
+        const uint32_t transfer = br.ReadBits(8);
         const uint32_t matrix_coeffs = br.ReadBits(8);
+        s.color.hdr10 = br.ok && chroma == 3 && s.bit_depth_luma_minus8 == 2 &&
+                        primaries == 9 && transfer == 16 && matrix_coeffs == 9;
         if (br.ok && matrix_coeffs != 2) {
           s.color.bt709 = (matrix_coeffs == 1);
         }

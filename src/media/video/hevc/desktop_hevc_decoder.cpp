@@ -41,6 +41,8 @@ class Picture {
     auto& p = native.payload.cpu_i444;
     p.bit_depth = frame->format == AV_PIX_FMT_YUV444P10LE ? 10 : 8;
     p.video_range = frame->color_range == AVCOL_RANGE_MPEG ? 1 : 0;
+    p.hdr10 = p.bit_depth == 10 && frame->color_primaries == AVCOL_PRI_BT2020 &&
+              frame->color_trc == AVCOL_TRC_SMPTE2084 && frame->colorspace == AVCOL_SPC_BT2020_NCL;
     for (int i = 0; i < 3; ++i) {
       if (frame->linesize[i] <= 0 || frame->linesize[i] > UINT16_MAX) return false;
       p.planes[i] = frame->data[i];
@@ -252,6 +254,9 @@ class DesktopHevcDecoder final : public MediaCodec {
     if (FAILED(hr)) return hr;
     f.pts = input.CapturedTimestamp();
     f.color_range = surface.color.full_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+    f.color_primaries = surface.color.hdr10 ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
+    f.color_trc = surface.color.hdr10 ? AVCOL_TRC_SMPTE2084 : AVCOL_TRC_BT709;
+    f.colorspace = surface.color.hdr10 ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
     return Deliver(input, callback) ? S_OK : E_FAIL;
   }
 #endif
