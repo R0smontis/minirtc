@@ -282,6 +282,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       }
 
       video_444_enabled.store(false, std::memory_order_relaxed);
+      hevc_420_enabled.store(false, std::memory_order_relaxed);
       ice_transport_ = std::make_shared<IceTransport>(
           clock_, true, transmission_id, info_.user_id, remote_user_id, ws_,
           on_ice_status_change_, callbacks_.user_data);
@@ -362,6 +363,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       }
 
       video_444_enabled.store(false, std::memory_order_relaxed);
+      hevc_420_enabled.store(false, std::memory_order_relaxed);
       ice_transport_ = std::make_shared<IceTransport>(
           clock_, false, transmission_id, info_.user_id, remote_user_id, ws_,
           on_ice_status_change_, callbacks_.user_data);
@@ -418,6 +420,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
 
       std::string remote_sdp = msg.remote_sdp;
       int ret = ice_transport_->SetRemoteSdp(remote_sdp, video_444_enabled);
+      hevc_420_enabled.store(ret == 0 && ice_transport_->NegotiatedHevc() && !video_444_enabled);
       if (0 != ret) {
         LOG_ERROR("Set remote sdp failed");
         on_ice_status_change_("failed", remote_user_id);
@@ -438,6 +441,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
 
       if (ice_transport_) {
         int ret = ice_transport_->SetRemoteSdp(remote_sdp, video_444_enabled);
+        hevc_420_enabled.store(ret == 0 && ice_transport_->NegotiatedHevc() && !video_444_enabled);
         if (0 != ret) {
           LOG_ERROR("Set remote sdp failed");
           on_ice_status_change_("failed", remote_user_id);

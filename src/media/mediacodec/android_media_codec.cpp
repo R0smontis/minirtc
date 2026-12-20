@@ -132,6 +132,7 @@ struct AndroidCodecState {
   AMediaCodec* codec = nullptr;
   bool started = false, failed = false;
   bool encoder = false, surface_output = false;
+  bool main10 = false, pq_output = false;
   VideoCodecType type = VideoCodecType::H264;
   std::string name;
   std::unique_ptr<AndroidSurface> placeholder;
@@ -175,6 +176,7 @@ struct SurfaceBuffer {
       auto* b = static_cast<SurfaceBuffer*>(p);
       if (--b->refs == 0) delete b;
     };
+    descriptor.payload.android_media_codec.hdr10 = state->main10 && state->pq_output;
     descriptor.payload.android_media_codec.render = [](void* p, void* window) {
       return static_cast<SurfaceBuffer*>(p)->Render(
           static_cast<ANativeWindow*>(window));
@@ -244,6 +246,7 @@ void ReadOutputFormat(AndroidCodecState& s) {
   s.slice_height = Field(f.get(), "slice-height", s.height);
   if (s.slice_height == 0) s.slice_height = s.height;
   s.color = Field(f.get(), "color-format", s.color);
+  s.pq_output = Field(f.get(), "color-standard", 0) == 6 && Field(f.get(), "color-transfer", 0) == 6;
   s.crop_left = Field(f.get(), "crop-left", 0);
   s.crop_top = Field(f.get(), "crop-top", 0);
   s.crop_right = Field(f.get(), "crop-right", s.crop_right);
@@ -492,6 +495,7 @@ bool AndroidMediaCodec::ConfigureCandidate(const AndroidCodecInfo& info, int w, 
   auto s = std::make_shared<AndroidCodecState>();
   s->encoder = encoder_;
   s->surface_output = !encoder_ && native_output_;
+  s->main10 = hevc_main10_;
   s->type = type_;
   s->name = info.name;
   s->width = w;
@@ -534,6 +538,7 @@ bool AndroidMediaCodec::ConfigureCandidate(const AndroidCodecInfo& info, int w, 
     AMediaFormat_setInt32(f.get(), "slice-height", h);
   } else {
     AMediaFormat_setInt32(f.get(), "max-input-size", 8 * 1024 * 1024);
+    if (s->main10) AMediaFormat_setInt32(f.get(), "profile", 2);  // HEVCProfileMain10
     if (info.low_latency) AMediaFormat_setInt32(f.get(), "low-latency", 1);
     if (s->surface_output) {
       s->placeholder = std::make_unique<AndroidSurface>();
@@ -712,6 +717,8 @@ AndroidMediaCodec::Result AndroidMediaCodec::Decode(
               h = parsed->height;
               hevc_width_ = w;
               hevc_height_ = h;
+              hevc_main10_ = parsed->chroma_format_idc == 1 && parsed->bit_depth_luma_minus8 == 2 &&
+                             parsed->bit_depth_chroma_minus8 == 2;
             }
           }
           return true;
@@ -727,7 +734,7 @@ AndroidMediaCodec::Result AndroidMediaCodec::Decode(
     }
   }
   if (!IsValidSize(w, h)) return Result::NeedKeyFrame;
-  const bool reconfigure = !state_ || width_ != w || height_ != h;
+  const bool reconfigure = !state_ || width_ != w || height_ != h || state_->main10 != hevc_main10_;
   if (reconfigure && type_ == VideoCodecType::H265 && !hevc_random_access)
     return Result::NeedKeyFrame;
   if (reconfigure && !Configure(w, h)) {

@@ -111,6 +111,7 @@ class ConnectionInterface {
   std::atomic<bool> host_admitted{false};
   // Capture can read this snapshot while the ICE worker replaces a transport.
   std::atomic<bool> video_444_enabled{false};
+  std::atomic<bool> hevc_420_enabled{false};
 
   virtual int Init() = 0;
 

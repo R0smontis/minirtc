@@ -149,6 +149,7 @@ class IceTransport {
   int SendLocalStreamSdp();
 
   int SetRemoteSdp(const std::string& remote_sdp, std::atomic<bool>& video_444_enabled);
+  bool NegotiatedHevc() const { return negotiated_video_pt_ == rtp::H265; }
 
   int AddRemoteCandidate(const std::string& candidate_sdp,
                          const std::string& candidate_ufrag = "");

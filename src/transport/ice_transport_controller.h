@@ -493,6 +493,7 @@ class IceTransportController
     int64_t video_stage_prev_arrival_ms = 0;
 #ifdef _WIN32
     int64_t next_capture_sample_ms = 0;
+    int64_t next_capture_summary_ms = 0;
 #endif
     int64_t frame_admission_window_started_ms = 0;
     uint64_t frame_admission_window_capture_start = 0;
@@ -704,6 +705,7 @@ class IceTransportController
     std::shared_ptr<MediaCodec> codec;
 #if defined(MINIRTC_DESKTOP_HEVC)
     I444FramePool scaled_i444;
+    bool hdr_main10 = false;
 #endif
 
     bool reliable;

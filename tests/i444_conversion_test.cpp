@@ -130,6 +130,18 @@ int main() {
         reinterpret_cast<const uint16_t*>(codes.planes[0])[2] != (1023 << 6) ||
         reinterpret_cast<const uint16_t*>(codes.planes[1])[2] != (66 << 6) ||
         reinterpret_cast<const uint16_t*>(codes.planes[2])[2] != (955 << 6)) return 1;
+    uint16_t limited[8] = {0, 0, 7, 0, 0, 7, 0, 0};
+    minirtc::WriteMain10(*pq, reinterpret_cast<uint8_t*>(limited), 6,
+                         reinterpret_cast<uint8_t*>(limited + 6), nullptr, 4);
+    Check(limited[0] == 64 * 64 && limited[3] == 940 * 64 && limited[2] == 7 && limited[5] == 7,
+          "P010 black, white and stride padding");
+    Check(limited[6] == 191 * 64 && limited[7] == 273 * 64, "P010 box filter before rounding");
+    const uint32_t grey[4] = {512u << 10 | 512u << 20, 512u << 10 | 512u << 20,
+                              512u << 10 | 512u << 20, 512u << 10 | 512u << 20};
+    pq = pq_pool.UnpackPq(reinterpret_cast<const uint8_t*>(grey), 8, 2, 2);
+    minirtc::WriteMain10(*pq, reinterpret_cast<uint8_t*>(limited), 6,
+                         reinterpret_cast<uint8_t*>(limited + 6), reinterpret_cast<uint8_t*>(limited + 7), 2);
+    Check(limited[6] == 512 * 64 && limited[7] == 512 * 64, "Main10 neutral chroma");
     const auto* sdr = pq_pool.Acquire(2, 2)->Descriptor();
     if (sdr->payload.cpu_i444.hdr10 || minirtc::I444Size(*sdr) != 12) return 1;
   }

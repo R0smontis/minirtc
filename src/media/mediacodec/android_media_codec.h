@@ -65,6 +65,7 @@ class AndroidMediaCodec final {
   H264BitstreamParser parser_;
   std::array<std::vector<uint8_t>, 3> hevc_parameter_sets_;
   int hevc_width_ = 0, hevc_height_ = 0;
+  bool hevc_main10_ = false;
   int width_ = 0, height_ = 0;
   int64_t next_pts_ = 0;
   uint64_t input_sequence_ = 0;

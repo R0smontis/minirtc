@@ -1131,8 +1131,10 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
 #ifdef _WIN32
   if (now_ms >= context->next_capture_sample_ms) {
     context->next_capture_sample_ms = now_ms + 2000;
-    if (HANDLE sample = OpenEventW(SYNCHRONIZE, FALSE, L"Local\\FarlinkCaptureMetrics")) {
-      CloseHandle(sample);
+    HANDLE sample = OpenEventW(SYNCHRONIZE, FALSE, L"Local\\FarlinkCaptureMetrics");
+    if (sample) CloseHandle(sample);
+    if (sample || now_ms >= context->next_capture_summary_ms) {
+      context->next_capture_summary_ms = now_ms + 10000;
       LOG_INFO("Capture stages: target_fps={} width={} height={} {}",
                media_config_.max_frame_rate, context->source_width,
                context->source_height, FormatVideoSendStageFields(*context));
@@ -1596,6 +1598,23 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         return;
       }
 
+#if defined(MINIRTC_DESKTOP_HEVC)
+      // Only a negotiated 4:2:0 HEVC peer can switch to Main10. Keep the
+      // normal low-latency SDR encoder for all other 4:2:0 input.
+      const auto* native = frame.NativeFrame();
+      const bool main10 = native && native->type == MiniRtcNativeVideoFrameCpuI444 &&
+          native->payload.cpu_i444.hdr10 && self->video_codec_type_ == VideoCodecType::H265 &&
+          self->media_config_.video_chroma_format == MiniRtcVideoChromaFormat::Yuv420;
+      if (main10 != context->hdr_main10) {
+        std::shared_ptr<MediaCodec> retired;
+        std::unique_lock lock(self->stream_senders_mutex_);
+        retired = std::move(context->codec);
+        context->hdr_main10 = main10;
+        context->next_codec_attempt_ms = 0;
+        context->encoder_input_cadence.Reset();
+        force_i_frame = true;
+      }
+#endif
       if (!context->codec && !self->CreateVideoCodec(context, target_width, target_height)) {
         context->video_stage_drop_codec_create_total.fetch_add(1, std::memory_order_relaxed);
         if (force_i_frame) self->FullIntraRequest(channel_name);
@@ -4465,6 +4484,9 @@ int IceTransportController::UpdateVideoSettings(
     for (auto& [name, context] : self->stream_senders_) {
       if (!context || context->type != StreamType::kVideo) continue;
       auto config = current_config;
+#if defined(MINIRTC_DESKTOP_HEVC)
+      config.hdr_main10 = context->hdr_main10;
+#endif
       config.max_frame_rate = frame_rate;
       config.video_degradation_preference = preference;
       config.init_bitrate = context->applied_target_bitrate.value_or(
@@ -4743,6 +4765,9 @@ std::shared_ptr<MediaCodec> IceTransportController::CreateVideoCodec(
     {
       std::shared_lock lock(stream_senders_mutex_);
       config = media_config_;
+#if defined(MINIRTC_DESKTOP_HEVC)
+      config.hdr_main10 = context->hdr_main10;
+#endif
       config.max_bitrate = EffectiveEncoderBitrateCap(
           video_bitrate_limit_bps_.load(std::memory_order_relaxed));
       if (context->desired_target_bitrate.value_or(0) > 0) {

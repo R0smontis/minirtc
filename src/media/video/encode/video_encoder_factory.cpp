@@ -134,7 +134,8 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
     bool hardware_acceleration, VideoCodecType codec_type) {
 #if defined(MINIRTC_DESKTOP_HEVC)
   if (codec_type == VideoCodecType::H265 &&
-      (!hardware_acceleration || config.video_chroma_format == MiniRtcVideoChromaFormat::Yuv444)) {
+      (!hardware_acceleration || config.hdr_main10 ||
+       config.video_chroma_format == MiniRtcVideoChromaFormat::Yuv444)) {
     return TryInitEncoder(CreateDesktopHevcEncoder(clock, hardware_acceleration), config);
   }
 #endif

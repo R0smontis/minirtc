@@ -358,6 +358,34 @@ inline void WriteNv12(int width, int height, uint8_t* dst, Source sample,
   });
 }
 
+// Full-range, MSB-aligned BT.2020 PQ -> limited-range HEVC Main10.
+// Average chroma before quantizing, preserving neutral 512. A null V plane
+// selects interleaved P010 (NVENC); x265 takes independent I010 planes.
+inline void WriteMain10(const MiniRtcNativeVideoFrame& frame, uint8_t* y, int ys,
+                        uint8_t* u, uint8_t* v, int cs) {
+  const auto& p = frame.payload.cpu_i444;
+  const int width = static_cast<int>(frame.width);
+  i444_detail::ForRows(width, frame.height, [&](int first, int end) {
+    for (int row = first; row < end; row += 2) {
+      for (int r = row; r < row + 2; ++r) {
+        const auto* src = reinterpret_cast<const uint16_t*>(p.planes[0] + r * p.strides[0]);
+        auto* dst = reinterpret_cast<uint16_t*>(y + r * ys);
+        for (int x = 0; x < width; ++x)
+          dst[x] = static_cast<uint16_t>((64 + ((src[x] >> 6) * 876 + 511) / 1023) << 6);
+      }
+      for (int k = 1; k <= 2; ++k) {
+        const auto* a = reinterpret_cast<const uint16_t*>(p.planes[k] + row * p.strides[k]);
+        const auto* b = reinterpret_cast<const uint16_t*>(p.planes[k] + (row + 1) * p.strides[k]);
+        auto* out = reinterpret_cast<uint16_t*>((k == 2 && v ? v : u) + (row / 2) * cs);
+        for (int x = 0; x < width; x += 2) {
+          const unsigned sum = (a[x] >> 6) + (a[x + 1] >> 6) + (b[x] >> 6) + (b[x + 1] >> 6);
+          out[v ? x / 2 : x + k - 1] = static_cast<uint16_t>((64 + (sum * 224 + 511) / 1023) << 6);
+        }
+      }
+    }
+  });
+}
+
 inline bool I444ToNv12(const MiniRtcNativeVideoFrame& frame, uint8_t* dst, size_t size) {
   const auto& p = frame.payload.cpu_i444;
   if (!ValidI444(frame) || p.bit_depth != 8 || p.video_range || !dst ||

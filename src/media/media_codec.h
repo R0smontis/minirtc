@@ -160,6 +160,8 @@ class MediaCodecConfig {
   // runtime and report the effective value — profile acceptance alone is
   // meaningless because VideoToolbox silently falls back to 4:2:0.
   MiniRtcVideoChromaFormat video_chroma_format = MiniRtcVideoChromaFormat::Yuv420;
+  // Encode a PQ source as Main10 instead of the negotiated SDR 4:2:0 codec.
+  bool hdr_main10 = false;
   int init_width;
   int init_height;
   int init_bitrate;

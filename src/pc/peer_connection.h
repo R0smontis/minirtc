@@ -119,6 +119,7 @@ class PeerConnection {
                       const std::string& remote_user_id);
   uint64_t ConnectedPeerInstance(const std::string& remote_user_id);
   bool IsVideo444Enabled(const std::string& remote_user_id);
+  bool IsHevc420Enabled(const std::string& remote_user_id);
   int DisconnectPeerInstance(const std::string& remote_user_id, uint64_t instance);
   int RequireHostAdmission(bool enabled);
   int AdmitPeerInstance(const std::string& remote_user_id, uint64_t instance);

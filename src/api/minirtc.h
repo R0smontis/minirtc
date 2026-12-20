@@ -260,6 +260,8 @@ typedef struct {
 /// copy_to_nv12 is null for this type; it cannot be used as encoder input.
 typedef struct {
   int (*render)(void* owner, void* native_window);
+  /// Ten-bit HEVC with BT.2020 and ST 2084 confirmed by MediaCodec output.
+  uint8_t hdr10;
 } MiniRtcAndroidMediaCodecFrame;
 
 /// Access only the member named by MiniRtcNativeVideoFrame::type.
@@ -925,6 +927,8 @@ MINIRTC_API int MiniRtcDisconnectPeerConnection(
 MINIRTC_API uint64_t MiniRtcGetConnectedPeerInstance(MiniRtcPeerPtr* peer, const char* remote_user_id);
 /** True only for a connected peer that negotiated HEVC 4:4:4 in SDP. */
 MINIRTC_API bool MiniRtcIsVideo444Enabled(MiniRtcPeerPtr* peer, const char* remote_user_id);
+/// True only for a connected peer negotiating HEVC without the RExt 444 extension.
+MINIRTC_API bool MiniRtcIsHevc420Enabled(MiniRtcPeerPtr* peer, const char* remote_user_id);
 /** Retire only that transport. A replaced instance returns -1 without affecting its successor. */
 MINIRTC_API int MiniRtcDisconnectPeerInstance(MiniRtcPeerPtr* peer, const char* remote_user_id, uint64_t instance);
 MINIRTC_API int MiniRtcRequirePeerAdmission(MiniRtcPeerPtr* peer, bool enabled);
