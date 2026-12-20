@@ -417,7 +417,7 @@ class I444FramePool {
       if (slot->refs_.load(std::memory_order_acquire) != 1) continue;
       auto& f = slot->frame_;
       if (f.width != static_cast<uint32_t>(width) || f.height != static_cast<uint32_t>(height) ||
-          f.payload.cpu_i444.hdr10 != hdr10) {
+          (f.payload.cpu_i444.hdr10 != 0) != hdr10) {
         const auto stride = static_cast<uint16_t>(width * (hdr10 ? 2 : 1));
         slot->pixels_.reset(new uint8_t[static_cast<size_t>(stride) * height * 3]);
         f.struct_size = sizeof(f);
