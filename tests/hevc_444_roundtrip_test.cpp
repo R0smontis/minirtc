@@ -13,6 +13,9 @@
 #endif
 #if defined(__APPLE__)
 #include "video_toolbox/video_toolbox_decoder.h"
+#include "video_toolbox/video_toolbox_encoder.h"
+#include "mac_i444_frame.h"
+#include <future>
 #include <CoreVideo/CoreVideo.h>
 #endif
 
@@ -182,6 +185,83 @@ void TestChromaSwitch() {
 }
 
 #if defined(__APPLE__)
+void TestApplePqSwitch(bool full_chroma) {
+  auto clock = std::make_shared<SystemClock>();
+  auto settings = Configuration();
+  if (!full_chroma) settings.video_chroma_format = MiniRtcVideoChromaFormat::Yuv420;
+  std::unique_ptr<MediaCodec> encoder;
+  if (full_chroma) encoder = CreateDesktopHevcEncoder(clock, true);
+  else encoder = std::make_unique<VideoToolboxEncoder>(clock, VideoCodecType::H265);
+  Check(encoder->Init(settings) == 0, "create HEVC encoder for live PQ switch");
+  I444FramePool conversions;
+  auto decoder = CreateDesktopHevcDecoder(clock, nullptr, false);
+  Check(decoder->Init() == 0, "create PQ verification decoder");
+  for (int i = 0; i < 3; ++i) {
+    const bool pq = i == 1;
+    CVPixelBufferRef pb = nullptr;
+    Check(CVPixelBufferCreate(nullptr, kWidth, kHeight, kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
+                              nullptr, &pb) == kCVReturnSuccess, "allocate native xf44 ramp");
+    CVPixelBufferLockBaseAddress(pb, 0);
+    for (size_t plane = 0; plane < 2; ++plane) {
+      auto* data = static_cast<uint16_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, plane));
+      std::fill_n(data, CVPixelBufferGetBytesPerRowOfPlane(pb, plane) * kHeight / 2,
+                  static_cast<uint16_t>((plane ? 512 : 591) << 6));
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, pq ?
+        kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ : kCVImageBufferTransferFunction_ITU_R_709_2,
+        kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, pq ?
+        kCVImageBufferColorPrimaries_ITU_R_2020 : kCVImageBufferColorPrimaries_ITU_R_709_2,
+        kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, pq ?
+        kCVImageBufferYCbCrMatrix_ITU_R_2020 : kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+        kCVAttachmentMode_ShouldPropagate);
+    MiniRtcNativeVideoFrame desc{};
+    desc.struct_size = sizeof(desc);
+    Check(Mac444IsPq(pb) == pq, "10-bit SDR is not PQ");
+    auto* planes = conversions.Acquire(kWidth, kHeight, pq);
+    Check(planes && Mac444ToPlanar(pb, *planes), "deinterleave Apple fallback");
+    if (pq) {
+      Check(reinterpret_cast<const uint16_t*>(planes->Plane(0))[kWidth * kHeight - 1] == (591 << 6) &&
+            reinterpret_cast<const uint16_t*>(planes->Plane(2))[kWidth - 1] == (512 << 6),
+            "software scaling must not truncate 10-bit samples");
+    } else {
+      Check(planes->Plane(0)[kWidth * kHeight - 1] == (591 >> 2), "restore SDR byte stride");
+    }
+    desc.width = kWidth; desc.height = kHeight;
+    desc.type = MiniRtcNativeVideoFrameCVPixelBuffer;
+    desc.payload.cv_pixel_buffer = desc.owner = pb;
+    desc.retain = [](void* p) { CVPixelBufferRetain(static_cast<CVPixelBufferRef>(p)); };
+    desc.release = [](void* p) { CVPixelBufferRelease(static_cast<CVPixelBufferRef>(p)); };
+    desc.copy_to_nv12 = [](void*, uint8_t*, size_t) -> int {
+      Check(false, "10-bit Apple input must stay native during a transfer change");
+      return -1;
+    };
+    RawFrame input(desc);
+    CVPixelBufferRelease(pb);
+    input.SetCapturedTimestamp(100000 + 33333 * i);
+    auto output = std::make_shared<std::promise<EncodedFrame>>();
+    auto result = output->get_future();
+    Check(encoder->Encode(input, [output](const EncodedFrame& frame) {
+      output->set_value(frame); return 0;
+    }) == 0 && result.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+          "same-resolution transfer change must produce a fresh frame");
+    const auto idr = result.get();
+    auto sps = HevcAccessUnitChroma(idr.Buffer(), idr.Size());
+    Check(idr.FrameType() == kVideoFrameKey && sps && sps->chroma_format_idc == (full_chroma ? 3 : 1) &&
+          (!pq || (sps->bit_depth_luma_minus8 == 2 && sps->bit_depth_chroma_minus8 == 2)),
+          "Mac PQ profile or depth not preserved");
+    if (full_chroma) {
+      bool seen = false;
+      Check(decoder->Decode(Receive(idr), [&](const DecodedFrame* frame) {
+        const auto* image = frame->NativeFrame();
+        seen = image && ValidI444(*image) && !!image->payload.cpu_i444.hdr10 == pq;
+      }) == 0 && seen, "PQ VUI must track the live switch in both directions");
+    }
+  }
+}
+
 void TestAppleCapture(bool hardware) {
   auto clock = std::make_shared<SystemClock>();
   auto encoder = CreateDesktopHevcEncoder(clock, hardware);
@@ -250,6 +330,8 @@ int main() {
 #if defined(__APPLE__)
   TestAppleCapture(false);
   TestAppleCapture(true);
+  TestApplePqSwitch(true);
+  TestApplePqSwitch(false);
 #endif
   std::puts("hevc_444_roundtrip_test passed");
 }

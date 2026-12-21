@@ -1,9 +1,20 @@
 #pragma once
 
 #include <CoreVideo/CoreVideo.h>
+#include <cstring>
 #include "i444_frame.h"
 
 namespace minirtc {
+
+inline bool Mac444IsPq(CVPixelBufferRef source) {
+  if (CVPixelBufferGetPixelFormatType(source) != kCVPixelFormatType_444YpCbCr10BiPlanarFullRange)
+    return false;
+  const auto transfer = CVBufferCopyAttachment(source, kCVImageBufferTransferFunctionKey, nullptr);
+  if (!transfer) return false;
+  const bool pq = CFEqual(transfer, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ);
+  CFRelease(transfer);
+  return pq;
+}
 
 // ScreenCaptureKit stores xf44 as MSB-aligned 16-bit Y and interleaved UV.
 // Deinterleave at full resolution for x265 and for CPU-side scaling when
@@ -15,6 +26,8 @@ inline bool Mac444ToPlanar(CVPixelBufferRef source, I444FramePool::Buffer& buffe
   const bool limited = format == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange ||
                        format == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange;
   const auto w = buffer.Descriptor()->width, h = buffer.Descriptor()->height;
+  const bool pq = buffer.Descriptor()->payload.cpu_i444.hdr10 != 0;
+  if (pq && (!ten || limited)) return false;
   if ((!ten && !limited && format != kCVPixelFormatType_444YpCbCr8BiPlanarFullRange) ||
       CVPixelBufferGetPlaneCount(source) != 2 || CVPixelBufferGetWidth(source) != w ||
       CVPixelBufferGetHeight(source) != h ||
@@ -36,6 +49,18 @@ inline bool Mac444ToPlanar(CVPixelBufferRef source, I444FramePool::Buffer& buffe
                      : static_cast<uint8_t>(sample);
     };
     for (uint32_t row = 0; row < h; ++row) {
+      if (pq) {
+        const size_t offset = size_t(row) * w;
+        std::memcpy(luma + 2 * offset, y + row * ys, 2 * w);
+        const auto* samples = reinterpret_cast<const uint16_t*>(uv + row * cs);
+        auto* u = reinterpret_cast<uint16_t*>(cb) + offset;
+        auto* v = reinterpret_cast<uint16_t*>(cr) + offset;
+        for (uint32_t x = 0; x < w; ++x) {
+          u[x] = samples[2 * x];
+          v[x] = samples[2 * x + 1];
+        }
+        continue;
+      }
       const auto* y_row = y + row * ys + bytes - 1;
       const auto* uv_row = uv + row * cs + bytes - 1;
       for (uint32_t x = 0; x < w; ++x) {

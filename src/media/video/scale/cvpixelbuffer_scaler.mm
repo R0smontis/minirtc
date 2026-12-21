@@ -171,6 +171,16 @@ class CVPixelBufferScalerImpl : public CVPixelBufferScaler {
       return false;
     }
 
+    // Reused pool surfaces must not carry the previous stream's color tags.
+    for (auto key : {kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunctionKey,
+                     kCVImageBufferYCbCrMatrixKey}) {
+      if (auto value = CVBufferCopyAttachment(source, key, nullptr)) {
+        CVBufferSetAttachment(destination, key, value, kCVAttachmentMode_ShouldPropagate);
+        CFRelease(value);
+      } else {
+        CVBufferRemoveAttachment(destination, key);
+      }
+    }
     MiniRtcNativeVideoFrame scaled{};
     scaled.struct_size = sizeof(scaled);
     scaled.type = MiniRtcNativeVideoFrameCVPixelBuffer;

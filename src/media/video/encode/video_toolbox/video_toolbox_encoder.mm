@@ -178,6 +178,7 @@ class VideoToolboxEncoder::Impl {
   // Reset to 0 in ResetEncodeResolution so every new session is tagged
   // before its first frame. Only ever touched on the encode queue.
   int applied_color_matrix_ = 0;
+  bool pq_input_ = false;
 
   // The capture thread requests a refresh. The encode queue owns the active
   // pulse: positive counts submissions left, zero restores before the next
@@ -418,7 +419,7 @@ int VideoToolboxEncoder::Impl::TryCompressionSession(
                        kCFBooleanFalse);
   CFStringRef profile = kVTProfileLevel_H264_High_AutoLevel;
   if (hevc_) {
-    profile = kVTProfileLevel_HEVC_Main_AutoLevel;
+    profile = pq_input_ ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel;
     VTSessionSetProperty(new_session, kVTCompressionPropertyKey_AllowOpenGOP, kCFBooleanFalse);
   }
   const bool want_444 =
@@ -737,11 +738,12 @@ void VideoToolboxEncoder::Impl::ApplyInputColorPropertiesLocked(
     }
     CFRelease(attachment);
   }
+  if (pq_input_) matrix = 2020;
   if (matrix == applied_color_matrix_) return;
-  CFStringRef primaries = matrix == 709
+  CFStringRef primaries = pq_input_ ? kCVImageBufferColorPrimaries_ITU_R_2020 : matrix == 709
                               ? kCVImageBufferColorPrimaries_ITU_R_709_2
                               : kCVImageBufferColorPrimaries_SMPTE_C;
-  CFStringRef matrix_value = matrix == 709
+  CFStringRef matrix_value = pq_input_ ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : matrix == 709
                                  ? kCVImageBufferYCbCrMatrix_ITU_R_709_2
                                  : kCVImageBufferYCbCrMatrix_ITU_R_601_4;
   // BT.709 and sRGB share the ITU_R_709_2 transfer function; Apple's 601
@@ -751,7 +753,7 @@ void VideoToolboxEncoder::Impl::ApplyInputColorPropertiesLocked(
       session, kVTCompressionPropertyKey_ColorPrimaries, primaries);
   const OSStatus s2 = VTSessionSetProperty(
       session, kVTCompressionPropertyKey_TransferFunction,
-      kCVImageBufferTransferFunction_ITU_R_709_2);
+      pq_input_ ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ : kCVImageBufferTransferFunction_ITU_R_709_2);
   const OSStatus s3 = VTSessionSetProperty(
       session, kVTCompressionPropertyKey_YCbCrMatrix, matrix_value);
   if (s1 != noErr || s2 != noErr || s3 != noErr) {
@@ -899,12 +901,25 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
     }
   }
 
+  bool pq = false;
+  if (hevc_ && pixel_buffer) {
+    const auto fmt = CVPixelBufferGetPixelFormatType(pixel_buffer);
+    if (fmt == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange ||
+        fmt == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange) {
+      if (const auto tf = CVBufferCopyAttachment(pixel_buffer, kCVImageBufferTransferFunctionKey, nullptr)) {
+        pq = CFEqual(tf, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ);
+        CFRelease(tf);
+      }
+    }
+  }
+  const bool changed_transfer = pq != pq_input_;
+  pq_input_ = pq;
   const bool recovering =
       !session_ || failed_generation_.load() == session_generation_.load();
   if (recovering && clock_->CurrentTimeMs() < next_recovery_attempt_ms_) {
     return -1;
   }
-  if (recovering || raw_width != width_ || raw_height != height_) {
+  if (recovering || changed_transfer || raw_width != width_ || raw_height != height_) {
     if (ResetEncodeResolution(raw_width, raw_height) != 0) {
       LOG_ERROR("Failed to reset VideoToolbox encoder resolution to {}x{}",
                 raw_width, raw_height);

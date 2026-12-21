@@ -15,8 +15,9 @@ inline bool ScaleI444(RawFrame& frame, int width, int height, I444FramePool& poo
 #if defined(__APPLE__) && !defined(MINIRTC_IOS)
   NativeVideoFrameRef converted;
   if (source && source->type == MiniRtcNativeVideoFrameCVPixelBuffer) {
-    auto* input = pool.Acquire(static_cast<int>(source->width), static_cast<int>(source->height));
-    if (!input || !Mac444ToPlanar(static_cast<CVPixelBufferRef>(source->payload.cv_pixel_buffer), *input))
+    auto pixel = static_cast<CVPixelBufferRef>(source->payload.cv_pixel_buffer);
+    auto* input = pool.Acquire(static_cast<int>(source->width), static_cast<int>(source->height), Mac444IsPq(pixel));
+    if (!input || !Mac444ToPlanar(pixel, *input))
       return false;
     converted = NativeVideoFrameRef(input->Descriptor());
     source = converted.Get();

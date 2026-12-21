@@ -43,6 +43,7 @@ void DataChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
       RtpPacketizer::Create(payload_type, rtp_data_sender_->GetSsrc());
 
   rtp_data_sender_->SetSendDataFunc(send_packet_func_);
+  if (!use_reliable_) rtp_data_sender_->SetHighPriority(true);
 
   rtp_data_sender_->Start();
 }

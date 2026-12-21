@@ -132,7 +132,7 @@ struct AndroidCodecState {
   AMediaCodec* codec = nullptr;
   bool started = false, failed = false;
   bool encoder = false, surface_output = false;
-  bool main10 = false, pq_output = false;
+  bool main10 = false, bt2020 = false, pq_output = false;
   VideoCodecType type = VideoCodecType::H264;
   std::string name;
   std::unique_ptr<AndroidSurface> placeholder;
@@ -176,7 +176,7 @@ struct SurfaceBuffer {
       auto* b = static_cast<SurfaceBuffer*>(p);
       if (--b->refs == 0) delete b;
     };
-    descriptor.payload.android_media_codec.hdr10 = state->main10 && state->pq_output;
+    descriptor.payload.android_media_codec.hdr10 = state->main10 && state->bt2020 && state->pq_output;
     descriptor.payload.android_media_codec.render = [](void* p, void* window) {
       return static_cast<SurfaceBuffer*>(p)->Render(
           static_cast<ANativeWindow*>(window));
@@ -246,7 +246,12 @@ void ReadOutputFormat(AndroidCodecState& s) {
   s.slice_height = Field(f.get(), "slice-height", s.height);
   if (s.slice_height == 0) s.slice_height = s.height;
   s.color = Field(f.get(), "color-format", s.color);
-  s.pq_output = Field(f.get(), "color-standard", 0) == 6 && Field(f.get(), "color-transfer", 0) == 6;
+  // Some format notifications only carry a crop change. Keep color
+  // metadata for this codec generation, never inherit it across a reset.
+  const int standard = Field(f.get(), "color-standard", -1);
+  const int transfer = Field(f.get(), "color-transfer", -1);
+  if (standard >= 0) s.bt2020 = standard == 6;
+  if (transfer >= 0) s.pq_output = transfer == 6;
   s.crop_left = Field(f.get(), "crop-left", 0);
   s.crop_top = Field(f.get(), "crop-top", 0);
   s.crop_right = Field(f.get(), "crop-right", s.crop_right);

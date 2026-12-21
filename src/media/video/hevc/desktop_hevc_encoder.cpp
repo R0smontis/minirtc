@@ -12,6 +12,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/opt.h>
+#include <libavutil/hwcontext.h>
 }
 
 #include "hevc_sps_chroma.h"
@@ -69,8 +70,16 @@ class DesktopHevcEncoder final : public MediaCodec {
     // supply NV12. Never upsample and mislabel it as true color. A format
     // transition restarts the encoder with a fresh SPS and IDR.
     const bool want_444 = planar && config_.video_chroma_format == MiniRtcVideoChromaFormat::Yuv444;
-    const bool pq = (want_444 || config_.hdr_main10) && source &&
-                    source->type == MiniRtcNativeVideoFrameCpuI444 && source->payload.cpu_i444.hdr10;
+    bool pq = (want_444 || config_.hdr_main10) && source &&
+              source->type == MiniRtcNativeVideoFrameCpuI444 && source->payload.cpu_i444.hdr10;
+#if defined(__APPLE__)
+    if (apple && want_444) {
+      pq = Mac444IsPq(static_cast<CVPixelBufferRef>(source->payload.cv_pixel_buffer));
+      // VideoToolbox performs its own same-size color transitions. Only
+      // the software fallback needs a new x265 profile on a transfer change.
+      if (backend_.load() == Backend::apple) hdr10_ = pq;
+    }
+#endif
     if (config_.hdr_main10 && !pq) return -1;
     if (width != config_.init_width || height != config_.init_height || want_444 != true_color_ ||
         pq != hdr10_ || backend_.load() == Backend::none) {
@@ -85,7 +94,7 @@ class DesktopHevcEncoder final : public MediaCodec {
       if (Fallback() != 0) return -1;
     }
     if (apple && want_444) {
-      auto* buf = converted_.Acquire(width, height);
+      auto* buf = converted_.Acquire(width, height, pq);
       if (!buf || !Mac444ToPlanar(static_cast<CVPixelBufferRef>(source->payload.cv_pixel_buffer),
                                   *buf)) return -1;
       source = buf->Descriptor();
@@ -110,6 +119,16 @@ class DesktopHevcEncoder final : public MediaCodec {
 #endif
     if (gpu_) {
       if (auto result = EncodeGpu(*source, frame.CapturedTimestamp(), callback)) return *result;
+      // A device may support NVENC but reject CUDA surface registration or
+      // transfer at first use. Keep the original hardware path available.
+      if (gpu_->hw_frames_ctx) {
+        Close();
+        force_idr_ = true;
+        if (OpenGpu("hevc_nvenc", false)) {
+          backend_.store(Backend::nvenc);
+          if (auto result = EncodeGpu(*source, frame.CapturedTimestamp(), callback)) return *result;
+        }
+      }
       if (Fallback() != 0) return -1;
     }
     if (!EncodeSoftware(frame, source)) return -1;
@@ -221,7 +240,7 @@ class DesktopHevcEncoder final : public MediaCodec {
     if (hardware_ && (true_color || hdr10) && !software) {
 #if defined(__APPLE__)
       auto encoder = std::make_shared<VideoToolboxEncoder>(clock_, VideoCodecType::H265);
-      if (!hdr10 && encoder->Init(config_) == 0) {
+      if (true_color && encoder->Init(config_) == 0) {
         std::atomic_store(&native_, std::shared_ptr<MediaCodec>(std::move(encoder)));
         backend_.store(Backend::apple);
         return 0;
@@ -240,7 +259,13 @@ class DesktopHevcEncoder final : public MediaCodec {
       constexpr std::pair<const char*, Backend> candidates[] = {
           {"hevc_nvenc", Backend::nvenc}, {"hevc_amf", Backend::amf}, {"hevc_qsv", Backend::qsv}};
       for (const auto& candidate : candidates) {
-        if (OpenGpu(candidate.first)) {
+        const bool cuda_upload = true_color && hdr10 && candidate.second == Backend::nvenc;
+        bool opened = cuda_upload && OpenGpu(candidate.first, true);
+        if (!opened) {
+          if (cuda_upload) Close();
+          opened = OpenGpu(candidate.first, false);
+        }
+        if (opened) {
           backend_.store(candidate.second);
           LOG_INFO("Using {} HEVC {}", candidate.first, true_color ? "RExt" : "Main10");
           return 0;
@@ -293,7 +318,7 @@ class DesktopHevcEncoder final : public MediaCodec {
     rc.vbvBufferSize = (std::max)(1, rc.bitrate / 2);
   }
 
-  bool OpenGpu(const char* name) {
+  bool OpenGpu(const char* name, bool cuda_upload) {
     const auto* codec = avcodec_find_encoder_by_name(name);
     if (!codec) return false;
     const void* formats = nullptr;
@@ -314,6 +339,20 @@ class DesktopHevcEncoder final : public MediaCodec {
     gpu_->time_base = {1, config_.max_frame_rate};
     gpu_->framerate = {config_.max_frame_rate, 1};
     gpu_->pix_fmt = format;
+    if (cuda_upload) {
+      AVBufferRef* device = nullptr;
+      if (av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_CUDA, nullptr, nullptr, 0) < 0) return false;
+      gpu_->hw_frames_ctx = av_hwframe_ctx_alloc(device);
+      av_buffer_unref(&device);
+      if (!gpu_->hw_frames_ctx) return false;
+      auto* pool = reinterpret_cast<AVHWFramesContext*>(gpu_->hw_frames_ctx->data);
+      pool->format = AV_PIX_FMT_CUDA;
+      pool->sw_format = format;
+      pool->width = gpu_->width;
+      pool->height = gpu_->height;
+      if (av_hwframe_ctx_init(gpu_->hw_frames_ctx) < 0) return false;
+      gpu_->pix_fmt = AV_PIX_FMT_CUDA;
+    }
     gpu_->profile = true_color_ ? AV_PROFILE_HEVC_REXT : AV_PROFILE_HEVC_MAIN_10;
     gpu_->color_range = true_color_ ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
     gpu_->color_primaries = hdr10_ ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
@@ -344,7 +383,8 @@ class DesktopHevcEncoder final : public MediaCodec {
         av_opt_set(options, "split_encode_mode", "auto", 0);
     }
     // Opening checks the actual driver and NV_ENC_CAPS_SUPPORT_YUV444_ENCODE.
-    return avcodec_open2(gpu_, codec, nullptr) == 0 && gpu_->pix_fmt == format;
+    return avcodec_open2(gpu_, codec, nullptr) == 0 &&
+           gpu_->pix_fmt == (cuda_upload ? AV_PIX_FMT_CUDA : format);
   }
 
   // With no B frames the queue normally contains just the current input. A
@@ -378,7 +418,20 @@ class DesktopHevcEncoder final : public MediaCodec {
     input_->width = gpu_->width;
     input_->height = gpu_->height;
     input_->format = gpu_->pix_fmt;
-    if (true_color_) {
+    if (gpu_->hw_frames_ctx) {
+      // Upload directly to a reusable registered surface instead of copying
+      // 48 MiB per 4K frame into NVENC's locked system-memory input buffer.
+      AVFrame cpu{};
+      cpu.format = reinterpret_cast<AVHWFramesContext*>(gpu_->hw_frames_ctx->data)->sw_format;
+      cpu.width = gpu_->width;
+      cpu.height = gpu_->height;
+      for (int i = 0; i < 3; ++i) {
+        cpu.data[i] = const_cast<uint8_t*>(source.payload.cpu_i444.planes[i]);
+        cpu.linesize[i] = source.payload.cpu_i444.strides[i];
+      }
+      if (av_hwframe_get_buffer(gpu_->hw_frames_ctx, input_, 0) < 0 ||
+          av_hwframe_transfer_data(input_, &cpu, 0) < 0) return std::nullopt;
+    } else if (true_color_) {
       if (!AttachPlanes(source)) return -1;
     } else {
       if (!input_->buf[0] && av_frame_get_buffer(input_, 32) < 0) return -1;
