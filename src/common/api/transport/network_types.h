@@ -23,6 +23,9 @@
 #include "api/units/timestamp.h"
 
 namespace minirtc {
+// A low propagation delay alone does not imply a LAN-sized uplink.
+enum class NetworkPath { kUnknown, kLan, kPublicDirect, kRelay };
+
 namespace webrtc {
 
 // Configuration
@@ -215,8 +218,7 @@ struct PacerConfig {
   TimeDelta time_window = TimeDelta::PlusInfinity();
   // Pacer should send at least pad_window data over time_window duration.
   DataSize pad_window = DataSize::Zero();
-  // True when congestion control detects a clean, low-RTT direct path
-  // (no relay, no packet loss, not overusing). Allows the pacer to emit full
+  // Only a clean, low-RTT LAN path qualifies. Allows the pacer to emit full
   // desktop video frames in a single uninterrupted burst without holdback.
   bool low_rtt_direct = false;
   DataRate data_rate() const { return data_window / time_window; }

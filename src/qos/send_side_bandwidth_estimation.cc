@@ -35,6 +35,7 @@ constexpr TimeDelta kBweIncreaseInterval = TimeDelta::Millis(1000);
 constexpr TimeDelta kBweDecreaseInterval = TimeDelta::Millis(300);
 constexpr TimeDelta kStartPhase = TimeDelta::Millis(2000);
 constexpr int kLimitNumPackets = 20;
+constexpr TimeDelta kDirectDeliveryWindow = TimeDelta::Millis(600);
 constexpr DataRate kDefaultMaxBitrate = DataRate::BitsPerSec(1000000000);
 constexpr TimeDelta kLowBitrateLogPeriod = TimeDelta::Millis(10000);
 constexpr TimeDelta kRtcEventLogPeriod = TimeDelta::Millis(5000);
@@ -158,7 +159,10 @@ SendSideBandwidthEstimation::SendSideBandwidthEstimation()
 
 SendSideBandwidthEstimation::~SendSideBandwidthEstimation() {}
 
-void SendSideBandwidthEstimation::OnRouteChange(double loss_recovery_max_increase) {
+void SendSideBandwidthEstimation::OnRouteChange(
+    double loss_recovery_max_increase, bool public_direct) {
+  public_direct_ = public_direct;
+  ResetDirectRecovery();
   loss_based_bwe_ = std::make_unique<LossBasedBweV2>(loss_recovery_max_increase);
   loss_based_state_ = LossBasedState::kDelayBasedEstimate;
   acknowledged_rate_.reset();
@@ -188,6 +192,99 @@ void SendSideBandwidthEstimation::OnRouteChange(double loss_recovery_max_increas
   delay_based_limit_ = DataRate::PlusInfinity();
   time_last_decrease_ = Timestamp::MinusInfinity();
   first_report_time_ = Timestamp::MinusInfinity();
+}
+
+void SendSideBandwidthEstimation::ResetDirectRecovery() {
+  if (direct_.previous_ceiling) rate_ceiling_ = direct_.previous_ceiling;
+  direct_ = DirectRecovery{};
+}
+
+DataRate SendSideBandwidthEstimation::PublicDirectIncrease(
+    Timestamp now, DataSize delivered, bool healthy, BandwidthUsage delay_state,
+    DataRate limit) {
+  if (!public_direct_) return DataRate::Zero();
+  // A quiet desktop, a delayed feedback batch or a probe cannot validate
+  // sustainable throughput. Do not bank elapsed time across these gaps.
+  const bool gap = now - direct_.last_feedback > TimeDelta::Millis(350);
+  direct_.last_feedback = now;
+  // Near an observed queue limit let ordinary AIMD test the margin.
+  // This guard expires even if capacity subsequently increases silently.
+  if (delay_state == BandwidthUsage::kBwOverusing && acknowledged_rate_) {
+    direct_.saturation = *acknowledged_rate_;
+    direct_.saturation_until = now + TimeDelta::Seconds(5);
+  }
+  // last_fraction_loss_ is in Q8. Require both the settled reports and
+  // the most recent interval to stay near or below one percent.
+  const bool confirmed =
+      healthy && !gap && !delivered.IsZero() && acknowledged_rate_ &&
+      last_fraction_loss_ <= 2 && !IsRttAboveLimit() && !loss_test_active_ &&
+      delay_state == BandwidthUsage::kBwNormal &&
+      loss_based_state_ != LossBasedState::kDecreasing;
+  if (direct_.previous_ceiling) {
+    if (!confirmed) {
+      rate_ceiling_ = direct_.previous_ceiling;
+      direct_.previous_ceiling.reset();
+      direct_.retry_after = now + TimeDelta::Seconds(6);
+    } else if (now >= direct_.trial_until) {
+      direct_.previous_ceiling.reset();
+    }
+  }
+  if (!confirmed) {
+    direct_.start = Timestamp::MinusInfinity();
+    direct_.bytes = DataSize::Zero();
+    return DataRate::Zero();
+  }
+  if (!direct_.start.IsFinite()) {
+    direct_.start = now;
+    return DataRate::Zero();
+  }
+  direct_.bytes += delivered;
+  const TimeDelta elapsed = now - direct_.start;
+  // A long path needs time for the previous step's losses to settle
+  // before the next increase can be considered safe.
+  const auto feedback_horizon =
+      last_round_trip_time_ + PacketLossTracker::GracePeriod(last_round_trip_time_);
+  const auto delivery_window =
+      std::max(kDirectDeliveryWindow, feedback_horizon * 2);
+  if (elapsed < delivery_window) return DataRate::Zero();
+  const DataRate received = std::min(*acknowledged_rate_, direct_.bytes / elapsed);
+  direct_.start = now;
+  direct_.bytes = DataSize::Zero();
+  const DataRate base = std::min(current_target_, limit);
+  if (base.IsZero() || received < base * 0.85) return DataRate::Zero();
+
+  // Remember delivery, not a configured rate or a short startup probe.
+  const DataRate verified = std::min(received, base);
+  if (verified >= direct_.proven ||
+      now - direct_.proven_at > TimeDelta::Seconds(45)) {
+    direct_.proven = verified;
+    direct_.proven_at = now;
+  }
+  // Reclaim previously delivered capacity faster than exploring new ground.
+  // Keep the proposal close to current receipts even after a large drop.
+  const DataRate step =
+      std::max(base * 1.05, std::min(base * 1.18, direct_.proven * 0.90));
+  DataRate proposed = std::min({step, received * 1.25, limit,
+                                max_bitrate_configured_, receiver_limit_});
+  if (now < direct_.saturation_until)
+    proposed = std::min(proposed, direct_.saturation);
+  if (proposed <= base) return DataRate::Zero();
+  // A sensitivity test can have verified a temporarily restricted uplink.
+  // Reopen it only one measured step at a time, never above the proposal.
+  if (rate_ceiling_ && proposed > *rate_ceiling_) {
+    if (direct_.previous_ceiling || now < direct_.retry_after ||
+        base < *rate_ceiling_ * 0.98)
+      return *rate_ceiling_;
+    direct_.previous_ceiling = rate_ceiling_;
+    // Near a verified ceiling, allow two full measurement and feedback
+    // cycles. A small overshoot can take over a second to fill a queue.
+    const auto observation = proposed < direct_.proven * 0.90
+                                 ? delivery_window
+                                 : (delivery_window + feedback_horizon) * 2;
+    direct_.trial_until = now + observation;
+    rate_ceiling_ = proposed;
+  }
+  return proposed;
 }
 
 void SendSideBandwidthEstimation::SetBitrates(
@@ -346,9 +443,15 @@ void SendSideBandwidthEstimation::UpdateRateSensitivityTest(
         next_loss_test_time_ = at_time + TimeDelta::Seconds(20);
       }
     } else {
-      // The lower rate removed the loss: keep it as the verified ceiling.
+      // A measured reduction in loss confirms a rate-dependent constraint.
       if (loss_test_lowest_loss_ <= loss_test_baseline_loss_ - 0.03f) {
         rate_ceiling_ = loss_test_test_target_;
+        // The 10% test can still overshoot a public uplink. Discount the
+        // residual loss once, only after proving that loss tracks rate.
+        if (public_direct_ && loss_test_lowest_loss_ > 0) {
+          rate_ceiling_ = loss_test_test_target_ *
+                          (0.99 - std::min(0.10f, loss_test_lowest_loss_));
+        }
         next_loss_test_time_ = at_time + TimeDelta::Seconds(10);
       } else {
         // Loss did not respond to rate: random/inherent. Undo the dip.
@@ -367,7 +470,7 @@ void SendSideBandwidthEstimation::UpdateRateSensitivityTest(
     return;
   }
 
-  if (rate_ceiling_ && loss <= 0.02f &&
+  if (!public_direct_ && rate_ceiling_ && loss <= 0.02f &&
       at_time >= next_loss_test_time_ &&
       current_target_ >= *rate_ceiling_ * 0.98) {
     // Low loss at the verified ceiling: raise the ceiling by 5% and check

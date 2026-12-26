@@ -25,8 +25,8 @@ enum class Traffic { kClean, kReorder, kDrop };
 
 class Replay {
  public:
-  Replay(int rtt_ms, bool relay) : half_rtt_ms_(rtt_ms / 2) {
-    if (relay) controller_.SetRelayPath(true, T(0));
+  Replay(int rtt_ms, NetworkPath path) : half_rtt_ms_(rtt_ms / 2) {
+    controller_.SetNetworkPath(path, T(0));
   }
 
   void SetCap(int64_t bps) {
@@ -34,6 +34,9 @@ class Replay {
   }
   void SetRtt(int rtt_ms) { half_rtt_ms_ = rtt_ms / 2; }
 
+  void SwitchPath(NetworkPath path) {
+    Apply(controller_.SetNetworkPath(path, T(now_ms_)));
+  }
 
   void Start() { Apply(controller_.OnProcessInterval({T(0)})); }
 
@@ -139,8 +142,8 @@ bool Check(bool condition, const char* name, int64_t before, int64_t after) {
   return condition;
 }
 
-bool Reordering(int rtt_ms, bool relay, const char* name) {
-  Replay replay(rtt_ms, relay);
+bool Reordering(int rtt_ms, NetworkPath path, const char* name) {
+  Replay replay(rtt_ms, path);
   replay.Start();
   replay.SetCap(8'000'000);
   replay.AdvanceTo(1250, Traffic::kClean);
@@ -152,7 +155,7 @@ bool Reordering(int rtt_ms, bool relay, const char* name) {
 }
 
 bool RecoverFromLoss() {
-  Replay replay(10, false);
+  Replay replay(10, NetworkPath::kPublicDirect);
   replay.Start();
   replay.SetCap(8'000'000);
   replay.AdvanceTo(1250, Traffic::kClean);
@@ -161,16 +164,20 @@ bool RecoverFromLoss() {
   const auto reduced = replay.target_bps;
   const bool backed_off = Check(replay.settled_loss > 0.35f && reduced <= 400'000,
                                 "persistent loss backs off", baseline, reduced);
+  const bool paced = Check(replay.pacing_bps >= reduced * 110 / 100 &&
+                               replay.pacing_bps <= reduced * 114 / 100,
+                           "public direct reduces burst rate during loss",
+                           reduced, replay.pacing_bps);
   replay.AdvanceTo(19'000, Traffic::kClean);
   const bool recovered = Check(replay.settled_loss == 0.0f &&
                                    replay.target_bps >= reduced * 2,
                                "fresh ACKs recover the floor", reduced,
                                replay.target_bps);
-  return backed_off && recovered;
+  return backed_off && paced && recovered;
 }
 
 bool StartupCap() {
-  Replay replay(10, false);
+  Replay replay(10, NetworkPath::kPublicDirect);
   replay.SetCap(300'000);
   replay.Start();
   const auto initial = replay.target_bps;
@@ -188,7 +195,7 @@ bool StartupCap() {
 }
 
 bool LowRttDirectPacing() {
-  Replay direct_lan(10, false);
+  Replay direct_lan(10, NetworkPath::kLan);
   direct_lan.Start();
   direct_lan.SetCap(8'000'000);
   direct_lan.AdvanceTo(1250, Traffic::kClean);
@@ -198,7 +205,7 @@ bool LowRttDirectPacing() {
                 direct_lan.pacing_bps <= direct_lan.target_bps * 42 / 10,
             "direct low-RTT uses 4.0x pacing + low_rtt_direct",
             direct_lan.target_bps, direct_lan.pacing_bps);
-  Replay jittering_lan(10, false);
+  Replay jittering_lan(10, NetworkPath::kLan);
   jittering_lan.Start();
   jittering_lan.SetCap(8'000'000);
   jittering_lan.AdvanceTo(1250, Traffic::kClean);
@@ -234,7 +241,7 @@ bool LowRttDirectPacing() {
             "loss reverts pacing to 2.5x and clears low_rtt_direct",
             direct_lan.target_bps, direct_lan.pacing_bps);
 
-  Replay wan(110, false);
+  Replay wan(110, NetworkPath::kPublicDirect);
   wan.Start();
   const bool unmeasured_default =
       Check(!wan.low_rtt_direct,
@@ -245,12 +252,12 @@ bool LowRttDirectPacing() {
   const bool wan_default =
       unmeasured_default &&
       Check(wan.target_bps > 0 && !wan.low_rtt_direct &&
-                wan.pacing_bps >= wan.target_bps * 23 / 10 &&
-                wan.pacing_bps <= wan.target_bps * 27 / 10,
-            "WAN keeps 2.5x pacing without low_rtt_direct", wan.target_bps,
+                wan.pacing_bps >= wan.target_bps * 13 / 10 &&
+                wan.pacing_bps <= wan.target_bps * 14 / 10,
+            "public direct uses 1.35x pacing at high RTT", wan.target_bps,
             wan.pacing_bps);
 
-  Replay relay_lan(10, true);
+  Replay relay_lan(10, NetworkPath::kRelay);
   relay_lan.Start();
   relay_lan.SetCap(8'000'000);
   relay_lan.AdvanceTo(1250, Traffic::kClean);
@@ -260,19 +267,57 @@ bool LowRttDirectPacing() {
                 relay_lan.pacing_bps <= relay_lan.target_bps * 27 / 10,
             "relay low-RTT keeps 2.5x pacing without low_rtt_direct",
             relay_lan.target_bps, relay_lan.pacing_bps);
-  return lan_boosted && loss_reverts && jitter_holds_boost &&
-         sustained_rtt_exits_boost && jitter_does_not_reenter &&
+  Replay short_wan(10, NetworkPath::kPublicDirect);
+  short_wan.Start();
+  short_wan.SetCap(8'000'000);
+  short_wan.AdvanceTo(1500, Traffic::kClean);
+  const bool public_direct =
+      Check(!short_wan.low_rtt_direct && short_wan.pacing_bps == 10'800'000,
+            "10 ms public link cannot use full-frame LAN pacing",
+            short_wan.target_bps, short_wan.pacing_bps);
+  short_wan.SwitchPath(NetworkPath::kLan);
+  short_wan.AdvanceTo(3000, Traffic::kClean);
+  const bool lan_upgrade = short_wan.low_rtt_direct;
+  short_wan.SwitchPath(NetworkPath::kPublicDirect);
+  const bool reset = Check(
+      lan_upgrade && !short_wan.low_rtt_direct &&
+          short_wan.pacing_bps == 10'800'000,
+      "switching paths resets pacing at equal bitrate",
+      short_wan.target_bps, short_wan.pacing_bps);
+  return public_direct && reset && lan_boosted && loss_reverts &&
+         jitter_holds_boost && sustained_rtt_exits_boost && jitter_does_not_reenter &&
          recovered_rtt_reenters && wan_default && relay_default;
+}
+
+bool PublicStartup() {
+  CongestionControl cc;
+  cc.SetNetworkPath(NetworkPath::kPublicDirect, T(0));
+  cc.SetMaxTotalAllocatedBitrate(DataRate::BitsPerSec(10'000'000));
+  NetworkAvailability net;
+  net.at_time = T(0);
+  net.network_available = true;
+  cc.OnNetworkAvailability(net);
+  cc.OnProcessInterval({T(0)});
+  cc.OnSentPacket(kPacketBytes, T(5), PacedPacketInfo::kNotAProbe, true);
+  const auto probes = cc.OnProcessInterval({T(100)}).probe_cluster_configs;
+  if (probes.size() != 1) return false;
+  const auto& probe = probes.front();
+  return Check(probe.target_data_rate.bps() == 10'000'000 &&
+                   probe.target_duration >= TimeDelta::Millis(30) &&
+                   probe.min_probe_delta > TimeDelta::Millis(1),
+               "single public startup cluster obeys user cap", 10'000'000,
+               probe.target_data_rate.bps());
 }
 
 }  // namespace
 
 int main() {
-  const bool lan = Reordering(10, false, "LAN reordered receipts");
-  const bool wan = Reordering(110, false, "WAN reordered receipts");
-  const bool relay = Reordering(110, true, "relay reordered receipts");
+  const bool lan = Reordering(10, NetworkPath::kLan, "LAN reordered receipts");
+  const bool wan =
+      Reordering(110, NetworkPath::kPublicDirect, "WAN reordered receipts");
+  const bool relay = Reordering(110, NetworkPath::kRelay, "relay reordered receipts");
   const bool recovery = RecoverFromLoss();
   const bool cap = StartupCap();
   const bool pacing = LowRttDirectPacing();
-  return lan && wan && relay && recovery && cap && pacing ? 0 : 1;
+  return PublicStartup() && lan && wan && relay && recovery && cap && pacing ? 0 : 1;
 }

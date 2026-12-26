@@ -89,6 +89,16 @@ class PacingController {
   // the send burst interval.
   // Ex: max send burst interval = 63Kb / 10Mbit/s = 50ms.
   static constexpr DataSize kMaxBurstSize = DataSize::Bytes(63 * 1000);
+  struct BurstConfig {
+    DataSize bytes;
+    TimeDelta interval;
+    TimeDelta holdback;
+    bool allow_catch_up = true;
+  };
+  // Split public uplink frames into sub-frame batches. The last RTP packet
+  // may cross the debt threshold by up to one MTU.
+  static constexpr BurstConfig kPublicDirectBurst{
+      DataSize::Bytes(12000), TimeDelta::Micros(1500), TimeDelta::Zero(), false};
   // Expanded burst ceiling for clean low-RTT direct paths once UDP socket
   // buffers are enlarged (>= 2 MB), so a full 4K frame emits in one burst
   // without splitting across multi-millisecond pacer sleeps.
@@ -163,8 +173,7 @@ class PacingController {
   // packet "debt" that correspond to approximately the send rate during
   // 'burst_interval'.
   // Apply burst and rate parameters as one state transition.
-  void SetPacingConfig(DataSize max_burst_size,
-                       TimeDelta send_burst_interval,
+  void SetPacingConfig(BurstConfig burst,
                        DataRate pacing_rate,
                        DataRate padding_rate);
 
@@ -265,6 +274,7 @@ class PacingController {
   DataSize transport_overhead_per_packet_;
   TimeDelta send_burst_interval_;
   DataSize max_burst_size_;
+  bool allow_catch_up_ = true;
 
   // TODO(webrtc:9716): Remove this when we are certain clocks are monotonic.
   // The last millisecond timestamp returned by `clock_`.

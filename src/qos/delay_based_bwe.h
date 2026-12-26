@@ -68,6 +68,10 @@ class DelayBasedBwe {
   void OnRttUpdate(TimeDelta avg_rtt);
   bool LatestEstimate(std::vector<uint32_t>* ssrcs, DataRate* bitrate) const;
   void SetStartBitrate(DataRate start_bitrate);
+  void IncreaseOnDelivery(DataRate rate, Timestamp at_time) {
+    rate_control_.SetEstimate(rate, at_time);
+    prev_bitrate_ = rate;
+  }
   void SetMinBitrate(DataRate min_bitrate);
   TimeDelta GetExpectedBwePeriod() const;
   DataRate TriggerOveruse(Timestamp at_time,

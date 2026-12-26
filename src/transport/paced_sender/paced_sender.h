@@ -7,6 +7,7 @@
 #ifndef _PACED_SENDER_H_
 #define _PACED_SENDER_H_
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <deque>
@@ -34,17 +35,11 @@ namespace minirtc {
 inline void ApplyPacingConfigValues(
     webrtc::PacingController& pacing_controller,
     webrtc::TimeDelta& max_hold_back_window,
-    webrtc::DataSize max_burst_size,
-    webrtc::TimeDelta max_hold_back_window_value,
-    webrtc::TimeDelta send_burst_interval,
+    webrtc::PacingController::BurstConfig burst,
     webrtc::DataRate pacing_rate,
     webrtc::DataRate padding_rate) {
-  pacing_controller.SetPacingConfig(max_burst_size, send_burst_interval,
-                                    pacing_rate, padding_rate);
-  max_hold_back_window =
-      max_hold_back_window_value >= webrtc::TimeDelta::Zero()
-          ? max_hold_back_window_value
-          : webrtc::TimeDelta::Zero();
+  pacing_controller.SetPacingConfig(burst, pacing_rate, padding_rate);
+  max_hold_back_window = std::max(burst.holdback, webrtc::TimeDelta::Zero());
 }
 
 class PacedSender : public webrtc::RtpPacketPacer,
@@ -194,9 +189,7 @@ class PacedSender : public webrtc::RtpPacketPacer,
   // Applies all pacing parameters in one pacer-queue task, then schedules one
   // processing pass. This prevents a controller update from exposing a
   // partially applied rate/burst configuration to the send loop.
-  void SetPacingConfig(webrtc::DataSize max_burst_size,
-                       webrtc::TimeDelta max_hold_back_window,
-                       webrtc::TimeDelta send_burst_interval,
+  void SetPacingConfig(webrtc::PacingController::BurstConfig burst,
                        webrtc::DataRate pacing_rate,
                        webrtc::DataRate padding_rate);
 

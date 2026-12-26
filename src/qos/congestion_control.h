@@ -48,8 +48,7 @@ class CongestionControl {
   void SetMaxTargetBitrate(DataRate bitrate);
   void SetMaxTotalAllocatedBitrate(DataRate bitrate);
 
-  NetworkControlUpdate SetRelayPath(bool relay_path, Timestamp at_time,
-                                    bool route_changed = false);
+  NetworkControlUpdate SetNetworkPath(NetworkPath path, Timestamp at_time);
 
   void MaybeTriggerOnNetworkChanged(NetworkControlUpdate* update,
                                     Timestamp at_time);
@@ -108,7 +107,8 @@ class CongestionControl {
 
   bool previously_in_alr_ = false;
   bool last_reported_in_alr_ = false;
-  bool relay_path_ = false;
+  NetworkPath path_ = NetworkPath::kUnknown;
+  DataRate allocation_limit_ = DataRate::PlusInfinity();
   bool last_low_rtt_direct_pacing_ = false;
   std::optional<BandwidthLimitedCause> last_probe_limited_cause_;
   bool first_feedback_received_ = false;

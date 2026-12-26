@@ -17,11 +17,15 @@ constexpr int64_t kLossUpdateInterval = 1000;
 // Increasing this factor will result in lower delays in cases of bitrate
 // overshoots from the encoder.
 constexpr float kDefaultPaceMultiplier = 2.5f;
-// Higher pacing headroom on clean low-RTT direct links (LAN / local P2P) so
+// Higher pacing headroom on clean low-RTT LAN links so
 // large interactive desktop frames drain without multi-millisecond pacer
 // serialization. Hysteresis avoids switching burst profiles on transient RTT
 // jitter between the entry and exit thresholds.
 constexpr float kDirectLowRttPaceMultiplier = 4.0f;
+// Drain a typical frame before the next capture without dumping it into
+// a home uplink's shaper all at once.
+constexpr float kPublicDirectPaceMultiplier = 1.35f;
+constexpr float kPublicDirectBackoffMultiplier = 1.12f;
 constexpr TimeDelta kDirectLowRttPacingEnterRtt = TimeDelta::Millis(15);
 constexpr TimeDelta kDirectLowRttPacingExitRtt = TimeDelta::Millis(25);
 
@@ -80,18 +84,19 @@ CongestionControl::CongestionControl(StartingBitrates starting_bitrates,
 
 CongestionControl::~CongestionControl() {}
 
-NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
-                                                     Timestamp at_time,
-                                                     bool route_changed) {
+NetworkControlUpdate CongestionControl::SetNetworkPath(NetworkPath path,
+                                                       Timestamp at_time) {
   NetworkControlUpdate update;
-  if (relay_path_ == relay_path && !route_changed) return update;
-  relay_path_ = relay_path;
-  probe_controller_->SetRelayPath(relay_path);
+  // Even a direct -> direct switch can select a different ISP.
+  path_ = path;
+  const bool relay_path = path == NetworkPath::kRelay;
+  probe_controller_->SetNetworkPath(path);
   const DataRate start =
       DataRate::BitsPerSec(relay_path ? starting_bitrates_.relay_bps
                                       : starting_bitrates_.direct_bps);
   bandwidth_estimation_->OnRouteChange(
-      relay_path ? relay_config_.loss_recovery_max_increase : 1.3);
+      relay_path ? relay_config_.loss_recovery_max_increase : 1.3,
+      path == NetworkPath::kPublicDirect);
   if (relay_path) {
     LOG_INFO("Relay QoS: probe_duration_ms={} probe_delta_ms={} "
              "loss_recovery_max_increase={} probe_settle_ms={} "
@@ -142,14 +147,18 @@ NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
   // Also publish when the new route happens to start at the previous target.
   update.pacer_config = GetPacingRates(at_time);
   LOG_INFO("Congestion-control route reset: path={} starting_bitrate_bps={}",
-           relay_path ? "relay" : "direct", start.bps());
+           relay_path ? "relay" : (path == NetworkPath::kLan ? "lan" : "p2p"),
+           start.bps());
   return update;
 }
 
 NetworkControlUpdate CongestionControl::OnNetworkAvailability(
     NetworkAvailability msg) {
   NetworkControlUpdate update;
-  if (!msg.network_available) pending_relay_probe_.reset();
+  if (!msg.network_available) {
+    pending_relay_probe_.reset();
+    bandwidth_estimation_->ResetDirectRecovery();
+  }
   update.probe_cluster_configs = probe_controller_->OnNetworkAvailability(msg);
   return update;
 }
@@ -276,7 +285,10 @@ void CongestionControl::OnProbeAborted(int cluster_id, Timestamp at_time,
 
 void CongestionControl::OnVideoSendPaused(bool paused, Timestamp /*at_time*/) {
   probe_controller_->OnVideoSendPaused(paused);
-  if (paused) pending_relay_probe_.reset();
+  if (paused) {
+    pending_relay_probe_.reset();
+    bandwidth_estimation_->ResetDirectRecovery();
+  }
 }
 
 void CongestionControl::SetMaxTargetBitrate(DataRate bitrate) {
@@ -293,6 +305,8 @@ void CongestionControl::SetMaxTargetBitrate(DataRate bitrate) {
 }
 
 void CongestionControl::SetMaxTotalAllocatedBitrate(DataRate bitrate) {
+  allocation_limit_ =
+      bitrate > DataRate::Zero() ? bitrate : DataRate::PlusInfinity();
   probe_controller_->SetMaxTotalAllocatedBitrate(bitrate);
 }
 
@@ -340,8 +354,14 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
   Timestamp max_recv_time = Timestamp::MinusInfinity();
 
   std::vector<PacketResult> feedbacks = report.ReceivedWithSendInfo();
-  for (const auto& feedback : feedbacks)
+  DataSize delivered = DataSize::Zero();
+  for (const auto& feedback : feedbacks) {
     max_recv_time = std::max(max_recv_time, feedback.receive_time);
+    if (path_ == NetworkPath::kPublicDirect && !feedback.sent_packet.audio &&
+        feedback.sent_packet.pacing_info.probe_cluster_id ==
+            PacedPacketInfo::kNotAProbe)
+      delivered += feedback.sent_packet.size;
+  }
 
   for (const auto& feedback : feedbacks) {
     TimeDelta feedback_rtt =
@@ -416,7 +436,7 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
     probe_bitrate.reset();
   if (probe_bitrate)
     probe_controller_->OnProbeResult(probe_id, received_fraction);
-  if (relay_path_ && relay_config_.probe_settle_ms > 0) {
+  if (path_ == NetworkPath::kRelay && relay_config_.probe_settle_ms > 0) {
     // Partial relay feedback is only a candidate. Adopt it after the full
     // send and sufficient actual receipts; another probe additionally waits
     // for the following loss feedback to settle.
@@ -449,6 +469,24 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
   DelayBasedBwe::Result result;
   result = delay_based_bwe_->IncomingPacketFeedbackVector(
       report, acknowledged_bitrate, probe_bitrate, alr_start_time.has_value());
+
+  if (path_ == NetworkPath::kPublicDirect) {
+    const auto loss = loss_tracker_.recent();
+    const bool healthy =
+        probe_controller_->HasActiveMedia() && result.updated &&
+        !result.probe && !alr_start_time &&
+        loss.packets >= 20 && loss.lost * 100 <= loss.packets &&
+        encoding_rate_ratio_ >= 0.99;
+    const DataRate candidate = bandwidth_estimation_->PublicDirectIncrease(
+        report.feedback_time, delivered, healthy, result.delay_detector_state,
+        allocation_limit_);
+    if (healthy && candidate > result.target_bitrate) {
+      // This is ordinary media. Keep loss-based estimation and CWND
+      // pushback in the loop instead of declaring a successful probe.
+      delay_based_bwe_->IncreaseOnDelivery(candidate, report.feedback_time);
+      result.target_bitrate = candidate;
+    }
+  }
 
   if (result.updated) {
     if (result.probe) {
@@ -515,6 +553,9 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
   uint8_t fraction_loss = bandwidth_estimation_->fraction_loss();
   TimeDelta round_trip_time = bandwidth_estimation_->round_trip_time();
   DataRate loss_based_target_rate = bandwidth_estimation_->target_rate();
+  if (path_ == NetworkPath::kPublicDirect) {
+    loss_based_target_rate = std::min(loss_based_target_rate, allocation_limit_);
+  }
   LossBasedState loss_based_state = bandwidth_estimation_->loss_based_state();
   // Apply WebRTC's congestion-window pushback to the encoder only. Pacing,
   // probing and ALR continue to use the network estimate, so a slow encoder
@@ -554,6 +595,8 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
   const bool pacing_changed =
       loss_based_target_rate != last_loss_based_target_rate_ ||
       padding_rate != old_padding_rate ||
+      (path_ == NetworkPath::kPublicDirect &&
+       (cause_changed || fraction_loss != last_estimated_fraction_loss_)) ||
       low_rtt_direct_pacing != last_low_rtt_direct_pacing_;
   if ((loss_based_target_rate != last_loss_based_target_rate_) ||
       cause_changed || in_alr != last_reported_in_alr_ ||
@@ -605,7 +648,7 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
 
 bool CongestionControl::UseLowRttDirectPacing(TimeDelta rtt,
                                               uint8_t fraction_loss) const {
-  if (relay_path_ || !rtt.IsFinite() || rtt <= TimeDelta::Zero() ||
+  if (path_ != NetworkPath::kLan || !rtt.IsFinite() || rtt <= TimeDelta::Zero() ||
       fraction_loss != 0 ||
       delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing) {
     return false;
@@ -622,12 +665,20 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
   // frame's transmission time approaches the frame interval and the pacer
   // queue holds a standing delay until desktop frame admission (80 ms
   // expected / 100 ms oldest packet) starts dropping frames.
-  // Keep the WebRTC default multiplier for relay, higher-RTT, lossy, or
-  // overusing paths; allow extra burst headroom on clean low-RTT direct paths.
+  // Keep the original relay and LAN policies. Public direct uses less
+  // headroom, including when a nearby ISP has a very low RTT.
   const bool low_rtt_direct = UseLowRttDirectPacing(
       last_estimated_round_trip_time_, last_estimated_fraction_loss_);
-  const float multiplier =
+  float multiplier =
       low_rtt_direct ? kDirectLowRttPaceMultiplier : kDefaultPaceMultiplier;
+  if (path_ == NetworkPath::kPublicDirect) {
+    // Q8 loss of five is about 2%.
+    const bool backoff =
+        last_estimated_fraction_loss_ >= 5 ||
+        last_probe_limited_cause_ != BandwidthLimitedCause::kDelayBasedLimited;
+    multiplier = backoff ? kPublicDirectBackoffMultiplier
+                         : kPublicDirectPaceMultiplier;
+  }
   const DataRate pacing_rate = last_loss_based_target_rate_ * multiplier;
   const DataRate padding_rate =
       last_loss_base_state_ == LossBasedState::kIncreaseUsingPadding

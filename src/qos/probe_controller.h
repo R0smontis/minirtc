@@ -84,7 +84,11 @@ class ProbeController {
   // Defaults to the session constraints; raised when the application budget
   // exceeds the compile-time default so LAN paths can be measured honestly.
   void SetMaxBitrate(DataRate bitrate);
-  void SetRelayPath(bool relay_path);
+  void SetNetworkPath(NetworkPath path);
+  bool HasActiveMedia() const {
+    return network_available_ && !video_paused_ &&
+           (!require_video_ || video_started_);
+  }
   void OnVideoPacketSent();
   void OnVideoSendPaused(bool paused);
   void OnProbeSent(int id, Timestamp at_time);
@@ -179,6 +183,7 @@ class ProbeController {
   int last_probe_result_id_ = -1;
   double last_probe_received_fraction_ = 0;
   bool relay_path_ = false;
+  bool public_direct_ = false;
   Timestamp initial_retry_deadline_ = Timestamp::MinusInfinity();
   DataRate initial_probe_rate_ = DataRate::Zero();
   int initial_retry_count_ = 0;

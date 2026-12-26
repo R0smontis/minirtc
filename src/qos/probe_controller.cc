@@ -359,8 +359,7 @@ const char* ProbeController::ProbeResultBlockReason(
 }
 
 bool ProbeController::IsProbeResultReady(int id, Timestamp at_time) const {
-  return network_available_ && !video_paused_ &&
-         (!require_video_ || video_started_) && IsProbeResultValid(id) &&
+  return HasActiveMedia() && IsProbeResultValid(id) &&
          id == last_probe_result_id_ &&
          ProbeResultBlockReason(at_time, false) == nullptr;
 }
@@ -369,6 +368,15 @@ const char* ProbeController::ContinuationBlockReason(Timestamp at_time) const {
   if (IsRecoveringProbeRisk())
     return "recovery_single_step";
   if (const char* reason = ProbeResultBlockReason(at_time, true)) return reason;
+  if (public_direct_) {
+    const auto settle = std::max(TimeDelta::Millis(300),
+        feedback_rtt_ + PacketLossTracker::GracePeriod(feedback_rtt_));
+    if (alr_start_time_ || last_probe_received_fraction_ < 0.95 ||
+        settled_packets_ < 20 || settled_lost_ * 100 > settled_packets_ ||
+        last_feedback_time_ < time_last_probing_initiated_ + settle ||
+        at_time - last_feedback_time_ > TimeDelta::Millis(300))
+      return "waiting_for_clean_delivery";
+  }
   // A sparse desktop does not exercise the newly measured rate. Keep periodic
   // ALR discovery, but do not turn one successful burst into a rapid chain.
   if (relay_path_ && relay_config_.continuation_observation_ms > 0 &&
@@ -517,9 +525,7 @@ bool ProbeController::TimeForAlrProbe(Timestamp at_time) const {
 }
 
 std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time) {
-  if (!network_available_ || (require_video_ && !video_started_) ||
-      video_paused_)
-    return {};
+  if (!HasActiveMedia()) return {};
   if (state_ == State::kInit && !start_bitrate_.IsZero())
     return InitiateExponentialProbing(at_time);
   auto continuation = ContinueProbing(at_time);
@@ -594,10 +600,12 @@ ProbeClusterConfig ProbeController::CreateProbeClusterConfig(Timestamp at_time,
 std::vector<ProbeClusterConfig> ProbeController::InitiateProbing(
     Timestamp now, const std::vector<DataRate>& bitrates_to_probe,
     bool probe_further) {
-  if (!network_available_ || (require_video_ && !video_started_) ||
-      video_paused_)
-    return {};
+  if (!HasActiveMedia()) return {};
   if (HasSignificantSettledLoss(now)) return {};
+  if (public_direct_ && state_ != State::kInit &&
+      (now - last_feedback_time_ > TimeDelta::Millis(350) ||
+       (settled_packets_ >= 20 && settled_lost_ * 100 > settled_packets_)))
+    return {};
   const bool recovering = IsRecoveringProbeRisk();
   // Keep the final recovery interval even after its observation clears risk.
   // RequestProbe, ALR and allocation-triggered probes must not bypass it.
@@ -683,10 +691,20 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateProbing(
   return pending_probes;
 }
 
-void ProbeController::SetRelayPath(bool relay_path) {
-  relay_path_ = relay_path;
+void ProbeController::SetNetworkPath(NetworkPath path) {
+  relay_path_ = path == NetworkPath::kRelay;
+  public_direct_ = path == NetworkPath::kPublicDirect;
   config_ = ProbeControllerConfig();
-  if (relay_path) {
+  if (public_direct_) {
+    // One measured step at a time. A 3x + 6x pair can fill a shallow
+    // broadband queue before even the first feedback report arrives.
+    config_.first_exponential_probe_scale = 1.5;
+    config_.second_exponential_probe_scale = 0;
+    config_.further_exponential_probe_scale = 1.25;
+    config_.further_probe_threshold = 0.85;
+    config_.min_probe_duration = TimeDelta::Millis(30);
+    // Keep the default 2 ms spacing above the 1 ms early-execution margin.
+  } else if (relay_path_) {
     config_.first_exponential_probe_scale = relay_config_.first_probe_scale;
     config_.second_exponential_probe_scale = relay_config_.second_probe_scale;
     config_.alr_probe_scale = relay_config_.alr_probe_scale;

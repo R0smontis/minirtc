@@ -346,16 +346,12 @@ PacedSender::GeneratePadding(webrtc::DataSize size) {
 }
 
 void PacedSender::SetPacingConfig(
-    webrtc::DataSize max_burst_size,
-    webrtc::TimeDelta max_hold_back_window,
-    webrtc::TimeDelta send_burst_interval,
+    webrtc::PacingController::BurstConfig burst,
     webrtc::DataRate pacing_rate,
     webrtc::DataRate padding_rate) {
-  RunOrPost([this, max_burst_size, max_hold_back_window, send_burst_interval,
-             pacing_rate, padding_rate] {
-    ApplyPacingConfigValues(
-        pacing_controller_, max_hold_back_window_, max_burst_size,
-        max_hold_back_window, send_burst_interval, pacing_rate, padding_rate);
+  RunOrPost([this, burst, pacing_rate, padding_rate] {
+    ApplyPacingConfigValues(pacing_controller_, max_hold_back_window_, burst,
+                            pacing_rate, padding_rate);
     MaybeScheduleProcessPackets();
   });
 }

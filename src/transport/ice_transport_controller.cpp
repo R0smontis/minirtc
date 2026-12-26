@@ -73,7 +73,7 @@ constexpr int64_t kVideoCodecRetryIntervalMs = 1000;
 // the stall check. 1500 ms sits far below the 5 s stall window it protects.
 constexpr int64_t kVideoStallArrivalGapMs = 1500;
 constexpr int64_t kRelayPacerBurstIntervalMs = 5;
-// Direct paths pace in short bursts sized to the frame interval. A coarse
+// LAN paths pace in short bursts sized to the frame interval. A coarse
 // 40 ms burst at 60 fps lets roughly 2.4 frame intervals of debt bunch into a
 // single batch and adds tens of milliseconds of queuing latency, so the burst
 // interval is half the frame interval (8 ms at 60 fps), clamped between 5 ms
@@ -99,6 +99,25 @@ inline int64_t LowRttDirectPacerBurstIntervalMs(int max_frame_rate) {
   const int64_t frame_ms = 1000 / std::max(1, max_frame_rate);
   return std::clamp<int64_t>(frame_ms, 8, 16);
 }
+
+webrtc::PacingController::BurstConfig SelectBurstProfile(
+    NetworkPath path, int fps, bool low_rtt_lan) {
+  using webrtc::PacingController;
+  if (path == NetworkPath::kPublicDirect) {
+    return PacingController::kPublicDirectBurst;
+  }
+  if (path == NetworkPath::kLan && low_rtt_lan) {
+    return {PacingController::kLowRttDirectMaxBurstSize,
+            TimeDelta::Millis(LowRttDirectPacerBurstIntervalMs(fps)),
+            TimeDelta::Zero()};
+  }
+  return {PacingController::kMaxBurstSize,
+          TimeDelta::Millis(path == NetworkPath::kRelay
+                                ? kRelayPacerBurstIntervalMs
+                                : DirectPacerBurstIntervalMs(fps)),
+          TimeDelta::Micros(500)};
+}
+
 // Limit regular keyframe bytes independently of the pacer's queue draining.
 constexpr int64_t kDesktopKeyFrameBudgetMs = 180;
 // Only the initial keyframe may borrow extra queue time. Admission pauses
@@ -318,12 +337,9 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
     controller_->SetMaxTargetBitrate(
         DataRate::BitsPerSec(std::max(limit, MaxNetworkBitrateCap())));
   }
-  const int relay_path_state =
-      relay_path_state_.load(std::memory_order_acquire);
-  if (relay_path_state >= 0) {
-    controller_->SetRelayPath(
-        relay_path_state == 1,
-        webrtc::Timestamp::Millis(webrtc_clock_->TimeInMilliseconds()));
+  const auto path = network_path_.load(std::memory_order_acquire);
+  if (path != NetworkPath::kUnknown) {
+    controller_->SetNetworkPath(path, webrtc_clock_->CurrentTime());
   }
   paced_sender_ = std::make_shared<PacedSender>(
       ice_agent_, webrtc_clock_, task_queue_pacer_,
@@ -331,14 +347,12 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
       // to meet the 100 ms admission limit at the expense of path capacity.
       media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent,
       disable_receiver_padding_probing_);
-  paced_sender_->SetPacingRates(DataRate::BitsPerSec(300000), DataRate::Zero());
-  paced_sender_->SetSendBurstInterval(
-      TimeDelta::Millis(relay_path_state == 1
-                            ? kRelayPacerBurstIntervalMs
-                            : DirectPacerBurstIntervalMs(media_config_.max_frame_rate)));
+  const auto burst = SelectBurstProfile(path, media_config_.max_frame_rate, false);
+  paced_sender_->SetPacingConfig(burst, DataRate::BitsPerSec(300000),
+                                 DataRate::Zero());
   paced_sender_->SetQueueTimeLimit(TimeDelta::Millis(
       media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent
-          ? DesktopPacerQueueLimitMs(relay_path_state == 1)
+          ? DesktopPacerQueueLimitMs(path == NetworkPath::kRelay)
           : 2000));
   paced_sender_->SetAllowProbeWithoutMediaPacket(false);
   std::weak_ptr<IceTransportController> weak_this = shared_from_this();
@@ -975,10 +989,9 @@ uint32_t IceTransportController::AddVideoReceiveChannel(
     if (gap_compensation_mode >= 0) {
       video_channel->SetVideoGapCompensation(gap_compensation_mode != 0);
     }
-    const int relay_path_state =
-        relay_path_state_.load(std::memory_order_acquire);
-    if (relay_path_state >= 0) {
-      video_channel->SetRelayPath(relay_path_state == 1);
+    const auto path = network_path_.load(std::memory_order_acquire);
+    if (path != NetworkPath::kUnknown) {
+      video_channel->SetRelayPath(path == NetworkPath::kRelay);
     }
     video_channel->SetMaxFrameRate(
         pacing_max_frame_rate_.load(std::memory_order_relaxed));
@@ -1268,7 +1281,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       const auto expected_queue = paced_sender_->ExpectedQueueTime();
       const auto oldest_wait = paced_sender_->OldestPacketWaitTime();
       const bool is_relay =
-          relay_path_state_.load(std::memory_order_relaxed) == 1;
+          network_path_.load(std::memory_order_relaxed) == NetworkPath::kRelay;
       const bool expected_queue_full =
           expected_queue >=
           TimeDelta::Millis(DesktopFrameAdmissionQueueMs(is_relay));
@@ -3623,8 +3636,9 @@ void IceTransportController::SetVideoGapCompensation(bool enabled) {
   }
 }
 
-void IceTransportController::SetRelayPath(bool relay_path) {
-  relay_path_state_.store(relay_path ? 1 : 0);
+void IceTransportController::SetNetworkPath(NetworkPath path) {
+  const bool relay_path = path == NetworkPath::kRelay;
+  network_path_.store(path);
   {
     std::shared_lock recv_lock(stream_receivers_mutex_);
     for (auto& [_, context] : stream_receivers_) {
@@ -3642,27 +3656,20 @@ void IceTransportController::SetRelayPath(bool relay_path) {
   route.connected = true;
   route.local = route.local.CreateWithTurn(relay_path);
   const uint64_t route_id = transport_feedback_adapter_.SetNetworkRoute(route);
-  task_queue_cc_->PostTask([this, relay_path, route_id] {
+  task_queue_cc_->PostTask([this, path, relay_path, route_id] {
     if (!controller_) return;
     cc_route_id_ = route_id;
     ResetFecAdaptation(false);
     const auto now = webrtc_clock_->CurrentTime();
     if (paced_sender_) {
       paced_sender_->PauseProbingUntil(now);
-      paced_sender_->SetSendBurstInterval(TimeDelta::Millis(
-          relay_path ? kRelayPacerBurstIntervalMs
-                     : DirectPacerBurstIntervalMs(
-                           pacing_max_frame_rate_.load(
-                               std::memory_order_relaxed))));
-      paced_sender_->SetMaxBurstSize(webrtc::PacingController::kMaxBurstSize);
-      paced_sender_->SetMaxHoldBackWindow(TimeDelta::Micros(500));
       if (media_config_.video_content_type ==
           MiniRtcVideoContentType::ScreenContent) {
         paced_sender_->SetQueueTimeLimit(
             TimeDelta::Millis(DesktopPacerQueueLimitMs(relay_path)));
       }
     }
-    PostUpdates(controller_->SetRelayPath(relay_path, now, true));
+    PostUpdates(controller_->SetNetworkPath(path, now));
   });
 }
 
@@ -5142,21 +5149,11 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
   if (update.pacer_config && task_queue_pacer_ && paced_sender_) {
     const DataRate data_rate = update.pacer_config->data_rate();
     const DataRate pad_rate = update.pacer_config->pad_rate();
-    const bool low_rtt_direct =
-        update.pacer_config->low_rtt_direct && relay_path_state_.load() != 1;
-    const int pacing_fps =
-        pacing_max_frame_rate_.load(std::memory_order_relaxed);
-    const int64_t burst_ms =
-        low_rtt_direct
-            ? LowRttDirectPacerBurstIntervalMs(pacing_fps)
-            : (relay_path_state_.load() == 1
-                   ? kRelayPacerBurstIntervalMs
-                   : DirectPacerBurstIntervalMs(pacing_fps));
-    paced_sender_->SetPacingConfig(
-        low_rtt_direct ? webrtc::PacingController::kLowRttDirectMaxBurstSize
-                       : webrtc::PacingController::kMaxBurstSize,
-        low_rtt_direct ? TimeDelta::Zero() : TimeDelta::Micros(500),
-        TimeDelta::Millis(burst_ms), data_rate, pad_rate);
+    const auto burst = SelectBurstProfile(
+        network_path_.load(std::memory_order_acquire),
+        pacing_max_frame_rate_.load(std::memory_order_relaxed),
+        update.pacer_config->low_rtt_direct);
+    paced_sender_->SetPacingConfig(burst, data_rate, pad_rate);
   }
 
   if (!update.probe_cluster_configs.empty() && task_queue_pacer_ &&

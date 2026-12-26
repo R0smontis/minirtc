@@ -1,7 +1,7 @@
 // Deterministic replay of the production send-side congestion controller.
 //
 // The harness drives the real CongestionControl (delay-based BWE, loss-based
-// BWE v2, probe controller, loss tracker) with a paced 8 Mbps video sender and
+// BWE v2, probe controller, loss tracker) with a paced video sender and
 // synthetic transport feedback. It deliberately separates these conditions:
 //
 //   * random loss with healthy delay/RTT but a high-capacity path (5-18%),
@@ -11,6 +11,7 @@
 //     control, so probe spacing cannot become a media delay trend,
 //   * near-demand strict policers (6.8 and 7.2 Mbps against 8 Mbps demand),
 //   * a 10 -> 6.8 -> 10 Mbps capacity step,
+//   * a public uplink dropping from 36 to 10 Mbps, with and without recovery,
 //   * real congestion (a 1 Mbps queue/tail-drop bottleneck),
 //   * a strict 1 Mbps policer (drop without queue delay) and 25% loss,
 //   * no feedback after a warm-up period.
@@ -70,6 +71,8 @@ struct Scenario {
   int64_t duration_ms = 30'000;
   int64_t feedback_interval_ms = 50;
   int64_t no_feedback_after_ms = -1;
+  // Isolate feedback-driven rate changes from the separate RTT timeout.
+  bool feedback_targets_only = false;
   bool closed_loop = true;    // sender follows the controller target
   double sender_scale = 0.94;
   int64_t max_send_bps = 8'000'000;
@@ -81,7 +84,9 @@ struct Scenario {
   // sustained media congestion.
   int64_t probe_queue_ramp_ms = 0;
   bool probe_disabled = false;
-  bool relay = false;        // use the relay starting bitrate/profile
+  NetworkPath path = NetworkPath::kLan;
+  int queue_ms = 200;
+  int bucket_packets = 2;
   // Optional step changes for capacity-drop/recovery replays. Times are
   // milliseconds after the start; the last matching step wins.
   int64_t step1_ms = -1;
@@ -91,6 +96,11 @@ struct Scenario {
 };
 
 struct Stats {
+  int64_t peak_target = 0;
+  int64_t peak_probe = 0;
+  int64_t sent_t28 = 0;
+  int64_t sent_at_40s = 0;
+  int64_t lost_at_40s = 0;
   int64_t t5 = 0;
   int64_t t10 = 0;
   int64_t t20 = 0;
@@ -153,7 +163,7 @@ class Replay {
         rng_(0x5EED1234ull),
         cc_(StartingBitrates{8'000'000, 1'500'000},
             /*disable_receiver_padding_probing=*/true),
-        target_bps_(scenario.relay ? 1'500'000 : 8'000'000),
+        target_bps_(scenario.path == NetworkPath::kRelay ? 1'500'000 : 8'000'000),
         send_credit_bytes_(0.0),
         next_seq_(1),
         start_ms_(1'000'000),
@@ -161,17 +171,17 @@ class Replay {
 
   Stats Run() {
     window_start_ms_ = start_ms_;
-    if (scenario_.relay) {
-      auto update =
-          cc_.SetRelayPath(true, Timestamp::Millis(start_ms_), true);
-      ScheduleProbes(update, start_ms_);
+    cc_.SetNetworkPath(scenario_.path, Timestamp::Millis(start_ms_));
+    if (scenario_.path == NetworkPath::kPublicDirect) {
+      cc_.SetMaxTotalAllocatedBitrate(
+          DataRate::BitsPerSec(scenario_.max_send_bps));
     }
     NetworkAvailability available;
     available.network_available = true;
     available.at_time = Timestamp::Millis(start_ms_);
     auto availability_update = cc_.OnNetworkAvailability(available);
-    ScheduleProbes(availability_update, start_ms_);
-    Process(0);
+    Apply(availability_update, start_ms_);
+    Process(start_ms_);
 
     const int64_t end = start_ms_ + scenario_.duration_ms;
     for (int64_t now = start_ms_; now < end; ++now) {
@@ -186,12 +196,18 @@ class Replay {
     ProcessInterval msg;
     msg.at_time = Timestamp::Millis(now);
     auto update = cc_.OnProcessInterval(msg);
-    ScheduleProbes(update, now);
+    if (scenario_.feedback_targets_only) update.target_rate.reset();
+    Apply(update, now);
   }
 
-  void ScheduleProbes(const NetworkControlUpdate& update, int64_t now) {
+  void Apply(const NetworkControlUpdate& update, int64_t now) {
+    if (update.target_rate) {
+      target_bps_ = std::max<int64_t>(5000, update.target_rate->target_rate.bps());
+      stats_.peak_target = std::max(stats_.peak_target, target_bps_);
+    }
     if (scenario_.probe_disabled) return;
     for (const auto& config : update.probe_cluster_configs) {
+      stats_.peak_probe = std::max(stats_.peak_probe, config.target_data_rate.bps());
       if (!scheduled_probe_ids_.insert(config.id).second) continue;
       ScheduledProbe p;
       p.id = config.id;
@@ -248,7 +264,7 @@ class Replay {
         }
       } else {
         const int64_t capacity_bytes_per_ms = capacity_bps / 8000;
-        if (queue_bytes_ + kPacketBytes <= capacity_bytes_per_ms * 200) {
+        if (queue_bytes_ + kPacketBytes <= capacity_bytes_per_ms * scenario_.queue_ms) {
           queue_bytes_ += kPacketBytes;
           queue_delay_ms =
               queue_bytes_ / std::max<int64_t>(1, capacity_bytes_per_ms);
@@ -309,19 +325,19 @@ class Replay {
   void EmitFeedback(int64_t now) {
     TransportPacketsFeedback feedback;
     feedback.feedback_time = Timestamp::Millis(now);
-    feedback.data_in_flight = DataSize::Bytes(outstanding_bytes_);
-    // A packet is reportable once its one-way delay has elapsed. Lost packets
-    // are reported with a plus-infinite receive time, exactly like RFC 8888.
-    const Timestamp cutoff =
-        Timestamp::Millis(now - scenario_.rtt_ms / 2 - 1);
-    int64_t acked_bytes = 0;
+    // 'now' is sender time. Include the report's return journey as well as
+    // the packet's forward journey, while keeping receiver timestamps intact.
+    const Timestamp cutoff = Timestamp::Millis(now - scenario_.rtt_ms);
+    const Timestamp report_time =
+        cutoff + TimeDelta::Millis(scenario_.rtt_ms / 2);
+    int64_t reported_bytes = 0;
     for (auto it = in_flight_.begin(); it != in_flight_.end();) {
       if (it->send_time > cutoff) break;
       // A probe burst absorbed by a shallow queue arrives after the feedback
       // that would otherwise cover its send time. Keep it in flight until the
       // arrival actually happens; reporting a future receive time would make
       // the receive-rate sample meaningless.
-      if (it->received && it->receive_time > Timestamp::Millis(now)) {
+      if (it->received && it->receive_time > report_time) {
         ++it;
         continue;
       }
@@ -337,19 +353,18 @@ class Replay {
       }
       if (it->received) {
         result.receive_time = it->receive_time;
-        acked_bytes += kPacketBytes;
       }
+      // A final loss report also retires the packet from bytes in flight.
+      reported_bytes += kPacketBytes;
       feedback.packet_feedbacks.push_back(result);
       it = in_flight_.erase(it);
     }
-    outstanding_bytes_ -= acked_bytes;
+    outstanding_bytes_ -= reported_bytes;
+    feedback.data_in_flight = DataSize::Bytes(outstanding_bytes_);
     if (feedback.packet_feedbacks.empty()) return;
 
     auto update = cc_.OnTransportPacketsFeedback(std::move(feedback));
-    ScheduleProbes(update, now);
-    if (update.target_rate) {
-      target_bps_ = std::max<int64_t>(5000, update.target_rate->target_rate.bps());
-    }
+    Apply(update, now);
   }
 
   void OnTick(int64_t now) {
@@ -370,7 +385,8 @@ class Replay {
     if (capacity_bps > 0) {
       if (scenario_.no_queue) {
         policer_credit_bytes_ = std::min<int64_t>(
-            kPacketBytes * 2, policer_credit_bytes_ + capacity_bps / 8000);
+            kPacketBytes * scenario_.bucket_packets,
+            policer_credit_bytes_ + capacity_bps / 8000);
       } else {
         queue_bytes_ =
             std::max<int64_t>(0, queue_bytes_ - capacity_bps / 8000);
@@ -416,12 +432,15 @@ class Replay {
         stats_.total_t20 = total_bps;
         stats_.probe_t20 = probe_bps;
       }
+      if (sample == 28'000) stats_.sent_t28 = sent_media_bps;
       if (sample == 30'000) {
         stats_.sent_t30 = sent_media_bps;
         stats_.total_t30 = total_bps;
         stats_.delivered_t30 = delivered_bps;
       }
       if (sample == 40'000) {
+        stats_.sent_at_40s = stats_.sent;
+        stats_.lost_at_40s = stats_.lost;
         stats_.sent_t40 = sent_media_bps;
         stats_.total_t40 = total_bps;
         stats_.delivered_t40 = delivered_bps;
@@ -508,6 +527,74 @@ Stats Run(const Scenario& scenario) {
 }  // namespace
 
 int main() {
+  // Test ACK-driven growth in isolation and with capacity probes enabled.
+  struct PublicPath {
+    const char* name;
+    bool policer;
+    bool probes;
+    int rtt_ms;
+    bool recovers;
+  };
+  constexpr PublicPath paths[] = {
+      {"public-queue", false, false, 10, true},
+      {"public-policer", true, false, 10, true},
+      {"public-probes", false, true, 10, true},
+      {"public-long-rtt", false, true, 140, true},
+      {"public-held", false, true, 10, false},
+  };
+  for (const auto& path : paths) {
+    Scenario s;
+    s.name = path.name;
+    s.path = NetworkPath::kPublicDirect;
+    s.rtt_ms = path.rtt_ms;
+    s.max_send_bps = 60 * kBps;
+    s.capacity_bps = 36 * kBps;
+    s.step1_ms = 22'000;
+    s.capacity_after_step1_bps = 10 * kBps;
+    s.step2_ms = path.recovers ? 28'500 : -1;
+    s.capacity_after_step2_bps = 36 * kBps;
+    s.duration_ms = 51'000;
+    s.no_queue = path.policer;
+    s.queue_ms = 22;
+    s.bucket_packets = 10;
+    s.feedback_interval_ms = 25;
+    s.probe_disabled = !path.probes;
+    const Stats st = Run(s);
+    Expect(st.delivered_t20 >= 27 * kBps, s.name, "fills initial path",
+           st.delivered_t20, 27 * kBps);
+    Expect(st.sent_t28 < 12 * kBps, s.name, "backs off", st.sent_t28, 12 * kBps);
+    if (path.recovers) {
+      const auto recovered = std::min(st.delivered_t40, st.delivered_t50);
+      Expect(recovered >= 26 * kBps, s.name, "recovers above 26 Mbps",
+             recovered, 26 * kBps);
+    } else {
+      const auto sent = std::max(st.sent_t40, st.sent_t50);
+      Expect(sent <= 11 * kBps, s.name, "respects sustained bottleneck",
+             sent, 11 * kBps);
+      Expect(st.delivered_t50 >= 7 * kBps, s.name, "uses remaining capacity",
+             st.delivered_t50, 7 * kBps);
+    }
+    Expect(st.lost * 100 < st.sent * 4, s.name, "bounded loss during steps",
+           st.lost, st.sent * 4 / 100);
+    const auto tail_lost = st.lost - st.lost_at_40s;
+    const auto tail_sent = st.sent - st.sent_at_40s;
+    Expect(tail_lost * 100 < tail_sent, s.name, "settled loss below 1%",
+           tail_lost, tail_sent / 100);
+  }
+
+  {
+    Scenario s;
+    s.name = "public-user-cap";
+    s.path = NetworkPath::kPublicDirect;
+    s.max_send_bps = 33 * kBps;
+    s.duration_ms = 21'000;
+    const Stats st = Run(s);
+    Expect(st.peak_target <= s.max_send_bps && st.peak_probe <= s.max_send_bps,
+           s.name, "probe and target obey cap",
+           std::max(st.peak_target, st.peak_probe), s.max_send_bps);
+    Expect(st.delivered_t20 >= 28 * kBps, s.name, "uses available budget",
+           st.delivered_t20, 28 * kBps);
+  }
   // A static desktop encodes well below the controller target. With a healthy
   // path this is application-limited, not network-limited: the target must not
   // be ratcheted down to the encoder's output rate.
@@ -615,7 +702,7 @@ int main() {
     Scenario s;
     s.name = "relay-random-10";
     s.loss = 0.10;
-    s.relay = true;
+    s.path = NetworkPath::kRelay;
     s.duration_ms = 60'000;
     const Stats st = Run(s);
     Expect(st.sent_t20 >= 1 * kBps, s.name, "sent@20s >= 1Mbps", st.sent_t20,
@@ -759,12 +846,23 @@ int main() {
     Scenario s;
     s.name = "no-feedback";
     s.no_feedback_after_ms = 5000;
+    s.feedback_targets_only = true;
     const Stats st = Run(s);
     Expect(st.sent_t20 <= st.sent_t5 + 500'000, s.name,
            "sent@20s <= sent@5s + 0.5Mbps", st.sent_t20,
            st.sent_t5 + 500'000);
     Expect(st.sent_t20 >= 5 * kBps, s.name, "sent@20s >= 5Mbps", st.sent_t20,
            5 * kBps);
+    // Also consume the timer updates as the real sender does. After three
+    // seconds without a report RTT backoff must win over public recovery.
+    s.name = "public-timeout";
+    s.path = NetworkPath::kPublicDirect;
+    s.feedback_targets_only = false;
+    s.max_send_bps = 33 * kBps;
+    const Stats timeout = Run(s);
+    Expect(timeout.t20 < timeout.t10 && timeout.t10 < timeout.t5,
+           s.name, "timer reduces target while ACKs are absent",
+           timeout.t20, timeout.t5);
   }
 
   // Clean path with the same 8 Mbps demand: the media send must stay at the

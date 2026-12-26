@@ -79,9 +79,7 @@ bool IsPrivateOrLinkLocalV6(const uint8_t bytes[16]) {
   return ula || link_local || loopback;
 }
 
-bool IsLanDirectPair(bool direct_policy_enabled, const NiceCandidate& local,
-                     const NiceCandidate& remote) {
-  if (direct_policy_enabled) return true;
+bool IsLanDirectPair(const NiceCandidate& local, const NiceCandidate& remote) {
   if (local.type != NICE_CANDIDATE_TYPE_HOST ||
       remote.type != NICE_CANDIDATE_TYPE_HOST)
     return false;
@@ -636,7 +634,10 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
   LOG_DEBUG("Selected ICE addresses: local={} remote={}", local_address, remote_address);
   const bool relay = local->type == NICE_CANDIDATE_TYPE_RELAYED ||
                      remote->type == NICE_CANDIDATE_TYPE_RELAYED;
-  const bool lan = !relay && IsLanDirectPair(direct_policy_.enabled(), *local, *remote);
+  // Manual IP sessions keep their direct-session UI/profile, even for a
+  // public address. Only a local candidate pair qualifies for LAN bursts.
+  const bool local_pair = !relay && IsLanDirectPair(*local, *remote);
+  const bool lan = !relay && (direct_policy_.enabled() || local_pair);
   const TraversalType next =
       relay ? TraversalType::TRelay : (lan ? TraversalType::TLan : TraversalType::TP2P);
   TraversalType previous;
@@ -681,7 +682,9 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
     // and outstanding exchanges from the previous path, even for P2P -> P2P.
     receiver_rtt_.Reset();
     ice_transport_controller_->ResetTransportClockOffset();
-    ice_transport_controller_->SetRelayPath(relay);
+    ice_transport_controller_->SetNetworkPath(
+        relay ? NetworkPath::kRelay
+              : (local_pair ? NetworkPath::kLan : NetworkPath::kPublicDirect));
   }
   MiniRtcNetTrafficStats net_traffic_stats{};
   net_traffic_stats.srtp_active = ice_transport_controller_ &&

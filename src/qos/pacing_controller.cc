@@ -254,12 +254,12 @@ void PacingController::SetTransportOverhead(DataSize overhead_per_packet) {
   transport_overhead_per_packet_ = overhead_per_packet;
 }
 
-void PacingController::SetPacingConfig(DataSize max_burst_size,
-                                        TimeDelta send_burst_interval,
-                                        DataRate pacing_rate,
-                                        DataRate padding_rate) {
-  SetMaxBurstSize(max_burst_size);
-  SetSendBurstInterval(send_burst_interval);
+void PacingController::SetPacingConfig(BurstConfig burst,
+                                       DataRate pacing_rate,
+                                       DataRate padding_rate) {
+  SetMaxBurstSize(burst.bytes);
+  SetSendBurstInterval(burst.interval);
+  allow_catch_up_ = burst.allow_catch_up;
   SetPacingRates(pacing_rate, padding_rate);
 }
 
@@ -477,6 +477,10 @@ void PacingController::ProcessPackets() {
     return;
   }
 
+  // A delayed wake-up must not replay several missed WAN batches at once.
+  // Only outstanding debt is repaid. No unused credit carries forward.
+  if (!allow_catch_up_ && !prober_.is_probing() && target_send_time < now)
+    target_send_time = now;
   TimeDelta elapsed_time = UpdateTimeAndGetElapsed(target_send_time);
   if (elapsed_time > TimeDelta::Zero()) {
     UpdateBudgetWithElapsedTime(elapsed_time);

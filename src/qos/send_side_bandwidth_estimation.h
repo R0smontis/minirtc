@@ -77,7 +77,13 @@ class SendSideBandwidthEstimation {
   SendSideBandwidthEstimation();
   ~SendSideBandwidthEstimation();
 
-  void OnRouteChange(double loss_recovery_max_increase = 1.3);
+  void OnRouteChange(double loss_recovery_max_increase = 1.3,
+                     bool public_direct = false);
+  // Only live, non-probe delivery can earn a faster-than-additive step.
+  DataRate PublicDirectIncrease(Timestamp now, DataSize delivered,
+                                bool healthy, BandwidthUsage delay_state,
+                                DataRate limit);
+  void ResetDirectRecovery();
 
   DataRate target_rate() const;
   LossBasedState loss_based_state() const;
@@ -178,6 +184,19 @@ class SendSideBandwidthEstimation {
   float loss_test_baseline_loss_ = 0.0f;
   float loss_test_lowest_loss_ = 1.0f;
   std::optional<DataRate> rate_ceiling_;
+  bool public_direct_ = false;
+  struct DirectRecovery {
+    Timestamp last_feedback = Timestamp::MinusInfinity();
+    Timestamp start = Timestamp::MinusInfinity();
+    DataSize bytes = DataSize::Zero();
+    DataRate proven = DataRate::Zero();
+    Timestamp proven_at = Timestamp::MinusInfinity();
+    DataRate saturation = DataRate::PlusInfinity();
+    Timestamp saturation_until = Timestamp::MinusInfinity();
+    std::optional<DataRate> previous_ceiling;
+    Timestamp trial_until = Timestamp::MinusInfinity();
+    Timestamp retry_after = Timestamp::MinusInfinity();
+  } direct_;
   DataRate last_logged_target_;
   DataRate min_bitrate_configured_;
   DataRate max_bitrate_configured_;

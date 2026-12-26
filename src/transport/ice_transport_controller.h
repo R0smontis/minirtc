@@ -195,7 +195,7 @@ class IceTransportController
   void FullIntraRequestAllVideoStreams();
 
   void UpdateNetworkAvaliablity(bool network_available);
-  void SetRelayPath(bool relay_path);
+  void SetNetworkPath(NetworkPath path);
 
   int DecryptIncomingPacket(uint8_t* buffer, int* size, uint32_t* out_ssrc);
 
@@ -829,8 +829,7 @@ class IceTransportController
   void LogVideoSendStages() const;
   // Shared field list for the teardown INFO and the one-shot stall WARN.
   static std::string FormatVideoSendStageFields(const StreamContext& context);
-  // -1 means ICE has not selected a pair yet, 0 direct, 1 relay.
-  std::atomic<int> relay_path_state_{-1};
+  std::atomic<NetworkPath> network_path_{NetworkPath::kUnknown};
   std::atomic<int> pacing_max_frame_rate_{60};
   uint64_t cc_route_id_ = 0;      // Accessed only on task_queue_cc_.
   double cwnd_reduce_ratio_ = 0;  // Protected by stream_senders_mutex_.
