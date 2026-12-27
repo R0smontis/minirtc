@@ -31,11 +31,13 @@ MiniRtcConnection::MiniRtcConnection(std::shared_ptr<SystemClock> clock,
   const bool sends = managed || !media_stream_ids_.video.empty();
   const bool receives = managed || callbacks_.on_receive_video_frame;
 #if defined(__ANDROID__)
-  const bool android_hevc_decoder_available =
-      !FindAndroidCodecs(VideoCodecType::H265, false).empty() ||
-      !FindAndroidCodecs(VideoCodecType::H265, false, 0, 0, true).empty();
-  if (!callbacks_.on_receive_encoded_video && receives &&
-      android_hevc_decoder_available) {
+  // Android HEVC is decode-only. Both directions share the negotiated
+  // payload, even when the desktop prefers HEVC and we requested H.264.
+  // Check registered tracks: managed receive-only peers also have sends=true.
+  if (media_stream_ids_.video.empty() && receives &&
+      !callbacks_.on_receive_encoded_video &&
+      (!FindAndroidCodecs(VideoCodecType::H265, false).empty() ||
+       !FindAndroidCodecs(VideoCodecType::H265, false, 0, 0, true).empty())) {
     video_payload_types_.push_back(rtp::H265);
     if (info_.video_codec == MiniRtcVideoCodec::H265) preferred_video_pt_ = rtp::H265;
   }

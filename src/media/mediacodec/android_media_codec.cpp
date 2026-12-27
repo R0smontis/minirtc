@@ -14,6 +14,7 @@
 #include <map>
 
 #include "android_codec_support.h"
+#include "android_h264_output.h"
 #include "hevc_sps_chroma.h"
 
 namespace minirtc {
@@ -59,21 +60,7 @@ std::vector<uint8_t> Av1Config(const uint8_t* p, size_t n) {
   return {p, p + n};
 }
 
-size_t FindStartCode(const uint8_t* data, size_t size, size_t from,
-                     size_t* code_size) {
-  for (size_t i = from; i + 3 <= size; ++i) {
-    if (data[i] || data[i + 1]) continue;
-    if (data[i + 2] == 1) {
-      *code_size = 3;
-      return i;
-    }
-    if (i + 4 <= size && !data[i + 2] && data[i + 3] == 1) {
-      *code_size = 4;
-      return i;
-    }
-  }
-  return size;
-}
+using android::FindStartCode;
 
 template <typename Visitor>
 bool VisitHevcNalus(const uint8_t* data, size_t size, Visitor&& visitor) {
@@ -139,6 +126,7 @@ struct AndroidCodecState {
   ANativeWindow* output_window = nullptr;
   int width = 0, height = 0, stride = 0, slice_height = 0, color = 0;
   int crop_left = 0, crop_top = 0, crop_right = 0, crop_bottom = 0;
+  android::H264Output h264_output;
   std::vector<uint8_t> csd;
   std::map<int64_t, Pending> pending;
   void Stop() {
@@ -222,16 +210,13 @@ void ReadOutputFormat(AndroidCodecState& s) {
   }
   if (s.encoder) {
     if (s.type == VideoCodecType::H264) {
-      std::vector<uint8_t> csd;
       for (const char* key : {"csd-0", "csd-1"}) {
         void* data = nullptr;
         size_t size = 0;
         if (AMediaFormat_getBuffer(f.get(), key, &data, &size)) {
-          auto bytes = AnnexB(static_cast<uint8_t*>(data), size);
-          csd.insert(csd.end(), bytes.begin(), bytes.end());
+          s.h264_output.Configure(AnnexB(static_cast<uint8_t*>(data), size));
         }
       }
-      if (!csd.empty()) s.csd = std::move(csd);
     } else {
       void* data = nullptr;
       size_t size = 0;
@@ -312,8 +297,10 @@ std::function<void()> DrainOne(const std::shared_ptr<AndroidCodecState>& state,
   if (info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG) {
     if (s.encoder && info.size) {
       auto* p = buffer + info.offset;
-      s.csd = s.type == VideoCodecType::H264 ? AnnexB(p, info.size)
-                                             : Av1Config(p, info.size);
+      if (s.type == VideoCodecType::H264)
+        s.h264_output.Configure(AnnexB(p, info.size));
+      else
+        s.csd = Av1Config(p, info.size);
     }
     discard();
     return [] {};
@@ -330,11 +317,12 @@ std::function<void()> DrainOne(const std::shared_ptr<AndroidCodecState>& state,
     auto bytes = s.type == VideoCodecType::H264
                      ? AnnexB(p, info.size)
                      : std::vector<uint8_t>(p, p + info.size);
-    const bool key = (info.flags & 1 /* BUFFER_FLAG_KEY_FRAME, API 21 */) != 0;
-    if (key && !s.csd.empty())
-      bytes.insert(bytes.begin(), s.csd.begin(), s.csd.end());
+    bool key = (info.flags & 1 /* BUFFER_FLAG_KEY_FRAME, API 21 */) != 0;
     discard();
-    if (bytes.empty()) {
+    if (s.type == VideoCodecType::AV1 && key && !s.csd.empty())
+      bytes.insert(bytes.begin(), s.csd.begin(), s.csd.end());
+    if (bytes.empty() || (s.type == VideoCodecType::H264 &&
+                          !s.h264_output.Prepare(bytes, key))) {
       s.failed = true;
       return {};
     }
