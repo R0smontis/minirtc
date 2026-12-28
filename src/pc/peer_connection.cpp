@@ -1153,6 +1153,17 @@ int PeerConnection::SendReliableDataFrame(const char* data, size_t size,
   return 0;
 }
 
+int PeerConnection::SendEncodedH264ToPeer(
+    const MiniRtcEncodedH264& frame, const char* stream_id,
+    const std::string& remote_id, MiniRtcEncoderFeedback& feedback) {
+  std::shared_lock lock(peer_connection_map_mutex_);
+  auto it = peer_connection_map_.find(remote_id);
+  if (it == peer_connection_map_.end() || !it->second ||
+      (host_admission_required_ &&
+       !it->second->host_admitted.load(std::memory_order_acquire))) return -1;
+  return it->second->SendEncodedH264(frame, stream_id, feedback);
+}
+
 int PeerConnection::SendVideoFrameToPeer(const MiniRtcVideoFrame* video_frame,
                                          const char* stream_id,
                                          const char* remote_peer_id,

@@ -155,6 +155,8 @@ class PeerConnection {
   int SendReliableDataFrame(const char* data, size_t size,
                             const char* stream_id);
 
+  int SendEncodedH264ToPeer(const MiniRtcEncodedH264& frame, const char* stream_id,
+                            const std::string& remote_id, MiniRtcEncoderFeedback& feedback);
   int SendVideoFrameToPeer(const MiniRtcVideoFrame* video_frame,
                            const char* stream_id, const char* remote_peer_id,
                            size_t remote_peer_id_size);

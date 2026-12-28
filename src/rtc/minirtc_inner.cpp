@@ -445,6 +445,24 @@ int MiniRtcSendReliableDataFrame(MiniRtcPeerPtr* peer_ptr, const char* data,
   return 0;
 }
 
+int MiniRtcSendEncodedH264ToPeer(
+    MiniRtcPeerPtr* peer, const MiniRtcEncodedH264* frame, const char* stream_id,
+    const char* remote_id, size_t remote_id_size, MiniRtcEncoderFeedback* feedback) {
+  if (!feedback) return -1;
+  *feedback = {};
+  if (!peer || !peer->peer_connection || !stream_id || !*stream_id ||
+      !remote_id || !remote_id_size || !frame || !frame->data ||
+      frame->size < 4 || frame->size > 16 * 1024 * 1024 ||
+      !frame->width || !frame->height || ((frame->width | frame->height) & 1) ||
+      frame->width > 8192 || frame->height > 8192 ||
+      frame->data[0] || frame->data[1] ||
+      (frame->data[2] != 1 && (frame->data[2] || frame->data[3] != 1))) {
+    return -1;
+  }
+  return peer->peer_connection->SendEncodedH264ToPeer(
+      *frame, stream_id, std::string(remote_id, remote_id_size), *feedback);
+}
+
 int MiniRtcSendVideoFrameToPeer(MiniRtcPeerPtr* peer_ptr,
                                 const MiniRtcVideoFrame* video_frame,
                                 const char* stream_id,

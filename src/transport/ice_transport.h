@@ -121,6 +121,8 @@ class IceTransport {
 
   int SetTransmissionId(const std::string& transmission_id);
 
+  int SendEncodedH264(const MiniRtcEncodedH264& frame, const std::string& channel,
+                      MiniRtcEncoderFeedback& feedback);
   int SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                      const std::string& stream_name);
 

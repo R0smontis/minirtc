@@ -1106,6 +1106,76 @@ bool IceTransportController::CheckStreamContext(
   return true;
 }
 
+int IceTransportController::SendEncodedH264(const MiniRtcEncodedH264& input,
+                                            const std::string& channel,
+                                            MiniRtcEncoderFeedback& feedback) {
+  std::unique_lock lock(stream_senders_mutex_);
+  auto it = stream_senders_.find(channel);
+  if (!is_running_.load() || video_codec_type_ != VideoCodecType::H264 ||
+      it == stream_senders_.end() || !it->second ||
+      !CheckStreamContext(channel, it->second, StreamType::kVideo)) return -1;
+  auto context = it->second;
+  const auto generation = context->video_settings_generation;
+  const int64_t now = clock_->CurrentTimeMs();
+  context->last_capture_time = now;
+  ++context->video_stage_in_total;
+  ++context->capture_input_frame_total;
+  feedback.target_bitrate_bps =
+      context->desired_target_bitrate.value_or(media_config_.init_bitrate);
+
+  // An already encoded P frame cannot be dropped like a raw picture. Bound
+  // latency at the pacer, then start a new chain before admitting any deltas.
+  const bool relay = network_path_.load() == NetworkPath::kRelay;
+  const bool congested = paced_sender_ &&
+      (paced_sender_->ExpectedQueueTime() >= TimeDelta::Millis(DesktopFrameAdmissionQueueMs(relay)) ||
+       paced_sender_->OldestPacketWaitTime() >= TimeDelta::Millis(DesktopPacerQueueLimitMs(relay)));
+  if (video_send_paused_ || !media_transport_ready_.load() ||
+      feedback.target_bitrate_bps <= 0 || congested) {
+    if (congested) ++context->video_stage_drop_pacer_total;
+    context->external_needs_idr = true;
+    return 1;
+  }
+  if (context->source_width != static_cast<int>(input.width) ||
+      context->source_height != static_cast<int>(input.height))
+    context->external_needs_idr = true;
+  if (context->external_needs_idr && !input.idr) {
+    feedback.request_idr = true;
+    return 1;
+  }
+  {
+    std::lock_guard force_lock(force_i_frame_streams_mutex_);
+    const bool pending = force_i_frame_streams_.erase(channel) != 0;
+    feedback.request_idr = (b_force_i_frame_.exchange(false) || pending) && !input.idr;
+  }
+  context->external_needs_idr = false;
+  context->target_width = context->source_width = input.width;
+  context->target_height = context->source_height = input.height;
+  context->video_rate_control.OnEncoderInput(now);
+  ++context->video_stage_encode_calls_total;
+  ++context->video_stage_encode_callbacks_total;
+  lock.unlock();
+
+  const int64_t encoded_us = clock_->CurrentTimeUs();
+  EncodedFrame frame(input.data, input.size, input.width, input.height);
+  frame.SetCapturedTimestamp(input.captured_timestamp_us > 0 &&
+                             input.captured_timestamp_us <= encoded_us
+                                 ? input.captured_timestamp_us : encoded_us);
+  frame.SetEncodedTimestamp(encoded_us);
+  frame.SetEncodedWidth(input.width);
+  frame.SetEncodedHeight(input.height);
+  frame.SetFrameType(input.idr ? kVideoFrameKey : kVideoFrameDelta);
+  // Same RTP packetizer, SRTP, repair, rate accounting and pacing as internal codecs.
+  bool submitted = false;
+  OnVideoEncoded(channel, context, 0, false, frame, generation, &submitted);
+  if (!submitted) {
+    lock.lock();
+    context->external_needs_idr = true;
+    feedback.request_idr = true;
+    return 1;
+  }
+  return 0;
+}
+
 int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
                                       const std::string& channel_name) {
   if (!is_running_.load()) {
@@ -3303,7 +3373,7 @@ int IceTransportController::OnVideoEncoded(
     const std::string& channel_name,
     const std::shared_ptr<StreamContext>& context, int queue_delay_ms,
     bool measure_encode_delay, const EncodedFrame& encoded_frame,
-    uint64_t settings_generation) {
+    uint64_t settings_generation, bool* submitted) {
   if (!is_running_.load()) {
     return -1;
   }
@@ -3508,6 +3578,7 @@ int IceTransportController::OnVideoEncoded(
       encoded_ms > 0 && encoded_ms <= now_ms ? encoded_ms : now_ms,
       encoded_frame.FrameType() == VideoFrameType::kVideoFrameKey);
   const int result = context->transceiver->SendVideo(encoded_frame);
+  if (submitted) *submitted = result >= 0;
   if (result < 0) {
     context->video_send_diagnostics.OnPacketDiscarded(
         encoded_frame.CapturedTimestamp());

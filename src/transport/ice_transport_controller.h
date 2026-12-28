@@ -167,6 +167,8 @@ class IceTransportController
   uint32_t AddDataReceiveChannel(const std::string& channel_name, uint32_t ssrc,
                                  bool reliable = false);
 
+  int SendEncodedH264(const MiniRtcEncodedH264& frame, const std::string& channel,
+                      MiniRtcEncoderFeedback& feedback);
   int SendVideo(const MiniRtcVideoFrame* video_frame,
                 const std::string& channel_name);
   int SendAudio(const MiniRtcAudioFrame* audio_frame,
@@ -329,6 +331,7 @@ class IceTransportController
     int source_height = 0;  // aspect-ratio anchor for further adaptation
     std::optional<int64_t> last_active_time;
     std::optional<int64_t> last_capture_time;
+    bool external_needs_idr = true;
     std::optional<int> desired_target_bitrate;
     std::optional<int> applied_target_bitrate;
     int64_t last_bitrate_write_ms = 0;
@@ -729,7 +732,7 @@ class IceTransportController
                      const std::shared_ptr<StreamContext>& context,
                      int queue_delay_ms, bool measure_encode_delay,
                      const EncodedFrame& encoded_frame,
-                     uint64_t settings_generation);
+                     uint64_t settings_generation, bool* submitted = nullptr);
 
   // D6a dynamic FPS-cap ladder helpers. All require the stream-senders lock.
   // EffectiveFrameRateCap resolves the cap a stream should run at right now:

@@ -378,6 +378,22 @@ typedef struct {
   uint64_t decode_start_timestamp;
 } MiniRtcVideoFrame;
 
+/// One complete H.264 Annex B access unit from an external encoder. Include
+/// SPS and PPS on each IDR. All storage is borrowed until the call returns.
+struct MiniRtcEncodedH264 {
+  const uint8_t* data;
+  size_t size;
+  uint32_t width, height;
+  int64_t captured_timestamp_us;
+  bool idr;
+};
+
+/// Apply feedback to subsequent frames, including when admission was deferred.
+struct MiniRtcEncoderFeedback {
+  int target_bitrate_bps = 0;
+  bool request_idr = false;
+};
+
 /// 10 ms of 48 kHz signed 16-bit interleaved PCM. Stereo sessions (both peers
 /// advertising a=x-minirtc-audio-stereo) carry 2-channel frames of 960 samples
 /// (1920 bytes); mono sessions keep the legacy 480-sample (960-byte) shape.
@@ -1028,6 +1044,14 @@ MINIRTC_API int MiniRtcSendVideoFrame(
 MINIRTC_API int MiniRtcSendVideoFrameToPeer(MiniRtcPeerPtr* peer_ptr,
     const MiniRtcVideoFrame* video_frame, const char* stream_id, const char* remote_peer_id,
     size_t remote_peer_id_size);
+
+/// Submit one externally encoded access unit to an admitted H.264 peer.
+/// Returns 0 on submission, 1 when blocked (wait for feedback, resume with
+/// an IDR), negative on invalid input, missing peer or codec mismatch.
+/// Serial calls only for a given stream. Never mix raw and encoded inputs.
+MINIRTC_API int MiniRtcSendEncodedH264ToPeer(
+    MiniRtcPeerPtr* peer, const MiniRtcEncodedH264* frame, const char* stream_id,
+    const char* remote_id, size_t remote_id_size, MiniRtcEncoderFeedback* feedback);
 
 /** Apply live outgoing video settings to one connected peer without
  * reconnecting. Returns 0 when applied, -1 for invalid settings, an unknown

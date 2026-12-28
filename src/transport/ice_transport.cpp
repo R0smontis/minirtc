@@ -2018,6 +2018,14 @@ std::vector<rtp::PAYLOAD_TYPE> IceTransport::GetNegotiatedCapabilities() {
   return {negotiated_video_pt_, negotiated_audio_pt_, negotiated_data_pt_};
 }
 
+int IceTransport::SendEncodedH264(const MiniRtcEncodedH264& frame,
+                                  const std::string& channel,
+                                  MiniRtcEncoderFeedback& feedback) {
+  if (!remote_accepts_video_.load() || !component_state_tracker_.IsUsable() ||
+      !ice_transport_controller_) return -1;
+  return ice_transport_controller_->SendEncodedH264(frame, channel, feedback);
+}
+
 int IceTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                                  const std::string& stream_name) {
   if (!remote_accepts_video_.load(std::memory_order_relaxed)) return -1;

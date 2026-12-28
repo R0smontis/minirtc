@@ -133,6 +133,12 @@ int MiniRtcConnection::Init() {
   return 0;
 }
 
+int MiniRtcConnection::SendEncodedH264(const MiniRtcEncodedH264& frame,
+                                       const char* stream_id,
+                                       MiniRtcEncoderFeedback& feedback) {
+  return ice_transport_ ? ice_transport_->SendEncodedH264(frame, stream_id, feedback) : -1;
+}
+
 int MiniRtcConnection::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                                       const char* stream_id) {
   if (!ice_transport_) {

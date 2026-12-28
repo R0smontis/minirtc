@@ -117,6 +117,8 @@ class ConnectionInterface {
 
   virtual int ReleaseAllIceTransmission() = 0;
 
+  virtual int SendEncodedH264(const MiniRtcEncodedH264&, const char*,
+                              MiniRtcEncoderFeedback&) { return -1; }
   virtual int SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                              const char* stream_id) = 0;
   virtual int RequestVideoKeyFrame(const char* stream_id) = 0;

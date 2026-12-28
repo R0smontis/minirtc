@@ -26,26 +26,7 @@ int Field(AMediaFormat* f, const char* key, int fallback) {
   AMediaFormat_getInt32(f, key, &value);
   return value;
 }
-// MediaCodec normally emits Annex B. Normalize four-byte length prefixes too;
-// never forward avcC/invalid lengths as an RTP H.264 access unit.
-std::vector<uint8_t> AnnexB(const uint8_t* p, size_t n) {
-  if (!p || n < 4) return {};
-  if (p[0] == 0 && p[1] == 0 && (p[2] == 1 || (p[2] == 0 && p[3] == 1)))
-    return {p, p + n};
-  std::vector<uint8_t> result;
-  for (size_t offset = 0; offset < n;) {
-    if (n - offset < 4) return {};
-    size_t size = (uint32_t(p[offset]) << 24) |
-                  (uint32_t(p[offset + 1]) << 16) |
-                  (uint32_t(p[offset + 2]) << 8) | p[offset + 3];
-    offset += 4;
-    if (!size || size > n - offset) return {};
-    result.insert(result.end(), {0, 0, 0, 1});
-    result.insert(result.end(), p + offset, p + offset + size);
-    offset += size;
-  }
-  return result;
-}
+using android::AnnexB;
 std::vector<uint8_t> Av1Config(const uint8_t* p, size_t n) {
   if (!p || !n) return {};
   // Android CSD may be AV1CodecConfigurationRecord, whose four-byte av1C
