@@ -16,6 +16,8 @@
 #include "punch_scheduler.h"
 #include "stun/stunagent.h"
 
+#include <gio/gnetworking.h>
+
 namespace {
 using namespace minirtc;
 using namespace minirtc::punch;
@@ -885,6 +887,8 @@ void TestRelayThenDirect(Scenario scenario) {
 }  // namespace
 
 int main() {
+  // This fixture bypasses IceAgent, which normally initializes Winsock.
+  g_networking_init();
   TestDirectOnlyCandidatesAndUfrag();
   TestSignaledIceConfig();
   TestMultiAnchorDyadicWavesAndHandshake(true);
