@@ -5,6 +5,9 @@
 #include <cstring>
 #include <iterator>
 #include <vector>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 
 #include "common.h"
 #include "fir.h"
@@ -1380,6 +1383,13 @@ void RtpVideoReceiver::DispatchCompleteFrame(
   } else {
     frame->SetDecodeStartTimestamp(frame->ReceivedTimestamp());
   }
+  const int64_t submitted_ms = clock_->CurrentTime().ms();
+  if (first_decode_submission_ms_ < 0 ||
+      (frame->IsKeyFrame() && submitted_ms - last_decode_submission_ms_ >= 32)) {
+    // A recovery IDR after a gap also has to restart the output pipeline.
+    first_decode_submission_ms_ = submitted_ms;
+  }
+  last_decode_submission_ms_ = submitted_ms;
   // Pump can release several previously queued pictures in one pass.
   if (previous_skipped_) frame->SetSkipPresentation(false);
   previous_skipped_ = frame->SkipPresentation();
@@ -1435,7 +1445,20 @@ bool RtpVideoReceiver::Process() {
   MaybeRetryKeyFrameRequest();
 
   const bool direct = applied_relay_path_ == 0;
-  const auto admission_budget = VideoPlayoutBuffer::AdmissionBudgetMs(applied_max_frame_rate_, direct);
+  bool starting = false;
+  bool draining = false;
+#if defined(__APPLE__) && TARGET_OS_OSX
+  // A cold VideoToolbox setup can occupy the first output reservations
+  // longer than the ordinary direct admission budget. Preserve references
+  // through startup without delaying delivery or changing the jitter target.
+  const int64_t check_ms = clock_->CurrentTime().ms();
+  starting = first_decode_submission_ms_ < 0 ||
+             check_ms - first_decode_submission_ms_ < 200;
+  draining = last_decode_submission_ms_ >= 0 && check_ms - last_decode_submission_ms_ <=
+             2 * VideoPlayoutBuffer::DirectPathMaxTargetMs(applied_max_frame_rate_);
+#endif
+  const auto admission_budget = VideoPlayoutBuffer::AdmissionBudgetMs(
+      applied_max_frame_rate_, direct, starting, draining);
   while (!deferred_playout_.empty() && AdmitPlayoutFrame(*deferred_playout_.front())) {
     auto frame = std::move(deferred_playout_.front());
     deferred_playout_.pop_front();

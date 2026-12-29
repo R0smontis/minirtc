@@ -388,6 +388,12 @@ struct MiniRtcEncodedH264 {
   bool idr;
 };
 
+/// External Annex B access unit. HEVC random access units include VPS, SPS
+/// and PPS. Keep the legacy H.264 packet layout and symbol ABI unchanged.
+struct MiniRtcEncodedVideo : MiniRtcEncodedH264 {
+  MiniRtcVideoCodec codec = MiniRtcVideoCodec::H264;
+};
+
 /// Apply feedback to subsequent frames, including when admission was deferred.
 struct MiniRtcEncoderFeedback {
   int target_bitrate_bps = 0;
@@ -1045,10 +1051,13 @@ MINIRTC_API int MiniRtcSendVideoFrameToPeer(MiniRtcPeerPtr* peer_ptr,
     const MiniRtcVideoFrame* video_frame, const char* stream_id, const char* remote_peer_id,
     size_t remote_peer_id_size);
 
-/// Submit one externally encoded access unit to an admitted H.264 peer.
+/// Submit one externally encoded access unit matching the admitted peer's AVC/HEVC codec.
 /// Returns 0 on submission, 1 when blocked (wait for feedback, resume with
 /// an IDR), negative on invalid input, missing peer or codec mismatch.
 /// Serial calls only for a given stream. Never mix raw and encoded inputs.
+MINIRTC_API int MiniRtcSendEncodedVideoToPeer(
+    MiniRtcPeerPtr* peer, const MiniRtcEncodedVideo* frame, const char* stream_id,
+    const char* remote_id, size_t remote_id_size, MiniRtcEncoderFeedback* feedback);
 MINIRTC_API int MiniRtcSendEncodedH264ToPeer(
     MiniRtcPeerPtr* peer, const MiniRtcEncodedH264* frame, const char* stream_id,
     const char* remote_id, size_t remote_id_size, MiniRtcEncoderFeedback* feedback);

@@ -1,6 +1,10 @@
 #include "thread_base.h"
 
 #include "log.h"
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#include <pthread/qos.h>
+#endif
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -147,6 +151,8 @@ void ThreadBase::Run() {
   if (high_priority_) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
   }
+#elif defined(__APPLE__) && TARGET_OS_OSX
+  if (high_priority_) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
   while (running_) {
     std::chrono::milliseconds wait =

@@ -16,6 +16,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 
 #include "api/clock/clock.h"
 #include "api/transport/network_types.h"
@@ -30,6 +33,7 @@
 #include "congestion_control_feedback.h"
 #include "data_channel_receive.h"
 #include "data_channel_send.h"
+#include "encoded_frame_admission.h"
 #include "encoder_input_timing.h"
 #include "encoder_throughput_ceiling.h"
 #include "ice_agent.h"
@@ -167,7 +171,7 @@ class IceTransportController
   uint32_t AddDataReceiveChannel(const std::string& channel_name, uint32_t ssrc,
                                  bool reliable = false);
 
-  int SendEncodedH264(const MiniRtcEncodedH264& frame, const std::string& channel,
+  int SendEncodedVideo(const MiniRtcEncodedVideo& frame, const std::string& channel,
                       MiniRtcEncoderFeedback& feedback);
   int SendVideo(const MiniRtcVideoFrame* video_frame,
                 const std::string& channel_name);
@@ -286,6 +290,11 @@ class IceTransportController
   // not mistake those in-flight buffers for work queued on our CPU thread.
 #ifdef __ANDROID__
   static constexpr int kMaxPendingDecodeOutputs = 6;
+#elif defined(__APPLE__) && TARGET_OS_OSX
+  // VideoToolbox may release a pair of pictures on the same display tick.
+  // Allow the next decode to start during those callbacks. This does not
+  // increase the CPU task queue, playout delay, or require a prefill.
+  static constexpr int kMaxPendingDecodeOutputs = 3;
 #else
   static constexpr int kMaxPendingDecodeOutputs = kMaxDecodeBacklog;
 #endif
@@ -332,6 +341,7 @@ class IceTransportController
     std::optional<int64_t> last_active_time;
     std::optional<int64_t> last_capture_time;
     bool external_needs_idr = true;
+    EncodedFrameAdmission external_admission;
     std::optional<int> desired_target_bitrate;
     std::optional<int> applied_target_bitrate;
     int64_t last_bitrate_write_ms = 0;

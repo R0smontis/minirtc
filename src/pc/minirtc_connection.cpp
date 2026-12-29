@@ -1,5 +1,6 @@
 #include "minirtc_connection.h"
 
+#include <algorithm>
 #include <utility>
 
 #include "log.h"
@@ -28,15 +29,20 @@ MiniRtcConnection::MiniRtcConnection(std::shared_ptr<SystemClock> clock,
   // Direct peers register local send tracks and decoded-frame sinks separately.
   // Managed sessions can acquire either role after this connection is created.
   const bool managed = !info_.direct_policy.enabled();
-  const bool sends = managed || !media_stream_ids_.video.empty();
+  [[maybe_unused]] const bool sends = managed || !media_stream_ids_.video.empty();
   const bool receives = managed || callbacks_.on_receive_video_frame;
 #if defined(__ANDROID__)
-  // Android HEVC is decode-only. Both directions share the negotiated
-  // payload, even when the desktop prefers HEVC and we requested H.264.
-  // Check registered tracks: managed receive-only peers also have sends=true.
-  if (media_stream_ids_.video.empty() && receives &&
-      !callbacks_.on_receive_encoded_video &&
-      (!FindAndroidCodecs(VideoCodecType::H265, false).empty() ||
+  // The embedding Android host opts in only after checking a hardware HEVC
+  // Main Surface encoder. The internal raw encoder still only accepts AVC.
+  // An identity peer can also have receive callbacks registered.
+  const bool host = !media_stream_ids_.video.empty();
+  if (host) video_payload_types_ = {rtp::H264};
+  const bool offer_hevc = host
+      ? info_.hardware_acceleration && info_.video_codec == MiniRtcVideoCodec::H265
+      : receives;
+  if (offer_hevc && !callbacks_.on_receive_encoded_video &&
+      (!callbacks_.on_receive_video_frame ||
+       !FindAndroidCodecs(VideoCodecType::H265, false).empty() ||
        !FindAndroidCodecs(VideoCodecType::H265, false, 0, 0, true).empty())) {
     video_payload_types_.push_back(rtp::H265);
     if (info_.video_codec == MiniRtcVideoCodec::H265) preferred_video_pt_ = rtp::H265;
@@ -53,7 +59,9 @@ MiniRtcConnection::MiniRtcConnection(std::shared_ptr<SystemClock> clock,
     if (info_.video_codec == MiniRtcVideoCodec::H265) preferred_video_pt_ = rtp::H265;
   }
 #endif
-  if (info_.video_codec == MiniRtcVideoCodec::AV1) preferred_video_pt_ = rtp::AV1;
+  if (info_.video_codec == MiniRtcVideoCodec::AV1 &&
+      std::find(video_payload_types_.begin(), video_payload_types_.end(), rtp::AV1) !=
+          video_payload_types_.end()) preferred_video_pt_ = rtp::AV1;
 }
 
 MiniRtcConnection::~MiniRtcConnection() {}
@@ -133,10 +141,10 @@ int MiniRtcConnection::Init() {
   return 0;
 }
 
-int MiniRtcConnection::SendEncodedH264(const MiniRtcEncodedH264& frame,
+int MiniRtcConnection::SendEncodedVideo(const MiniRtcEncodedVideo& frame,
                                        const char* stream_id,
                                        MiniRtcEncoderFeedback& feedback) {
-  return ice_transport_ ? ice_transport_->SendEncodedH264(frame, stream_id, feedback) : -1;
+  return ice_transport_ ? ice_transport_->SendEncodedVideo(frame, stream_id, feedback) : -1;
 }
 
 int MiniRtcConnection::SendVideoFrame(const MiniRtcVideoFrame* video_frame,

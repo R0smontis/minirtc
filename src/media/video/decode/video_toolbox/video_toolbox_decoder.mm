@@ -223,6 +223,7 @@ class VideoToolboxDecoder::Impl {
     int64_t received_us;
     int64_t decode_start_us;
     std::function<void(const DecodedFrame*)> on_decoded;
+    bool reference_only = false;
   };
   static constexpr size_t kTimestampSlotCount = 64;
   static constexpr uintptr_t kTimestampSlotMask = kTimestampSlotCount - 1;
@@ -460,6 +461,13 @@ std::optional<int> VideoToolboxDecoder::Impl::DecodeLocked(
                          is_keyframe ? kCFBooleanFalse : kCFBooleanTrue);
   }
 
+  // An overdue delta is still needed as a reference for the next picture.
+  // Keep its decode reservation until VideoToolbox completes the submission.
+  bool reference_only = false;
+#if TARGET_OS_OSX
+  reference_only = native_video_output_ && frame.SkipPresentation() &&
+                   !is_keyframe && !frame.IsKeyFrame();
+#endif
   uintptr_t frame_id = 0;
   {
     std::lock_guard lock(timestamps_mutex_);
@@ -479,7 +487,7 @@ std::optional<int> VideoToolboxDecoder::Impl::DecodeLocked(
         timestamp_slots_[idx].value = {frame.CapturedTimestamp(),
                                        frame.ReceivedTimestamp(),
                                        frame.DecodeStartTimestamp(),
-                                       std::move(on_decoded)};
+                                       std::move(on_decoded), reference_only};
         next_timestamp_slot_ = (idx + 1) & kTimestampSlotMask;
         inserted = true;
         break;
@@ -497,7 +505,7 @@ std::optional<int> VideoToolboxDecoder::Impl::DecodeLocked(
           frame_id, FrameTimestamps{frame.CapturedTimestamp(),
                                     frame.ReceivedTimestamp(),
                                     frame.DecodeStartTimestamp(),
-                                    std::move(on_decoded)});
+                                    std::move(on_decoded), reference_only});
     }
   }
   // Decode the RExt synchronization picture synchronously so a rejected
@@ -507,8 +515,10 @@ std::optional<int> VideoToolboxDecoder::Impl::DecodeLocked(
        output_pixel_format_ == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange);
   const auto before = decoded_frame_count_.load();
   VTDecodeInfoFlags decode_flags = 0;
+  VTDecodeFrameFlags flags = verify_444 ? 0 : kVTDecodeFrame_EnableAsynchronousDecompression;
+  if (reference_only) flags |= kVTDecodeFrame_DoNotOutputFrame;
   status = VTDecompressionSessionDecodeFrame(decompression_session_, sample_buffer,
-                                             verify_444 ? 0 : kVTDecodeFrame_EnableAsynchronousDecompression,
+                                             flags,
                                              reinterpret_cast<void*>(frame_id), &decode_flags);
   if (status != noErr || (decode_flags & kVTDecodeInfo_FrameDropped)) {
     std::lock_guard lock(timestamps_mutex_);
@@ -745,7 +755,7 @@ void VideoToolboxDecoder::Impl::DecodeCallback(void* decompression_output_ref_co
     return;
   }
 
-  if (impl->session_needs_recovery_.load()) return;
+  if (impl->session_needs_recovery_.load() || timestamps.reference_only) return;
 
   if (!image_buffer) {
     LOG_ERROR("Decode callback received null image buffer");

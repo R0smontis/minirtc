@@ -32,7 +32,7 @@ class MiniRtcConnection : public ConnectionInterface {
 
   int ReleaseAllIceTransmission() override;
 
-  int SendEncodedH264(const MiniRtcEncodedH264& frame, const char* stream_id,
+  int SendEncodedVideo(const MiniRtcEncodedVideo& frame, const char* stream_id,
                       MiniRtcEncoderFeedback& feedback) override;
   int SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                      const char* stream_id) override;

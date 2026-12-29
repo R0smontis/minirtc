@@ -268,7 +268,14 @@ class VideoPlayoutBuffer {
 
   // Last resort only: after a broken chain, wait for an independent picture.
   // Unclassified routes and TURN retain their original repair budget.
-  static int AdmissionBudgetMs(int fps, bool direct) {
+  static int AdmissionBudgetMs(int fps, bool direct, bool starting = false,
+                               bool draining = false) {
+    // This bounds the age of already assembled pictures under decode pressure.
+    // No prefill: available pictures continue to go straight to the decoder.
+    if (starting && direct && fps >= 90) return 160;
+    // A decoder still advancing through references can catch up sooner
+    // than an IDR round trip. Never extend a stalled decoder's deadline.
+    if (draining && direct && fps >= 90) return 96;
     return direct ? std::max(64, 6 * DirectPathMaxTargetMs(fps)) : 200;
   }
 

@@ -41,6 +41,10 @@
 #include "any_invocable.h"
 #include "concurrentqueue.h"  // MoodyCamel's lock-free queue
 #include "log.h"
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#include <pthread/qos.h>
+#endif
 
 namespace minirtc {
 
@@ -156,6 +160,8 @@ class TaskQueueLockFree {
     if (high_priority_) {
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
+#elif defined(__APPLE__) && TARGET_OS_OSX
+    if (high_priority_) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
     TaskItem item;
     while (true) {

@@ -306,6 +306,8 @@ class RtpVideoReceiver : public ThreadBase {
   std::atomic<int64_t> last_complete_us_{0};
   std::atomic<int> received_fps_{-1};
   bool previous_skipped_ = false;  // Process() thread only
+  int64_t first_decode_submission_ms_ = -1;  // Process() thread only
+  int64_t last_decode_submission_ms_ = -1;
   bool env_disable_video_jitter_buffer_ = false;
   bool env_pin_playout_max_target_ = false;
   std::atomic<int> relay_path_request_{-1};

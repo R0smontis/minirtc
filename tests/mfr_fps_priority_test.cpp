@@ -283,6 +283,31 @@ void TestVideoFrameCadenceSubharmonicAndPause() {
     Expect(accepted >= 10 * cap - 1 && accepted <= 10 * cap + 1,
            "160 Hz scan-out must feed negotiated high-refresh cadence");
   }
+  // DXGI at 125 Hz with a brief encode queue conflict twice per second.
+  // Account for frames actually admitted, while still enforcing the cap.
+  {
+    VideoFrameCadence cadence;
+    int sent = 0, conflicts = 0;
+    for (int i = 0; i < 1250; ++i) {
+      if (!cadence.Accept(i * 8000, 120)) continue;
+      if (i % 62 == 5) {
+        ++conflicts;
+        cadence.EncoderBusy();
+      } else {
+        ++sent;
+      }
+    }
+    Expect(conflicts >= 15 && sent >= 1198 && sent <= 1201,
+           "recover the missed encoder slot without exceeding 120 fps");
+    Expect(cadence.Accept(20000000, 120), "admit after a pause");
+    cadence.EncoderBusy();
+    Expect(!cadence.Accept(20000100, 120), "busy must not cause a burst");
+    Expect(cadence.Accept(20008000, 120), "fresh scan after encoder backpressure");
+    VideoFrameCadence slow;
+    slow.Accept(0, 60);
+    slow.EncoderBusy();
+    Expect(!slow.Accept(8000, 60), "lower-rate cadence is unaffected");
+  }
   // 120 Hz -> 60 fps must keep exact 16.67 ms cadence.
   {
     VideoFrameCadence cadence;

@@ -841,7 +841,16 @@ void TestDecoderAdmissionPressure() {
   CHECK(!VideoPlayoutBuffer::SkipLatePresentation(120, 35, false, true, true));
   CHECK(!VideoPlayoutBuffer::SkipLatePresentation(120, 35, false, false, false));
   CHECK(!VideoPlayoutBuffer::SkipLatePresentation(60, 20, false, true, false));
-  CHECK(VideoPlayoutBuffer::AdmissionBudgetMs(120, true) < 100);
+  CHECK(VideoPlayoutBuffer::AdmissionBudgetMs(120, true, true) == 160);
+  CHECK(VideoPlayoutBuffer::AdmissionBudgetMs(60, true, true) ==
+        VideoPlayoutBuffer::AdmissionBudgetMs(60, true));
+  CHECK(VideoPlayoutBuffer::AdmissionBudgetMs(120, false, true) ==
+        VideoPlayoutBuffer::AdmissionBudgetMs(120, false));
+  CHECK(VideoPlayoutBuffer::AdmissionBudgetMs(120, true) == 64);
+  CHECK(VideoPlayoutBuffer::AdmissionBudgetMs(120, true, false, true) == 96);
+  CHECK(VideoPlayoutBuffer::AdmissionBudgetMs(120, false, false, true) == 200);
+  CHECK(VideoPlayoutBuffer::AdmissionBudgetMs(60, true, false, true) ==
+        VideoPlayoutBuffer::AdmissionBudgetMs(60, true));
   CHECK(VideoPlayoutBuffer::AdmissionBudgetMs(120, false) >= 200);
 }
 

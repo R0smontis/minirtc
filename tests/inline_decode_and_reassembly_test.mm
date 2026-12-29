@@ -41,6 +41,7 @@
 #import <Foundation/Foundation.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -1114,6 +1115,29 @@ void RunCodecSuite(VideoCodecType codec, const NativeInput& input) {
   // change and needs no recovery, so it is inline-decodable.
   CHECK(CanDecodeInlineBits(decoder, p_output.bits) == true);
   std::printf("  warm decoder steady P: true\n");
+
+  // Reference-only deltas still update the codec's reference pictures.
+  // The callback (which owns the real reservation) must be released even
+  // if the requested CVImageBuffer is suppressed.
+  {
+    VideoToolboxDecoder late(harness.clock, true, codec);
+    late.Init();
+    CHECK(DecodeOneFrame(&late, key_output.bits.data(), key_output.bits.size()).fired);
+    auto stale = std::make_unique<ReceivedFrame>(p_output.bits.data(), p_output.bits.size());
+    stale->SetSkipPresentation(true);
+    auto count = std::make_shared<std::atomic<int>>(0);
+    auto lease = std::make_shared<int>(1);
+    std::weak_ptr<int> held = lease;
+    CHECK(late.Decode(std::move(stale), [count, lease](const DecodedFrame*) {
+      count->fetch_add(1);
+    }) == 0);
+    lease.reset();
+    const auto following = EncodeOneFrame(harness.encoder.get(), input.descriptor, 25'000);
+    CHECK(following.fired && !following.bits.empty() && !following.keyframe);
+    CHECK(DecodeOneFrame(&late, following.bits.data(), following.bits.size()).fired);
+    CHECK(count->load() == 0);
+    CHECK(held.expired());
+  }
 
   // (c) Same-parameter IDR: force a fresh IDR from the same encoder
   // session — bit-identical parameter sets, keyframe access unit. No

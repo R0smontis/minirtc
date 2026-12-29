@@ -1106,12 +1106,15 @@ bool IceTransportController::CheckStreamContext(
   return true;
 }
 
-int IceTransportController::SendEncodedH264(const MiniRtcEncodedH264& input,
+int IceTransportController::SendEncodedVideo(const MiniRtcEncodedVideo& input,
                                             const std::string& channel,
                                             MiniRtcEncoderFeedback& feedback) {
   std::unique_lock lock(stream_senders_mutex_);
   auto it = stream_senders_.find(channel);
-  if (!is_running_.load() || video_codec_type_ != VideoCodecType::H264 ||
+  const bool matches =
+      (input.codec == MiniRtcVideoCodec::H264 && video_codec_type_ == VideoCodecType::H264) ||
+      (input.codec == MiniRtcVideoCodec::H265 && video_codec_type_ == VideoCodecType::H265);
+  if (!is_running_.load() || !matches ||
       it == stream_senders_.end() || !it->second ||
       !CheckStreamContext(channel, it->second, StreamType::kVideo)) return -1;
   auto context = it->second;
@@ -1126,9 +1129,11 @@ int IceTransportController::SendEncodedH264(const MiniRtcEncodedH264& input,
   // An already encoded P frame cannot be dropped like a raw picture. Bound
   // latency at the pacer, then start a new chain before admitting any deltas.
   const bool relay = network_path_.load() == NetworkPath::kRelay;
-  const bool congested = paced_sender_ &&
-      (paced_sender_->ExpectedQueueTime() >= TimeDelta::Millis(DesktopFrameAdmissionQueueMs(relay)) ||
-       paced_sender_->OldestPacketWaitTime() >= TimeDelta::Millis(DesktopPacerQueueLimitMs(relay)));
+  const int64_t admission_ms = DesktopFrameAdmissionQueueMs(relay);
+  const bool congested = paced_sender_ && context->external_admission.Congested(
+      now, paced_sender_->ExpectedQueueTime() >= TimeDelta::Millis(admission_ms),
+      paced_sender_->OldestPacketWaitTime() >= TimeDelta::Millis(DesktopPacerQueueLimitMs(relay)),
+      admission_ms);
   if (video_send_paused_ || !media_transport_ready_.load() ||
       feedback.target_bitrate_bps <= 0 || congested) {
     if (congested) ++context->video_stage_drop_pacer_total;
@@ -1409,6 +1414,12 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     const bool encoder_in_flight_full =
         frames_in_flight >= kMaxEncodeFramesInFlight;
     if (encode_queue_pending || encoder_in_flight_full) {
+#ifdef _WIN32
+      // DXGI may offer more fresh pictures than the 120/144 Hz cap. Do
+      // not drop the next available scan for a slot never sent to NVENC.
+      if (effective_fps_cap >= 90)
+        video_frame_cadences_[channel_name].EncoderBusy();
+#endif
       context->encode_queue_dropped_frame_total.fetch_add(
           1, std::memory_order_relaxed);
       context->video_stage_drop_encode_queue_total.fetch_add(
