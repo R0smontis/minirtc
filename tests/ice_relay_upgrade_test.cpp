@@ -111,6 +111,15 @@ void TestMultiAnchorDyadicWavesAndHandshake(bool stable_offerer) {
   CHECK((*a)["budget"]["probe_packet_budget"] == 2048);
   const auto plan = MakePunchPlan(*a, *b);
   CHECK(plan && (*plan)["anchor"] == (stable_offerer ? "offer" : "answer"));
+  auto short_a = *a;
+  auto short_b = *b;
+  short_a["remaining_ms"] = 8100;
+  short_b["remaining_ms"] = 7900;
+  const auto early = MakePunchPlan(short_a, short_b, true);
+  CHECK(early && (*early)["duration_ms"] == 3900);
+  CHECK((*early)["budget"] == (*plan)["budget"]);
+  short_b["remaining_ms"] = 4000;
+  CHECK(!MakePunchPlan(short_a, short_b, true));
 
   // Legacy v1 peer (multi_anchor=false) must NOT match multi-anchor HELLO mode
   // cleanly (different mode) and must work when both use v1 mode.
@@ -210,6 +219,18 @@ void TestMultiAnchorDyadicWavesAndHandshake(bool stable_offerer) {
                                  all_wave_ports[i] - all_wave_ports[i - 1]);
   max_gap = std::max<uint32_t>(max_gap, 65535 - all_wave_ports.back());
   CHECK(max_gap <= 86);
+  const auto hinted = SampleMultiAnchorWavePorts(
+      0, kMultiAnchorProbesPerWave, 0, {1024, 1025, 5000, 5001, 65535},
+      {1024, 5000, 65535}, det_rng);
+  CHECK(hinted.size() == kMultiAnchorProbesPerWave);
+  CHECK(hinted[0] == 5002 && hinted[1] == 1026);
+  const auto linear = SampleMultiAnchorWavePorts(
+      0, kMultiAnchorProbesPerWave, 0, {2000, 2004, 2008},
+      {2008, 2000, 2004}, det_rng);
+  CHECK(std::find(linear.begin(), linear.begin() + 8, 2012) != linear.begin() + 8);
+  CHECK(std::find(linear.begin(), linear.begin() + 8, 1996) != linear.begin() + 8);
+  CHECK(std::count(hinted.begin(), hinted.end(), 0) == 0);
+  CHECK(std::set<uint16_t>(hinted.begin(), hinted.end()).size() == hinted.size());
 }
 
 void TestMultiWanAndStratifiedPunchSampling() {
@@ -450,6 +471,35 @@ void TestUdpPunchExtendedWindowCapability() {
   CHECK(!NegotiateRelayUpgrade(true, true, extended + kFastRenewalAttribute + "\n").fast);
   CHECK(!NegotiateRelayUpgrade(true, true, fast + kFastRenewalAttribute + "\n").fast);
   CHECK(!NegotiateRelayUpgrade(false, true, fast).renewable);
+
+  const auto paced = fast + kUdpPunchMultiAnchorAttribute + "\r\n" +
+                     kEarlyRenewalAttribute + "\r\n";
+  const auto initial = NegotiateRelayUpgrade(
+      true, true, PreserveUdpPunchCapability(paced, "v=0\r\n"), true);
+  CHECK(initial.fast && initial.renewable && initial.early);
+  CHECK(initial.window_ms == kEarlyRenewalWindowMs && initial.attempts == 1);
+  CHECK(!NegotiateRelayUpgrade(true, true, paced, false).early);
+  CHECK(!NegotiateRelayUpgrade(true, true, fast, true).early);
+  CHECK(!NegotiateRelayUpgrade(true, false, paced, true).early);
+  CHECK(!NegotiateRelayUpgrade(false, true, paced, true).early);
+  CHECK(!SupportsEarlyRenewal(paced + kEarlyRenewalAttribute + "\n"));
+  CHECK(!SupportsEarlyRenewal(PreserveUdpPunchCapability(
+      paced + "a=x-minirtc-udp-punch-early-renewal:2\n", paced)));
+  CHECK(!SupportsEarlyRenewal(PreserveUdpPunchCapability(fast, paced)));
+  const int64_t first = kEarlyRenewalWindowMs + kEarlyRenewalBackoffMs;
+  const auto second = RelayRenewalSlot(first, first + 10, true, true);
+  CHECK(second.index == 1 && second.start_ms == first);
+  CHECK(second.next_ms == 2 * first && second.window_ms == 8400);
+  const auto third = RelayRenewalSlot(first, second.next_ms, true, true);
+  CHECK(third.index == 2 && third.start_ms == second.next_ms);
+  CHECK(third.next_ms > 30000);
+  const auto resumed = RelayRenewalSlot(first, third.next_ms + 26005, true, true);
+  CHECK(resumed.index == 5 && resumed.start_ms == third.next_ms + 26000);
+  CHECK(resumed.next_ms - resumed.start_ms == 13000);
+  const auto prior = RelayRenewalSlot(13000, 39030, true, false);
+  CHECK(prior.index == 3 && prior.window_ms == 12000 && prior.next_ms == 52000);
+  const auto slow = RelayRenewalSlot(65000, 90001, false, false);
+  CHECK(slow.index == 2 && slow.window_ms == 20000 && slow.next_ms == 115000);
   CHECK(!SupportsRelayRenewal(PreserveUdpPunchCapability(
       renewable + "a=x-minirtc-relay-renewal:2\n", extracted)));
 }

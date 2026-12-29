@@ -1233,6 +1233,14 @@ int PeerConnection::SendSignalMessage(const char* message, size_t size) {
   return 0;
 }
 
+int PeerConnection::ResumeSignal() {
+  if (!ws_transport_) return -1;
+  const auto status = GetSignalStatus();
+  if (status == MiniRtcSignalFailed || status == MiniRtcSignalServerClosed ||
+      status == MiniRtcSignalTlsCertError) return 0;
+  return ws_transport_->ResumeSignal();
+}
+
 int PeerConnection::ForceSignalReconnect() {
   if (!ws_transport_) {
     LOG_ERROR("Websocket transport is unavailable");

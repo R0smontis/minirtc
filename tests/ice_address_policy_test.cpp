@@ -1,3 +1,7 @@
+// The release CI targets also exercise the candidate policy.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <iostream>
 #include <string>
@@ -87,6 +91,23 @@ void TestIpv4AndUlaDoNotImplyGlobalRouting() {
                                      "udp", true));
 }
 
+void TestNat66RetainsEarlyUdpOnly() {
+  RemoteIceCandidateFilter filter;
+  const auto local = FilterLocalIceAddresses({"fd90:7:5::1", "192.0.2.3"});
+  filter.Reset(local.summary, true);
+  assert(filter.ShouldAcceptCandidateLine(
+      "a=candidate:a 1 UDP 2122260223 2001:db8:22::1 43000 typ host"));
+  assert(!filter.ShouldAcceptAddress("2001:db8:22::2", "udp", true));
+  assert(!filter.ShouldAcceptAddress("2001:db8::3", "tcp-passive", true));
+  assert(!filter.ShouldAcceptAddress("fe80::1", "udp", true));
+  assert(!filter.ShouldAcceptAddress("fd90:7:6::1", "udp", true));
+  assert(filter.ShouldAcceptAddress("2001:db8:33::2", "udp", false));
+  filter.Reset(local.summary);
+  assert(!filter.ShouldAcceptAddress("2001:db8:33::2", "udp", false));
+  filter.Reset(FilterLocalIceAddresses({"192.0.2.3"}).summary, true);
+  assert(!filter.ShouldAcceptAddress("2001:db8::1", "udp", true));
+}
+
 void TestDualGlobalIpv6AcceptedAndDeduplicatedPerSubnet() {
   const auto local = FilterLocalIceAddresses({
       "192.168.1.107",
@@ -161,6 +182,7 @@ int main() {
   TestLocalDeduplicationAndLinkLocalExclusion();
   TestLinkLocalOnlyFallbackPreserved();
   TestIpv4AndUlaDoNotImplyGlobalRouting();
+  TestNat66RetainsEarlyUdpOnly();
   TestUlaLanInBothDirections();
   TestDualGlobalIpv6AcceptedAndDeduplicatedPerSubnet();
   TestUlaOnlyNetworkFallbackAccepted();

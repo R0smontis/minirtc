@@ -201,7 +201,8 @@ PunchMapping ClassifyHello(const Json& h) {
   return ClassifyPunchMapping(s, 1, 15000);
 }
 }  // namespace
-std::optional<Json> MakePunchPlan(const Json& offer, const Json& answer) {
+std::optional<Json> MakePunchPlan(const Json& offer, const Json& answer,
+                                  bool early_renewal) {
   if (ControlPayload(Kind::Hello, offer).empty() ||
       ControlPayload(Kind::Hello, answer).empty() ||
       offer["mode"] != answer["mode"])
@@ -227,9 +228,11 @@ std::optional<Json> MakePunchPlan(const Json& offer, const Json& answer) {
   const auto reserve = budget["ice_finish_reserve_ms"].get<uint32_t>();
   // Leave room for bounded control retries/allocation; local clocks still own
   // the actual finish deadline, so this is not permission to extend a window.
-  if (remaining <= reserve + 3000) return {};
+  const uint32_t setup = early_renewal && offer["mode"] == "multi-anchor"
+                             ? 1000u : 3000u;
+  if (remaining <= reserve + setup) return {};
   const auto duration = std::min(budget["round_duration_ms"].get<uint32_t>(),
-                                 remaining - reserve - 3000);
+                                 remaining - reserve - setup);
   const auto& anchor = anchor_offer ? offer : answer;
   const auto& pool = anchor_offer ? answer : offer;
   Json plan = {{"anchor", anchor_offer ? "offer" : "answer"},
@@ -459,26 +462,33 @@ std::vector<uint16_t> SampleMultiAnchorWavePorts(
   };
 
   if (wave == 0 && !peer_observed_ports.empty()) {
-    std::vector<uint16_t> hints = peer_observed_ports;
+    // Some carriers allocate concurrent blocks to the same subscriber.
+    // Check the next positions in *each* observed block before returning
+    // to the normal schedule. Keep the same per-socket packet ceiling.
+    const size_t hint_cap = std::min<size_t>(count / 4, 48);
+    auto hints = peer_observed_ports;
     std::sort(hints.begin(), hints.end());
     hints.erase(std::unique(hints.begin(), hints.end()), hints.end());
-    const size_t hint_cap = std::min<size_t>(count / 8, 24);
-    if (hints.size() >= 2) {
-      const int32_t step = static_cast<int32_t>(hints.back()) -
-                           static_cast<int32_t>(hints[hints.size() - 2]);
-      if (step >= 1 && step <= 256) {
-        for (int32_t k = 1; k <= 6 && result.size() < hint_cap; ++k) {
-          try_add(static_cast<int32_t>(hints.back()) + k * step);
-          if (result.size() < hint_cap)
-            try_add(static_cast<int32_t>(hints.front()) - k * step);
-        }
-      }
-    }
-    for (int32_t d = 1; d <= 12 && result.size() < hint_cap; ++d) {
+    // Response order need not match allocation order. Keep the observed
+    // stride only for a consistent sequence, and cover the reverse direction.
+    const int32_t step = hints.size() >= 2 ? hints[1] - hints[0] : 0;
+    const bool linear = step > 1 && step <= 256 &&
+        std::adjacent_find(hints.begin(), hints.end(), [step](int a, int b) {
+          return b - a != step;
+        }) == hints.end();
+    for (int32_t d = 1; d <= 24 && result.size() < hint_cap; ++d) {
       for (auto it = hints.rbegin();
-           it != hints.rend() && result.size() < hint_cap; ++it) {
+           it != hints.rend() && result.size() < hint_cap; ++it)
         try_add(static_cast<int32_t>(*it) + d);
-        if (result.size() < hint_cap) try_add(static_cast<int32_t>(*it) - d);
+      if (linear && d <= 6) {
+        if (result.size() < hint_cap) try_add(hints.back() + d * step);
+        if (result.size() < hint_cap) try_add(hints.front() - d * step);
+      }
+      if (d % 2 == 0) {
+        for (uint16_t port : hints) {
+          if (result.size() == hint_cap) break;
+          try_add(static_cast<int32_t>(port) - d / 2);
+        }
       }
     }
   }

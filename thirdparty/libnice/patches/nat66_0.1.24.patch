@@ -1,0 +1,99 @@
+--- a/agent/conncheck.c
++++ b/agent/conncheck.c
+@@ -2836,6 +2836,33 @@
+   return nice_address_is_linklocal (laddr) != nice_address_is_linklocal (raddr);
+ }
+ 
++/* A ULA alone is not a route to a global peer. Keep early remote
++ * candidates, but only form the pair after STUN proves that this exact
++ * UDP base socket has a global IPv6 mapping (e.g. NAT66 on a home router).
++ * The reflexive candidate itself is pruned per RFC 8445 section 6.1.2.4. */
++static gboolean
++is_global_udp6 (const NiceCandidate *c)
++{
++  return c->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++      nice_address_ip_version (&c->addr) == 6 &&
++      (c->addr.s.ip6.sin6_addr.s6_addr[0] & 0xe0) == 0x20;
++}
++
++static NiceCandidate *
++first_global_mapping (NiceComponent *component, NiceCandidate *base)
++{
++  for (GSList *i = component->local_candidates; i; i = i->next) {
++    NiceCandidateImpl *reflexive = i->data;
++
++    if (reflexive->c.type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE &&
++        reflexive->stun_server && is_global_udp6 (&reflexive->c) &&
++        reflexive->sockptr == ((NiceCandidateImpl *) base)->sockptr &&
++        nice_address_equal (&reflexive->c.base_addr, &base->addr))
++      return &reflexive->c;
++  }
++  return NULL;
++}
++
+ gboolean conn_check_add_for_candidate_pair (NiceAgent *agent,
+     guint stream_id, NiceComponent *component, NiceCandidate *local,
+     NiceCandidate *remote)
+@@ -2849,18 +2876,20 @@
+           remote->type == NICE_CANDIDATE_TYPE_RELAYED))
+     return FALSE;
+ 
+-  /* When a host has both ULA and global addresses, keep both sets of
+-   * candidates but never cross their source/destination scopes. Pinned
+-   * peers have their own explicit routing policy. */
++  /* Pinned peers use their explicit routing policy. Never send from a
++   * global address to a ULA host, or guess external routing from a ULA. */
+   if (!agent->direct_peer_ip && local->type == NICE_CANDIDATE_TYPE_HOST &&
+-      remote->type == NICE_CANDIDATE_TYPE_HOST &&
++      (remote->type == NICE_CANDIDATE_TYPE_HOST ||
++       remote->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE) &&
+       nice_address_ip_version (&local->addr) == 6 &&
+       nice_address_ip_version (&remote->addr) == 6) {
+     const guint8 l = local->addr.s.ip6.sin6_addr.s6_addr[0];
+     const guint8 r = remote->addr.s.ip6.sin6_addr.s6_addr[0];
+ 
+-    if (((l & 0xfe) == 0xfc && (r & 0xe0) == 0x20) ||
+-        ((r & 0xfe) == 0xfc && (l & 0xe0) == 0x20))
++    if ((l & 0xfe) == 0xfc && (r & 0xe0) == 0x20 &&
++        !first_global_mapping (component, local))
++      return FALSE;
++    if ((r & 0xfe) == 0xfc && (l & 0xe0) == 0x20)
+       return FALSE;
+   }
+ 
+@@ -2966,6 +2995,35 @@
+   if (NICE_AGENT_IS_COMPATIBLE_WITH_RFC5245_OR_OC2007R2 (agent) &&
+       local->type == NICE_CANDIDATE_TYPE_PEER_REFLEXIVE)
+   {
++    return added;
++  }
++
++  /* Trickle ICE can deliver the remote candidate before the STUN reply.
++   * Revisit only the newly usable pairs, once per socket, not per STUN
++   * server. Never promote a mapped address to a new transport socket. */
++  if (!agent->direct_peer_ip && !agent->force_relay &&
++      local->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE &&
++      is_global_udp6 (local) && nice_address_ip_version (&local->base_addr) == 6 &&
++      (local->base_addr.s.ip6.sin6_addr.s6_addr[0] & 0xfe) == 0xfc) {
++    for (GSList *j = component->local_candidates; j; j = j->next) {
++      NiceCandidate *base = j->data;
++
++      if (base->type != NICE_CANDIDATE_TYPE_HOST ||
++          base->transport != NICE_CANDIDATE_TRANSPORT_UDP ||
++          !nice_address_equal (&base->addr, &local->base_addr) ||
++          first_global_mapping (component, base) != local)
++        continue;
++      for (i = component->remote_candidates; i; i = i->next) {
++        NiceCandidate *remote = i->data;
++
++        if ((remote->type == NICE_CANDIDATE_TYPE_HOST ||
++             remote->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE) &&
++            is_global_udp6 (remote) && conn_check_add_for_candidate_pair (
++                agent, stream_id, component, base, remote))
++          ++added;
++      }
++      break;
++    }
+     return added;
+   }
+ 

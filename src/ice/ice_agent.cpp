@@ -230,9 +230,11 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
   agent_closed_.store(false);
   send_disabled_.store(false);
   p2p_enhancement_enabled_.store(false);
+  predictions_deferred_ = false;
   relay_selected_ms_ = 0;
   relay_renewable_ = false;
   fast_renewal_ = false;
+  early_renewal_ = false;
   first_renewal_ms_ = 0;
   renewal_round_ = 0;
   punch_only_relay_ = false;
@@ -381,7 +383,10 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
     } else {
       const auto local_summary = PreferUnscopedLocalAddresses(agent);
       std::lock_guard<std::mutex> filter_lock(remote_candidate_filter_mutex_);
-      remote_candidate_filter_.Reset(local_summary);
+      remote_candidate_filter_.Reset(
+          local_summary, !use_reliable_ice_ && !IsTurnForced(turn_mode_) &&
+                             g_object_class_find_property(
+                                 G_OBJECT_GET_CLASS(agent), "stun-servers"));
       // Disable ICE-TCP host candidates in managed mode so connectivity checks
       // focus on UDP + TURN/UDP + TURN/TCP without wasting pairs on TCP host.
       g_object_set(agent, "ice-tcp", FALSE, nullptr);
@@ -601,6 +606,11 @@ gboolean IceAgent::CloseNiceAgentStatic(gpointer data) {
   NiceAgent* agent = self->agent_.load();
   self->CancelPunchOnlyTimeout();
   self->CancelRelayRenewal();
+  if (self->prediction_source_) {
+    g_source_destroy(self->prediction_source_);
+    g_source_unref(self->prediction_source_);
+    self->prediction_source_ = nullptr;
+  }
   self->StopPunch();
   self->dtls_timer_.Stop();
 
@@ -766,7 +776,8 @@ std::string IceAgent::GenerateLocalSdp() {
                   kUdpPunchRetryAttribute + "\r\n" +
                   kUdpPunchExtendedWindowAttribute + "\r\n";
     if (nice_agent_punch_get_v1_abi() >= 3) {
-      local_sdp_ += std::string(kUdpPunchMultiAnchorAttribute) + "\r\n";
+      local_sdp_ += std::string(kUdpPunchMultiAnchorAttribute) + "\r\n" +
+                    kEarlyRenewalAttribute + "\r\n";
     }
     local_sdp_ += std::string(kUdpPunchFingerprintAttribute) + "sha-256 " +
                   dtls_fingerprint_ + "\r\n";
@@ -890,7 +901,9 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
   const bool punch_enabled =
       upgrade && local_punch && peer_punch && !remote_fingerprint_.empty() &&
       (enable_srtp_ || !fingerprints->punch_fingerprint.empty());
-  const auto limits = NegotiateRelayUpgrade(upgrade, punch_enabled, remote_sdp);
+  const bool local_multi_anchor = nice_agent_punch_get_v1_abi() >= 3;
+  const auto limits = NegotiateRelayUpgrade(upgrade, punch_enabled, remote_sdp,
+                                            local_multi_anchor);
   if (has_upgrade_extension) {
     g_object_set(agent_.load(), "relay-upgrade-timeout", limits.window_ms,
                  nullptr);
@@ -907,9 +920,10 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
   if (punch_remote_ufrag_.empty()) punch_remote_ufrag_ = remote_ufrag;
   punch_attempt_limit_ = limits.attempts;
   fast_renewal_ = limits.fast;
+  early_renewal_ = limits.early;
   relay_renewable_ = limits.renewable;
   punch_remote_supported_ = punch_enabled;
-  punch_multi_anchor_ = punch_enabled && nice_agent_punch_get_v1_abi() >= 3 &&
+  punch_multi_anchor_ = punch_enabled && local_multi_anchor &&
                         SupportsUdpPunchMultiAnchor(remote_sdp);
   LOG_INFO(
       "ICE punch session={:016x} event=negotiated sdp_role={} "
@@ -939,7 +953,10 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
   const auto& sdp_for_nice = direct_policy_.enabled() ? fingerprints->sdp : filtered_sdp;
   int ret = nice_agent_parse_remote_sdp(agent_, sdp_for_nice.c_str());
   if (ret >= 0) {
-    if (punch_remote_supported_) punch_negotiated_once_ = true;
+    if (punch_remote_supported_ && !punch_negotiated_once_) {
+      punch_negotiated_once_ = true;
+      if (p2p_enhancement_enabled_) DeferPredictedChecks();
+    }
     ProbePredictedRemoteCandidates();
     return 0;
   } else {
@@ -1099,9 +1116,33 @@ void IceAgent::OnStunMappingStatic(NiceAgent*, NiceCandidate* sample,
             nice_address_get_port(&sample->addr));
 }
 
+void IceAgent::DeferPredictedChecks() {
+  // Each speculative srflx address creates checks against every local
+  // candidate. With multi-STUN this can put dozens of guesses ahead of
+  // confirmed pairs and the TURN control channel. Give actual addresses
+  // a head start, but don't depend on TURN being reachable.
+  predictions_deferred_ = true;
+  DispatchIceCallback([this] {
+    prediction_source_ = g_timeout_source_new(900);
+    g_source_set_callback(
+        prediction_source_,
+        [](gpointer data) -> gboolean {
+          auto* self = static_cast<IceAgent*>(data);
+          g_source_unref(self->prediction_source_);
+          self->prediction_source_ = nullptr;
+          self->predictions_deferred_ = false;
+          self->ProbePredictedRemoteCandidates();
+          return G_SOURCE_REMOVE;
+        },
+        this, nullptr);
+    g_source_attach(prediction_source_, gcontext_);
+  });
+}
+
 void IceAgent::ProbePredictedRemoteCandidates() {
   NiceAgent* agent = agent_.load();
-  if (!agent || destroyed_ || !p2p_enhancement_enabled_) return;
+  if (!agent || destroyed_ || send_disabled_ || !p2p_enhancement_enabled_ ||
+      predictions_deferred_) return;
   NiceCandidate *selected_local = nullptr, *selected_remote = nullptr;
   if (nice_agent_get_selected_pair(agent, stream_id_, NICE_COMPONENT_TYPE_RTP,
                                    &selected_local, &selected_remote) &&
@@ -1985,15 +2026,13 @@ gboolean IceAgent::RenewRelayStatic(gpointer data) {
   // clock skew or sends a burst of missed rounds after sleep.
   const int64_t now = g_get_monotonic_time() / 1000;
   const bool fast = self->fast_renewal_;
-  const int64_t window = fast ? kFastRenewalWindowMs : kRelayRenewalWindowMs;
-  const int64_t period = window + (fast ? kFastRenewalBackoffMs : kRelayRenewalBackoffMs);
-  const int64_t slot = (now - self->first_renewal_ms_) / period;
-  const int64_t start = self->first_renewal_ms_ + slot * period;
-  const int64_t remaining = start + window - now;
+  const auto slot = RelayRenewalSlot(self->first_renewal_ms_, now, fast,
+                                      self->early_renewal_);
+  const int64_t remaining = slot.start_ms + slot.window_ms - now;
   const auto state = nice_agent_get_component_state(self->agent_, self->stream_id_, 1);
   if (state != NICE_COMPONENT_STATE_READY && state != NICE_COMPONENT_STATE_CONNECTED)
     return G_SOURCE_REMOVE;
-  self->ScheduleRelayRenewal(start + period);
+  self->ScheduleRelayRenewal(slot.next_ms);
   if (remaining <= 0 || state != NICE_COMPONENT_STATE_READY) return G_SOURCE_REMOVE;
 
   self->StopPunch();
@@ -2003,7 +2042,7 @@ gboolean IceAgent::RenewRelayStatic(gpointer data) {
     self->nat_samples_.clear();
     self->punch_snapshots_.clear();
   }
-  self->renewal_round_ = static_cast<uint64_t>(slot) + 1;
+  self->renewal_round_ = static_cast<uint64_t>(slot.index);
   self->punch_attempted_ = false;
   self->punch_mapping_updated_ = false;
   self->punch_original_deadline_ms_ = 0;
@@ -2033,7 +2072,9 @@ void IceAgent::MaybeStartPunch() {
   }
   if (relay_renewable_ && !first_renewal_ms_) {
     first_renewal_ms_ = punch_original_deadline_ms_ +
-        (fast_renewal_ ? kFastRenewalBackoffMs : kRelayRenewalBackoffMs);
+        (early_renewal_ ? kEarlyRenewalBackoffMs
+                        : (fast_renewal_ ? kFastRenewalBackoffMs
+                                         : kRelayRenewalBackoffMs));
     ScheduleRelayRenewal(first_renewal_ms_);
   }
   if (!punch_remote_supported_ || !punch_mapping_updated_ || !dtls_peer_verified_) return;
@@ -2150,7 +2191,7 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
             self->punch_epoch_, self->punch_config_, keys, generation,
             std::move(*chosen), deadline, self->punch_log_id_.load(),
             self->punch_attempt_limit_.load(),
-            self->punch_multi_anchor_.load());
+            self->punch_multi_anchor_.load(), self->early_renewal_.load());
         keep = self->punch_runtime_->Begin(now);
       } else {
         const char* reason = deadline <= now ? "upgrade-window-unavailable"

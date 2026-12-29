@@ -572,3 +572,8 @@ int MiniRtcReconnectSignal(MiniRtcPeerPtr* peer_ptr) {
   }
   return peer_ptr->peer_connection->ForceSignalReconnect();
 }
+
+int MiniRtcResumeSignal(MiniRtcPeerPtr* peer_ptr) {
+  if (!peer_ptr || !peer_ptr->peer_connection) return -1;
+  return peer_ptr->peer_connection->ResumeSignal();
+}

@@ -177,6 +177,7 @@ class PeerConnection {
   int SendSignalMessage(const char* message, size_t size);
 
   int ForceSignalReconnect();
+  int ResumeSignal();
 
  private:
   int Login();

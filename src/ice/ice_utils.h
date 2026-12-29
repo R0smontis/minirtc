@@ -28,6 +28,10 @@ inline constexpr uint32_t kDirectPreferenceMs = 1;
 inline constexpr char kFastRenewalAttribute[] = "a=x-minirtc-fast-renewal:1";
 inline constexpr int64_t kFastRenewalBackoffMs = 1000;
 inline constexpr uint32_t kFastRenewalWindowMs = 12000;
+inline constexpr char kEarlyRenewalAttribute[] =
+    "a=x-minirtc-udp-punch-early-renewal:1";
+inline constexpr uint32_t kEarlyRenewalWindowMs = 8400;
+inline constexpr int64_t kEarlyRenewalBackoffMs = 400;
 inline constexpr int64_t kRelayRenewalBackoffMs = 5000;
 inline constexpr int64_t kRelayRenewalWindowMs = 20000;
 
@@ -153,15 +157,50 @@ inline bool SupportsFastRenewal(const std::string& sdp) {
                                     kFastRenewalAttribute);
 }
 
+inline bool SupportsEarlyRenewal(const std::string& sdp) {
+  return SupportsFastRenewal(sdp) && SupportsRelayRenewal(sdp) &&
+         SupportsUdpPunchMultiAnchor(sdp) &&
+         SupportsUniqueIceAttribute(sdp, "a=x-minirtc-udp-punch-early-renewal:",
+                                    kEarlyRenewalAttribute);
+}
+
+// The first two retries start at 8.8 and 17.6 s. Then resume the normal
+// cadence. A 30 s direct-only session still has at most three windows.
+// Compute slots from the original epoch so late ticks cannot cause catch-up
+// bursts or change the authenticated round number on just one peer.
+struct RenewalSlot {
+  int64_t index;
+  int64_t start_ms;
+  int64_t window_ms;
+  int64_t next_ms;
+};
+inline RenewalSlot RelayRenewalSlot(int64_t first, int64_t now, bool fast,
+                                    bool early) {
+  const int64_t window = early ? kEarlyRenewalWindowMs
+                               : (fast ? kFastRenewalWindowMs : kRelayRenewalWindowMs);
+  const int64_t period = fast ? kFastRenewalWindowMs + kFastRenewalBackoffMs
+                              : kRelayRenewalWindowMs + kRelayRenewalBackoffMs;
+  const int64_t second = first + kEarlyRenewalWindowMs + kEarlyRenewalBackoffMs;
+  if (early && now < second) return {1, first, window, second};
+  const auto base = early ? second : first;
+  const auto offset = std::max<int64_t>(0, now - base) / period;
+  const auto start = base + offset * period;
+  return {offset + (early ? 2 : 1), start, window, start + period};
+}
+
 struct RelayUpgradeLimits {
   uint32_t window_ms = 0;
   uint32_t attempts = 1;
   bool renewable = false;
   bool fast = false;
+  bool early = false;
 };
 inline RelayUpgradeLimits NegotiateRelayUpgrade(bool upgrade, bool punch,
-                                               const std::string& remote_sdp) {
+                                               const std::string& remote_sdp,
+                                               bool local_multi_anchor = false) {
   if (!upgrade) return {};
+  if (punch && local_multi_anchor && SupportsEarlyRenewal(remote_sdp))
+    return {kEarlyRenewalWindowMs, 1, true, true, true};
   // Both sides derive round numbers from these windows. Never change the
   // clock of a legacy peer or shorten an unrenewable upgrade attempt.
   if (SupportsRelayRenewal(remote_sdp) && SupportsFastRenewal(remote_sdp) &&
@@ -189,6 +228,8 @@ inline std::string PreserveUdpPunchCapability(const std::string& full,
       extracted.find("a=x-minirtc-udp-punch-retry:") == std::string::npos &&
       full.find("a=x-minirtc-udp-punch-window:") == std::string::npos &&
       extracted.find("a=x-minirtc-udp-punch-window:") == std::string::npos &&
+      full.find("a=x-minirtc-udp-punch-early-renewal:") == std::string::npos &&
+      extracted.find("a=x-minirtc-udp-punch-early-renewal:") == std::string::npos &&
       full.find("a=x-minirtc-udp-punch-multi-anchor:") == std::string::npos &&
       extracted.find("a=x-minirtc-udp-punch-multi-anchor:") == std::string::npos)
     return extracted;
@@ -201,6 +242,7 @@ inline std::string PreserveUdpPunchCapability(const std::string& full,
         line.rfind("a=x-minirtc-udp-punch:", 0) != 0 &&
         line.rfind("a=x-minirtc-udp-punch-retry:", 0) != 0 &&
         line.rfind("a=x-minirtc-udp-punch-window:", 0) != 0 &&
+        line.rfind("a=x-minirtc-udp-punch-early-renewal:", 0) != 0 &&
         line.rfind("a=x-minirtc-udp-punch-multi-anchor:", 0) != 0)
       result += line + "\n";
   }
@@ -213,6 +255,8 @@ inline std::string PreserveUdpPunchCapability(const std::string& full,
     result += std::string(kUdpPunchExtendedWindowAttribute) + "\n";
   if (SupportsUdpPunchMultiAnchor(full))
     result += std::string(kUdpPunchMultiAnchorAttribute) + "\n";
+  if (SupportsEarlyRenewal(full))
+    result += std::string(kEarlyRenewalAttribute) + "\n";
   return result;
 }
 

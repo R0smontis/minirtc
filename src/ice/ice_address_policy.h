@@ -138,8 +138,11 @@ inline LocalAddressFilterResult FilterLocalIceAddresses(
 
 class RemoteIceCandidateFilter {
  public:
-  void Reset(const IceLocalAddressSummary& local_summary) {
+  void Reset(const IceLocalAddressSummary& local_summary,
+             bool gather_mapped_ipv6 = false) {
     local_summary_ = local_summary;
+    retain_global_udp_ =
+        gather_mapped_ipv6 && !local_summary.ula_site_prefixes.empty();
     seen_remote_host_v6_.clear();
   }
 
@@ -181,9 +184,12 @@ class RemoteIceCandidateFilter {
       }
     } else if (scope == IceIpv6Scope::kGlobal &&
                !local_summary_.has_global_ipv6) {
-      // A ULA is useful on the LAN, but does not imply a global route.
-      // Keep the same scope policy for inline and trickled candidates.
-      return false;
+      // Remote trickle can precede our STUN reply. Retain UDP candidates
+      // for the NAT66-aware backend; it only pairs a ULA base once a
+      // global mapping has been verified on that very socket.
+      if (!retain_global_udp_ ||
+          (transport_key != "udp" && transport_key != "UDP"))
+        return false;
     }
 
     if (is_host_candidate) {
@@ -269,6 +275,7 @@ class RemoteIceCandidateFilter {
   };
 
   IceLocalAddressSummary local_summary_;
+  bool retain_global_udp_ = false;
   std::set<RemoteHostV6Key> seen_remote_host_v6_;
 };
 

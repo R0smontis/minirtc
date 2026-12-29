@@ -982,6 +982,12 @@ MINIRTC_API int MiniRtcSendSignalMessage(
  */
 MINIRTC_API int MiniRtcReconnectSignal(MiniRtcPeerPtr* peer_ptr);
 
+/// Hint that networking is usable again. Resume a sleeping retry (1), check
+/// a quiet open socket (2), or leave an active handshake/healthy link alone
+/// (0). Unlike a manual reconnect, never start a second connection or retry a
+/// rejected login. Returns -1 for an unavailable peer.
+MINIRTC_API int MiniRtcResumeSignal(MiniRtcPeerPtr* peer_ptr);
+
 // -----------------------------------------------------------------------------
 // Stream registration
 // -----------------------------------------------------------------------------

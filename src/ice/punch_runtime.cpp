@@ -72,7 +72,7 @@ PunchRuntime::PunchRuntime(NiceAgent* a, guint stream, bool offer,
                            const Keys& keys, Id generation,
                            PunchMappingSnapshot snapshot, int64_t deadline,
                            uint64_t log_id, uint32_t attempt_limit,
-                           bool multi_anchor)
+                           bool multi_anchor, bool early_renewal)
     : agent_(a),
       stream_(stream),
       offer_(offer),
@@ -104,15 +104,20 @@ PunchRuntime::PunchRuntime(NiceAgent* a, guint stream, bool offer,
       age = std::max(age, sample["age_ms"].get<int64_t>());
     remote_sample_count_ = static_cast<uint32_t>(hello["samples"].size());
     peer_mapped_ports_.clear();
-    for (const auto& sample : hello["samples"])
-      peer_mapped_ports_.push_back(sample["port"].get<uint16_t>());
+    for (const auto& sample : hello["samples"]) {
+      // Only mappings on the address negotiated for this generation can
+      // describe the pool. Multi-WAN observations can include another IP.
+      if (sample["ip"] == hello["samples"][0]["ip"])
+        peer_mapped_ports_.push_back(sample["port"].get<uint16_t>());
+    }
     if (!peer_mapped_ports_.empty())
       peer_mapped_port_ = peer_mapped_ports_.front();
     remote_snapshot_deadline_ =
         now + local_config_.mapping_sample_max_age_ms - age;
   };
-  hooks.plan = [this](const Json& local, const Json& remote) {
-    return offer_ ? MakePunchPlan(local, remote) : MakePunchPlan(remote, local);
+  hooks.plan = [this, early_renewal](const Json& local, const Json& remote) {
+    return offer_ ? MakePunchPlan(local, remote, early_renewal)
+                  : MakePunchPlan(remote, local, early_renewal);
   };
   hooks.prepare = [this](const Json& p) { return Prepare(p); };
   hooks.poll_prepare = [this]() { return PrepareBatch(); };
@@ -269,11 +274,21 @@ bool PunchRuntime::PeerCandidateAvailable() {
     if (c->type == NICE_CANDIDATE_TYPE_HOST) ++peer_host_candidates_;
     if (c->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE)
       ++peer_srflx_candidates_;
-    if (g_str_has_prefix(c->foundation, "px-")) ++peer_predicted_candidates_;
-    excluded_ports_.insert(nice_address_get_port(&c->addr));
-    if (!g_str_has_prefix(c->foundation, "px-") &&
-        (!pool_ || nice_address_equal(&c->addr, &anchor_)))
-      known = true;
+    const bool predicted = g_str_has_prefix(c->foundation, "px-");
+    if (predicted) ++peer_predicted_candidates_;
+    // A prediction is neither an observed mapping nor an authorization.
+    // The regular ICE check used a different local socket, so a predicted
+    // pair does not rule out this port on a fresh anchor.
+    const auto port = static_cast<uint16_t>(nice_address_get_port(&c->addr));
+    if (!predicted || !multi_anchor_) excluded_ports_.insert(port);
+    if (predicted) continue;
+    if (!pool_ || nice_address_equal(&c->addr, &anchor_)) known = true;
+    if (multi_anchor_ && !pool_ &&
+        c->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE &&
+        peer_mapped_ports_.size() < 8 &&
+        std::find(peer_mapped_ports_.begin(), peer_mapped_ports_.end(), port) ==
+            peer_mapped_ports_.end())
+      peer_mapped_ports_.push_back(port);
   }
   g_slist_free_full(remote,
                     reinterpret_cast<GDestroyNotify>(nice_candidate_free));

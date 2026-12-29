@@ -327,6 +327,7 @@ void WsClient::StartReconnectLocked(bool force) {
            delay.count(), delay_seconds);
 #endif
 
+  reconnect_deadline_ = Clock::now() + delay;
   // capture current generation to detect cancellation
   uint64_t current_generation = reconnect_generation_.load();
 
@@ -620,6 +621,50 @@ void WsClient::ForceReconnect() {
   ScheduleReconnect(true);
 }
 
+int WsClient::ResumeSignal() {
+  // A resume notification can race OnOpen, a retry or shutdown. Never
+  // replace the endpoint based on the caller's cached signaling status.
+  {
+    std::lock_guard lock(reconnect_mtx_);
+    if (shutdown_ || ws_status_ == WsTlsCertError) return 0;
+    if (reconnect_phase_ == ReconnectPhase::Waiting && !reconnect_now_) {
+      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+          reconnect_deadline_ - Clock::now());
+      LOG_INFO("Signaling resume: waking retry, remaining_ms={}",
+               std::max<int64_t>(0, remaining.count()));
+      reconnect_attempts_ = 0;
+      reconnect_now_ = true;
+      reconnect_cv_.notify_all();
+      return 1;
+    }
+    if (reconnect_phase_ == ReconnectPhase::Connecting ||
+        reconnect_phase_ == ReconnectPhase::ReplacingEndpoint ||
+        ws_status_ == WsOpening || ws_status_ == WsConnecting) {
+      // A TCP attempt made while blocked may still time out. Do not let
+      // that failure send a newly foregrounded client back to a 90s wait.
+      reconnect_attempts_ = 0;
+      return 0;
+    }
+    if (reconnect_phase_ != ReconnectPhase::Idle) return 0;
+  }
+  std::lock_guard lock(ping_mtx_);
+  if (shutdown_ || !running_ || ws_status_ != WsOpened || probe_requested_)
+    return 0;
+  const auto now = Clock::now();
+  // Leave room for the regular heartbeat to dispatch at the interval.
+  // Resuming exactly at the timer boundary must not shorten its deadline.
+  if (now - last_response_ < std::chrono::seconds(ping_interval_seconds_ + 1) ||
+      (!pending_ping_payload_.empty() &&
+       (probing_ || now - ping_queued_at_ < std::chrono::seconds(5)))) {
+    return 0;
+  }
+  // PingLoop is the sole publisher. It can retire a pre-suspend ping,
+  // so that a delayed pong cannot acknowledge this new health check.
+  probe_requested_ = true;
+  cond_var_.notify_all();
+  return 2;
+}
+
 void WsClient::Close() {
   Shutdown();
 }
@@ -683,7 +728,8 @@ void WsClient::RestartPingThread(websocketpp::connection_hdl hdl) {
   {
     std::lock_guard<std::mutex> lock(ping_mtx_);
     pending_ping_payload_.clear();
-    connection_opened_at_ = Clock::now();
+    probe_requested_ = probing_ = false;
+    last_response_ = connection_opened_at_ = Clock::now();
     next_heartbeat_report_ = connection_opened_at_ + std::chrono::seconds(60);
     connection_stable_ = false;
     last_pong_rtt_ms_ = 0;
@@ -702,8 +748,10 @@ void WsClient::PingLoop(websocketpp::connection_hdl hdl) {
   std::weak_ptr<WsClient> weak_self = shared_from_this();
   std::unique_lock lock(ping_mtx_);
   while (running_) {
-    cond_var_.wait_until(lock, next_ping, [this] { return !running_; });
+    cond_var_.wait_until(lock, next_ping, [this] { return !running_ || probe_requested_; });
     if (!running_) break;
+    probing_ = probe_requested_;
+    probe_requested_ = false;
     ping_queued_at_ = Clock::now();
     ping_dispatched_at_ = {};
     ping_send_failed_ = false;
@@ -725,10 +773,14 @@ void WsClient::PingLoop(websocketpp::connection_hdl hdl) {
       }
     });
     const auto finished = [this] {
-      return !running_ || ping_send_failed_ || pending_ping_payload_.empty();
+      return !running_ || ping_send_failed_ || probe_requested_ || pending_ping_payload_.empty();
     };
     if (!cond_var_.wait_until(lock, ping_queued_at_ + kWarningTimeout,
                               finished)) {
+      if (probing_) {
+        LOG_WARN("Signaling foreground ping timed out after 5 seconds");
+        break;
+      }
       const auto queue_ms =
           ping_dispatched_at_ == Clock::time_point{}
               ? -1
@@ -946,6 +998,9 @@ bool WsClient::OnPong(websocketpp::connection_hdl hdl, std::string msg) {
     return true;
   }
   const auto now = Clock::now();
+  last_response_ = now;
+  // The pre-suspend pong can win the race against a queued probe.
+  probe_requested_ = probing_ = false;
   last_pong_rtt_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
                           now - ping_queued_at_)
                           .count();

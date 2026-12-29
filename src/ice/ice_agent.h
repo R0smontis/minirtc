@@ -188,6 +188,7 @@ class IceAgent {
   int64_t relay_selected_ms_ = 0;
   std::atomic<bool> relay_renewable_{false};
   std::atomic<bool> fast_renewal_{false};
+  std::atomic<bool> early_renewal_{false};
   GSource* renewal_source_ = nullptr;
   int64_t first_renewal_ms_ = 0;
   uint64_t renewal_round_ = 0;
@@ -199,6 +200,11 @@ class IceAgent {
   std::atomic<bool> p2p_enhancement_enabled_{false};
   std::mutex nat_mutex_;
   std::map<std::string, std::vector<NatMappingSample>> nat_samples_;
+  // Keep inferred ports out of the initial ICE checklist. Timer state
+  // belongs to the nice context, as do DTLS and relay renewal sources.
+  GSource* prediction_source_ = nullptr;
+  std::atomic<bool> predictions_deferred_{false};
+  void DeferPredictedChecks();
   std::mutex prediction_mutex_;
   RemotePortPredictor port_predictor_;
   std::mutex remote_candidate_filter_mutex_;

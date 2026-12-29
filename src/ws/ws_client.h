@@ -97,6 +97,9 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
   // Reset the backoff ladder and retry now. Used when the user explicitly asks
   // signaling to reconnect instead of waiting out the exponential delay.
   void ForceReconnect();
+  // 1 wakes a scheduled retry, 2 probes a stale open transport, 0 reuses
+  // the current operation. Never replaces an authenticated connection.
+  int ResumeSignal();
 
   void AsyncReConnect();
 
@@ -197,6 +200,7 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
   ReconnectPhase reconnect_phase_ = ReconnectPhase::Idle;
   bool retry_requested_ = false;
   bool reconnect_now_ = false;
+  Clock::time_point reconnect_deadline_{};
   std::mutex shutdown_mtx_;
 
   std::string uri_;
@@ -214,7 +218,7 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
 
   std::atomic<bool> heartbeat_started_{false};
   unsigned int ping_interval_seconds_ = 3;
-  // Protected by ping_mtx_. A new ping is sent only after the matching pong.
+  // Protected by ping_mtx_. A resume probe may retire one stale heartbeat.
   std::string pending_ping_payload_;
   uint64_t ping_sequence_ = 0;
   Clock::time_point connection_opened_at_{}, ping_queued_at_{},
@@ -222,6 +226,8 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
   Clock::time_point next_heartbeat_report_{};
   int64_t last_pong_rtt_ms_ = 0;
   bool ping_send_failed_ = false, connection_stable_ = false;
+  bool probe_requested_ = false, probing_ = false;
+  Clock::time_point last_response_{};
 
   std::atomic<WsStatus> ws_status_{WsStatus::WsClosed};
   std::atomic<bool> shutdown_{false};

@@ -28,6 +28,9 @@ package("libnice")
         "a7b348db85da59b1c53b07f5427f7565d97c5e8bca0367b7047ceaa3fcd3865b")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "udp_punch_multi_anchor_0.1.24.patch"),
         "b87c086c2b5b92d69de68418aa6f24e6f1aaa777d692a6a5fd2a21898dca1f2e")
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "nat66_0.1.24.patch"),
+        "58e86d6b81c066c65b1bcaba2b559f2b92b4a4c0cbd8a4ed9f49be41213b3398")
+    add_configs("nat66_revision", {description = "Verified IPv6 mappings for ULA bases", default = "1", type = "string", readonly = true})
     add_configs("direct_ready_revision", {description = "Immediate regular nomination and READY for validated direct pairs", default = "1", type = "string", readonly = true})
     add_configs("relay_ready_revision", {description = "Direct preference, strict direct ICE and renewable relay upgrades", default = "4", type = "string", readonly = true})
     add_configs("direct_peer_ipv6", {description = "Pinned IPv6 peer and link-local scope", default = true, type = "boolean", readonly = true})
