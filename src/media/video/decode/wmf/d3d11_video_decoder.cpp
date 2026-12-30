@@ -270,17 +270,29 @@ class D3D11BgraFrame {
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    if (source_444_bits) desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+    // Both the 4:2:0 video processor and the 4:4:4 shader publish BGRA.
+    // Share the pool slot, never the decoder DPB or the processor scratch
+    // texture. Chroma describes the input and does not imply shareability.
+    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
     ComPtr<ID3D11Texture2D> texture;
-    if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) return nullptr;
-    ComPtr<ID3D11RenderTargetView> target;
+    ComPtr<IDXGIResource> resource;
     HANDLE handle = nullptr;
-    if (source_444_bits) {
-      ComPtr<IDXGIResource> resource;
-      if (FAILED(texture.As(&resource)) || FAILED(resource->GetSharedHandle(&handle)) ||
-          !handle || FAILED(device->CreateRenderTargetView(texture.Get(), nullptr, &target)))
-        return nullptr;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture)) ||
+        FAILED(texture.As(&resource)) ||
+        FAILED(resource->GetSharedHandle(&handle)) || !handle) {
+      // Keep 4:2:0 hardware decoding and the existing readback path usable
+      // even on devices that reject shared BGRA allocations.
+      if (source_444_bits) return nullptr;
+      resource.Reset();
+      texture.Reset();
+      handle = nullptr;
+      desc.MiscFlags = 0;
+      if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) return nullptr;
     }
+    ComPtr<ID3D11RenderTargetView> target;
+    if (source_444_bits &&
+        FAILED(device->CreateRenderTargetView(texture.Get(), nullptr, &target)))
+      return nullptr;
     auto* frame = new D3D11BgraFrame(device, context, std::move(texture), width, height);
     frame->target_ = std::move(target);
     if (hdr10) {
@@ -1172,6 +1184,10 @@ class D3D11VideoDecoder::Impl {
     auto* created =
         D3D11BgraFrame::Create(device_.Get(), context_.Get(), width, height);
     if (!created) return nullptr;
+    if (bgra_pool_.empty()) {
+      LOG_INFO("D3D11VA 4:2:0 BGRA pool {}x{}, DXGI sharing={}", width, height,
+               created->Descriptor()->payload.d3d11_bgra.shared_handle != nullptr);
+    }
     if (bgra_pool_.size() < kD3D11BgraPoolSize) {
       bgra_pool_.push_back(created);
       bgra_pool_cursor_ = 0;

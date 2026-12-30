@@ -317,6 +317,7 @@ class RtpVideoReceiver : public ThreadBase {
 
  private:
   std::shared_ptr<IOStatistics> io_statistics_ = nullptr;
+  VideoPacketLoss::Stream loss_stream_;
   uint32_t last_recv_bytes_ = 0;
   uint32_t total_rtp_packets_recv_ = 0;
   uint32_t total_rtp_payload_recv_ = 0;

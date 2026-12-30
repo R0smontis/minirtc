@@ -24,6 +24,18 @@ namespace minirtc {
 // tested without constructing an ICE transport.
 class VideoAdaptationPolicy {
 public:
+  // The input is already fitted to the user's explicit viewport. On a
+  // verified local screen route never inherit a smaller WAN adaptation target.
+  static std::pair<int, int> OutputSize(int width, int height, int adapted_width,
+                                        int adapted_height, bool local_screen) {
+    return local_screen ? std::make_pair(width, height)
+                        : FitVideoResolution(width, height, adapted_width, adapted_height);
+  }
+
+  static int FrameRateCap(int requested, int adapted, bool local_screen) {
+    return local_screen || adapted <= 0 ? requested : adapted;
+  }
+
   struct FrameHealthSignals {
     bool encoded_frame_rate_low = false;
     bool capture_frame_rate_low = false;

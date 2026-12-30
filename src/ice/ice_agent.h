@@ -82,7 +82,8 @@ class IceAgent {
   IceAgent(bool offer_peer, bool use_trickle_ice, bool use_reliable_ice,
            MiniRtcTurnMode turn_mode, bool enable_srtp,
            const IceServerConfiguration& ice_config,
-           const DirectIcePolicy& direct_policy = {});
+           const DirectIcePolicy& direct_policy = {}, bool bypass_tunnels = false,
+           int ip_family = 0);
   ~IceAgent();
 
   int CreateIceAgent(nice_cb_state_changed_t on_state_changed,
@@ -129,6 +130,8 @@ class IceAgent {
 
   IceServerConfiguration ice_config_;
   DirectIcePolicy direct_policy_;
+  const bool bypass_tunnels_;
+  const int ip_family_;
   std::function<void(MiniRtcDirectError)> direct_error_;
 
   bool has_video_stream_ = true;
@@ -252,6 +255,7 @@ class IceAgent {
   std::atomic<bool> punch_negotiated_once_{false};
   std::map<std::string, PunchMappingSnapshot> punch_snapshots_;
   uint64_t punch_epoch_ = 1, punch_snapshot_id_ = 0;
+  PunchPathBackoff punch_backoff_;
   std::unique_ptr<PunchRuntime> punch_runtime_;
   GSource* punch_source_ = nullptr;
   gulong punch_packet_handler_ = 0;

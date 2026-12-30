@@ -364,6 +364,17 @@ void TestVideoFrameCadenceSubharmonicAndPause() {
 }  // namespace
 
 int main() {
+  const auto requested = minirtc::FitVideoResolution(3840, 2160, 2560, 1440);
+  const auto local = VideoAdaptationPolicy::OutputSize(
+      requested.first, requested.second, 1280, 720, true);
+  Expect(local == std::make_pair(2560, 1440),
+         "LAN respects explicit bounds without retaining a smaller WAN target");
+  Expect(VideoAdaptationPolicy::OutputSize(3840, 2160, 1280, 720, false) ==
+             std::make_pair(1280, 720),
+         "public paths retain spatial adaptation");
+  Expect(VideoAdaptationPolicy::FrameRateCap(120, 60, true) == 120 &&
+             VideoAdaptationPolicy::FrameRateCap(120, 60, false) == 60,
+         "LAN restores requested cadence independently of the public path");
   TestProbeDefersCadenceChange();
   TestMaintainFrameRateRecoversWithoutNative();
   TestProbeBlocksStepUp();

@@ -1346,7 +1346,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       }
       if (context->video_rate_control.DropFrame(
               clock_->CurrentTimeUs(), effective_fps_cap,
-              keyframe_pending)) {
+              keyframe_pending, !IsLocalScreen())) {
         context->video_stage_drop_rate_control_total.fetch_add(1, std::memory_order_relaxed);
         return 0;
       }
@@ -1547,7 +1547,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       }
     }
 
-    if (UsesKeyframeSizeBudget(media_config_)) {
+    if (!IsLocalScreen() && UsesKeyframeSizeBudget(media_config_)) {
       int video_count = 0;
       const int64_t now_ms = clock_->CurrentTimeMs();
       for (const auto& [_, sender] : stream_senders_) {
@@ -1604,10 +1604,10 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     // source aspect as exactly as even sizing allows, which is what the
     // resolution ladder selects as well, so the clamped size is used
     // directly with no further adjustment.
-    const auto target_resolution = FitVideoResolution(
+    const auto target_resolution = VideoAdaptationPolicy::OutputSize(
         source_width, source_height,
         context->target_width.value_or(source_width),
-        context->target_height.value_or(source_height));
+        context->target_height.value_or(source_height), IsLocalScreen());
     const int target_width = target_resolution.first;
     const int target_height = target_resolution.second;
     // Encoder-eligible clock arming for the stall detector: at this point the
@@ -2499,7 +2499,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
 
   // Resolution priority adapts temporal load through the frame dropper before
   // encoding. Keep its spatial detail while the network budget recovers.
-  if (maintain_resolution) {
+  if (maintain_resolution || IsLocalScreen()) {
     return;
   }
 
@@ -3165,8 +3165,8 @@ int IceTransportController::EffectiveFrameRateCap(
   // When the ladder is disabled the cap is pinned to the configured rate so
   // behavior is bit-identical to the pre-ladder static cap.
   if (!fps_cap_ladder_enabled_) return media_config_.max_frame_rate;
-  const int cap = context->current_fps_cap;
-  return cap > 0 ? cap : media_config_.max_frame_rate;
+  return VideoAdaptationPolicy::FrameRateCap(media_config_.max_frame_rate,
+                                              context->current_fps_cap, IsLocalScreen());
 }
 
 void IceTransportController::ApplyFpsCapTransition(
@@ -3174,7 +3174,7 @@ void IceTransportController::ApplyFpsCapTransition(
     const std::shared_ptr<StreamContext>& context, int new_cap,
     const char* cause, int64_t now_ms) {
   const int old_cap = EffectiveFrameRateCap(context);
-  if (new_cap <= 0 || new_cap == old_cap) return;
+  if (new_cap <= 0 || new_cap == old_cap || IsLocalScreen()) return;
   // An active resolution probe is judging the encoder against the cadence it
   // was launched at. Changing the cap now rewrites that frame-rate bar
   // mid-trial: a 90->60 step landing inside a 1 s probe turned a measured
@@ -4565,11 +4565,9 @@ int IceTransportController::UpdateVideoSettings(
             ? static_cast<int>(std::min<int64_t>(
                   transport_bitrate, std::numeric_limits<int>::max()))
             : MINIRTC_INIT_BITRATE;
-    const bool native_original_ceiling =
-        preference == MiniRtcVideoDegradationPreference::MaintainResolution &&
-        quality == MiniRtcVideoQualityHigh &&
-        self->video_resolution_width_ == 0 &&
-        self->video_resolution_height_ == 0;
+    const bool use_viewport = self->IsLocalScreen() ||
+        (preference == MiniRtcVideoDegradationPreference::MaintainResolution &&
+         (quality == MiniRtcVideoQualityHigh || self->video_resolution_width_ > 0));
     for (auto& [name, context] : self->stream_senders_) {
       if (!context || context->type != StreamType::kVideo) continue;
       auto config = current_config;
@@ -4581,7 +4579,7 @@ int IceTransportController::UpdateVideoSettings(
       config.init_bitrate = context->applied_target_bitrate.value_or(
           context->desired_target_bitrate.value_or(fallback_bitrate));
       if (context->source_width > 0 && context->source_height > 0) {
-        if (native_original_ceiling) {
+        if (use_viewport) {
           config.init_width = context->source_width;
           config.init_height = context->source_height;
         } else {
@@ -4670,7 +4668,7 @@ int IceTransportController::UpdateVideoSettings(
       if (prepared.width > 0 && prepared.height > 0) {
         context->target_width = prepared.width;
         context->target_height = prepared.height;
-      } else if (native_original_ceiling) {
+      } else if (use_viewport) {
         context->target_width.reset();
         context->target_height.reset();
       }
@@ -5282,7 +5280,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
             media_config_.video_degradation_preference ==
             MiniRtcVideoDegradationPreference::MaintainFrameRate;
         const bool allow_spatial_downgrade =
-            media_config_.video_degradation_preference !=
+            !IsLocalScreen() && media_config_.video_degradation_preference !=
             MiniRtcVideoDegradationPreference::MaintainResolution;
         const bool is_screen_content =
             media_config_.video_content_type ==
@@ -5351,10 +5349,11 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
           if (!allow_spatial_downgrade) {
             int locked_width = source_width;
             int locked_height = source_height;
-            const bool native_original_ceiling =
-                video_quality_ == MiniRtcVideoQualityHigh &&
-                video_resolution_width_ == 0 && video_resolution_height_ == 0;
-            if (!native_original_ceiling &&
+            // The source already contains the v2 bound. Do not impose a
+            // second legacy 16:9 pixel budget on portrait or ultrawide streams.
+            const bool use_viewport = IsLocalScreen() ||
+                video_quality_ == MiniRtcVideoQualityHigh || video_resolution_width_ > 0;
+            if (!use_viewport &&
                 resolution_adapter_->GetResolution(
                     std::numeric_limits<int>::max(), source_width,
                     source_height, &locked_width, &locked_height) != 0) {

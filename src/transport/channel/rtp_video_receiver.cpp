@@ -435,7 +435,8 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
                                      arrival_time.us());
       if (io_statistics_) {
         io_statistics_->IncrementVideoInboundRtpPacketCount();
-        io_statistics_->UpdateVideoPacketLossCount(media_packet->SequenceNumber());
+        io_statistics_->UpdateVideoPacketLossCount(
+            loss_stream_, media_packet->Ssrc(), media_packet->SequenceNumber());
       }
     }
     if (RtxEnabled()) {
@@ -547,7 +548,7 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
     io_statistics_->IncrementVideoInboundRtpPacketCount();
     if (!is_recovered) {
       io_statistics_->UpdateVideoPacketLossCount(
-          media_packet->SequenceNumber());
+          loss_stream_, media_packet->Ssrc(), media_packet->SequenceNumber());
     }
   }
 

@@ -72,11 +72,13 @@ PunchRuntime::PunchRuntime(NiceAgent* a, guint stream, bool offer,
                            const Keys& keys, Id generation,
                            PunchMappingSnapshot snapshot, int64_t deadline,
                            uint64_t log_id, uint32_t attempt_limit,
-                           bool multi_anchor, bool early_renewal)
+                           bool multi_anchor, bool early_renewal,
+                           PunchPathBackoff* backoff)
     : agent_(a),
       stream_(stream),
       offer_(offer),
       multi_anchor_(multi_anchor),
+      backoff_(offer && multi_anchor && early_renewal ? backoff : nullptr),
       attempt_limit_(attempt_limit),
       epoch_(epoch),
       log_id_(log_id),
@@ -116,8 +118,21 @@ PunchRuntime::PunchRuntime(NiceAgent* a, guint stream, bool offer,
         now + local_config_.mapping_sample_max_age_ms - age;
   };
   hooks.plan = [this, early_renewal](const Json& local, const Json& remote) {
-    return offer_ ? MakePunchPlan(local, remote, early_renewal)
-                  : MakePunchPlan(remote, local, early_renewal);
+    auto plan = offer_ ? MakePunchPlan(local, remote, early_renewal)
+                       : MakePunchPlan(remote, local, early_renewal);
+    // An answerer never opens extra sockets before receiving PREPARE.
+    // Re-evaluate both authenticated mappings before suppressing that step.
+    if (backoff_ && plan) {
+      const PunchPathBackoff::Path path{
+          local["base"]["ip"], remote["base"]["ip"], (*plan)["anchor"],
+          (*plan)["anchor_endpoint"]["ip"], (*plan)["peer_ip"]};
+      if (!backoff_->Allow(path, g_get_monotonic_time() / 1000)) {
+        LOG_INFO("ICE punch session={:016x} event=deferred reason=silent-path",
+                 log_id_);
+        plan.reset();
+      }
+    }
+    return plan;
   };
   hooks.prepare = [this](const Json& p) { return Prepare(p); };
   hooks.poll_prepare = [this]() { return PrepareBatch(); };
@@ -588,6 +603,14 @@ void PunchRuntime::Stop(const std::string& reason, bool notify) {
   if (stopped_) return;
   stopped_ = true;
   if (negotiation_) negotiation_->Stop(reason, notify);
+  if (backoff_ && attempt_) {
+    // Some multi-WAN samples return fewer than eight usable mappings. A
+    // substantial round counts, but a setup failure or a tiny one does not.
+    const bool silent = reason == "timeout" && draining_ &&
+        probes_tx_ >= kMultiAnchorWaves * kMultiAnchorProbesPerWave / 2 &&
+        !probes_rx_ && !acks_matched_ && !send_errors_ && !control_tx_errors_;
+    backoff_->Complete(silent, g_get_monotonic_time() / 1000);
+  }
   LOG_INFO(
       "ICE punch session={:016x} event=stop reason={} attempt={} sockets={} "
       "control_tx_attempts={} control_tx_errors={} control_rx={} direct_rx={} "

@@ -90,6 +90,8 @@ typedef struct PeerConnectionParams {
   // negotiated codec) are enforced downstream in the transport.
   MiniRtcVideoChromaFormat video_chroma_format = MiniRtcVideoChromaFormat::Yuv420;
   const char* signal_server_ca_cert_path = nullptr;
+  bool bypass_tunnels = false;
+  int ice_ip_family = 0;
   MiniRtcProxyMode signaling_proxy_mode = MiniRtcProxyDirect;
   std::string signaling_proxy_host;
   int signaling_proxy_port = 0;
@@ -139,6 +141,7 @@ class PeerConnection {
 
   int SendVideoFrame(const MiniRtcVideoFrame* video_frame, const char* stream_id);
   int RequestVideoKeyFrame(const char* stream_id);
+  int RequestVideoKeyFrameForPeer(const char* stream_id, const std::string& remote_id);
   int RequestAllVideoKeyFrames();
   int UpdateVideoBitrateLimit(const std::string& remote_id, int max_bitrate_bps);
   int SetVideoSendPaused(const std::string& remote_id, bool paused);

@@ -1,0 +1,209 @@
+--- a/agent/agent.h
++++ b/agent/agent.h
+@@ -552,4 +552,13 @@
+ nice_agent_add_local_address (NiceAgent *agent, NiceAddress *addr);
+
++/* Per-agent policy for UDP ICE (including extra punch endpoints) and
++ * outbound TURN/TCP. Called before bind/connect, with the agent locked.
++ * Return FALSE to discard the socket. Does not enable host ICE-TCP.
++ * Install once before adding streams. Ownership transfers on success. */
++typedef gboolean (*NiceAgentSocketPolicy) (GSocket *socket,
++    const NiceAddress *local_address, gpointer user_data);
++gboolean nice_agent_set_socket_policy (NiceAgent *agent,
++    NiceAgentSocketPolicy policy, gpointer user_data, GDestroyNotify destroy);
++
+ /**
+  * nice_agent_add_stream:
+--- a/nice/libnice.sym
++++ b/nice/libnice.sym
+@@ -20,4 +20,5 @@
+ nice_address_to_string
+ nice_agent_add_local_address
++nice_agent_set_socket_policy
+ nice_agent_add_stream
+ nice_agent_close_async
+--- a/agent/agent-priv.h
++++ b/agent/agent-priv.h
+@@ -141,4 +141,7 @@
+   gchar *direct_peer_ip; /* immutable before stream creation; NULL = managed ICE */
+   NiceAddress direct_peer_address;
++  NiceAgentSocketPolicy socket_policy;
++  gpointer socket_policy_data;
++  GDestroyNotify socket_policy_destroy;
+   gchar *stun_servers; /* optional bounded endpoint list */
+   guint stun_probe_sequence;
+--- a/agent/agent.c
++++ b/agent/agent.c
+@@ -3116,5 +3116,5 @@
+       nice_address_set_from_string (&proxy_server, agent->proxy_ip)) {
+     nice_address_set_port (&proxy_server, agent->proxy_port);
+-    nicesock = nice_tcp_bsd_socket_new (agent->main_context, &local_address,
++    nicesock = nice_tcp_bsd_socket_new (agent, &local_address,
+         &proxy_server, reliable_tcp);
+
+@@ -3136,5 +3136,5 @@
+
+   if (nicesock == NULL) {
+-    nicesock = nice_tcp_bsd_socket_new (agent->main_context, &local_address,
++    nicesock = nice_tcp_bsd_socket_new (agent, &local_address,
+         server, reliable_tcp);
+
+@@ -3187,6 +3187,5 @@
+       nice_address_set_port (&addr, 0);
+
+-      new_socket = nice_udp_bsd_socket_new (agent->main_context, &addr,
+-          agent->recv_tos, NULL);
++      new_socket = nice_udp_bsd_socket_new_for_agent (agent, &addr, NULL);
+       if (new_socket) {
+         _priv_set_socket_tos (agent, new_socket, stream->tos);
+@@ -4356,4 +4355,22 @@
+
+ NICEAPI_EXPORT gboolean
++nice_agent_set_socket_policy (NiceAgent *agent, NiceAgentSocketPolicy policy,
++    gpointer user_data, GDestroyNotify destroy)
++{
++  gboolean ok = FALSE;
++
++  g_return_val_if_fail (NICE_IS_AGENT (agent) && policy != NULL, FALSE);
++  agent_lock (agent);
++  if (agent->streams == NULL && agent->socket_policy == NULL) {
++    agent->socket_policy = policy;
++    agent->socket_policy_data = user_data;
++    agent->socket_policy_destroy = destroy;
++    ok = TRUE;
++  }
++  agent_unlock_and_emit (agent);
++  return ok;
++}
++
++NICEAPI_EXPORT gboolean
+ nice_agent_add_local_address (NiceAgent *agent, NiceAddress *addr)
+ {
+@@ -6518,4 +6535,9 @@
+   g_clear_pointer (&agent->direct_peer_ip, g_free);
+   g_clear_pointer (&agent->stun_servers, g_free);
++  if (agent->socket_policy_destroy)
++    agent->socket_policy_destroy (agent->socket_policy_data);
++  agent->socket_policy = NULL;
++  agent->socket_policy_destroy = NULL;
++  agent->socket_policy_data = NULL;
+
+   g_free (agent->proxy_ip);
+--- a/agent/discovery.c
++++ b/agent/discovery.c
+@@ -787,5 +787,8 @@
+      level ufrag/password are used */
+   if (transport == NICE_CANDIDATE_TRANSPORT_UDP) {
+-    nicesock = nice_udp_bsd_socket_new (agent->main_context, address, agent->recv_tos, &error);
++    nicesock = nice_udp_bsd_socket_new_for_agent (agent, address, &error);
++  } else if (agent->socket_policy) {
++    /* No unscoped ICE-TCP host sockets under an explicit UDP policy. */
++    return HOST_CANDIDATE_CANT_CREATE_SOCKET;
+   } else if (transport == NICE_CANDIDATE_TRANSPORT_TCP_ACTIVE) {
+     nicesock = nice_tcp_active_socket_new (agent->main_context, address);
+--- a/agent/punch.c
++++ b/agent/punch.c
+@@ -116,5 +116,5 @@
+     } while (!g_atomic_int_compare_and_exchange (&live_sockets, used, used + 1));
+     nice_address_set_port (&address, 0);
+-    s = nice_udp_bsd_socket_new (a->main_context, &address, a->recv_tos, &error);
++    s = nice_udp_bsd_socket_new_for_agent (a, &address, &error);
+     if (!s) {
+       g_clear_error (&error); g_atomic_int_add (&live_sockets, -1); goto done;
+--- a/socket/udp-bsd.h
++++ b/socket/udp-bsd.h
+@@ -48,4 +48,8 @@
+     GError **error);
+
++NiceSocket *
++nice_udp_bsd_socket_new_for_agent (NiceAgent *agent, NiceAddress *addr,
++    GError **error);
++
+ G_END_DECLS
+
+--- a/socket/udp-bsd.c
++++ b/socket/udp-bsd.c
+@@ -92,7 +92,25 @@
+ };
+
++static NiceSocket *
++udp_socket_new (GMainContext *ctx, NiceAddress *addr, gboolean recv_tos,
++    NiceAgent *agent, GError **error);
++
+ NiceSocket *
+ nice_udp_bsd_socket_new (GMainContext *ctx, NiceAddress *addr, gboolean recv_tos,
+     GError **error)
++{
++  return udp_socket_new (ctx, addr, recv_tos, NULL, error);
++}
++
++NiceSocket *
++nice_udp_bsd_socket_new_for_agent (NiceAgent *agent, NiceAddress *addr,
++    GError **error)
++{
++  return udp_socket_new (agent->main_context, addr, agent->recv_tos, agent, error);
++}
++
++static NiceSocket *
++udp_socket_new (GMainContext *ctx, NiceAddress *addr, gboolean recv_tos,
++    NiceAgent *agent, GError **error)
+ {
+   union {
+@@ -156,6 +174,15 @@
+   }
+
++  if (agent && agent->socket_policy &&
++      !agent->socket_policy (gsock, addr, agent->socket_policy_data)) {
++    g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
++        "Local socket policy rejected ICE socket");
++    g_slice_free (NiceSocket, sock);
++    g_object_unref (gsock);
++    return NULL;
++  }
++
+ #if defined(IP_UNICAST_IF) && defined(IPV6_UNICAST_IF)
+-  if (addr) {
++  if (addr && !(agent && agent->socket_policy)) {
+     guint if_index = nice_interfaces_get_if_index_by_addr (addr);
+
+--- a/socket/tcp-bsd.h
++++ b/socket/tcp-bsd.h
+@@ -43,6 +43,6 @@
+
+ NiceSocket *
+-nice_tcp_bsd_socket_new (GMainContext *ctx, NiceAddress *remote_addr,
+-    NiceAddress *local_addr, gboolean reliable);
++nice_tcp_bsd_socket_new (NiceAgent *agent, NiceAddress *local_addr,
++    NiceAddress *remote_addr, gboolean reliable);
+
+ NiceSocket *
+--- a/socket/tcp-bsd.c
++++ b/socket/tcp-bsd.c
+@@ -129,5 +129,5 @@
+
+ NiceSocket *
+-nice_tcp_bsd_socket_new (GMainContext *ctx, NiceAddress *local_addr,
++nice_tcp_bsd_socket_new (NiceAgent *agent, NiceAddress *local_addr,
+     NiceAddress *remote_addr, gboolean reliable)
+ {
+@@ -182,4 +182,11 @@
+   g_socket_set_option (gsock, IPPROTO_TCP, TCP_NODELAY, TRUE, NULL);
+
++  if (agent->socket_policy &&
++      !agent->socket_policy (gsock, local_addr, agent->socket_policy_data)) {
++    g_object_unref (gaddr);
++    g_object_unref (gsock);
++    return NULL;
++  }
++
+   gret = g_socket_connect (gsock, gaddr, NULL, &gerr);
+   g_object_unref (gaddr);
+@@ -205,6 +212,6 @@
+   g_object_unref (gaddr);
+
+-  sock = nice_tcp_bsd_socket_new_from_gsock (ctx, gsock, local_addr, remote_addr,
+-      reliable);
++  sock = nice_tcp_bsd_socket_new_from_gsock (agent->main_context, gsock,
++      local_addr, remote_addr, reliable);
+   g_object_unref (gsock);
+

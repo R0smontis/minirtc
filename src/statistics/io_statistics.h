@@ -15,6 +15,8 @@
 #include <optional>
 #include <thread>
 
+#include "video_packet_loss.h"
+
 namespace minirtc {
 
 class IOStatistics {
@@ -51,7 +53,10 @@ class IOStatistics {
 
   void UpdateVideoInboundBytes(uint32_t bytes);
   void UpdateVideoOutboundBytes(uint32_t bytes);
-  void UpdateVideoPacketLossCount(uint16_t seq_num);
+  void UpdateVideoPacketLossCount(VideoPacketLoss::Stream& stream,
+                                  uint32_t ssrc, uint16_t seq_num) {
+    video_loss_.Observe(stream, ssrc, seq_num);
+  }
 
   void UpdateAudioInboundBytes(uint32_t bytes);
   void UpdateAudioOutboundBytes(uint32_t bytes);
@@ -93,10 +98,7 @@ class IOStatistics {
 
   std::atomic<uint32_t> video_inbound_bytes_ = 0;
   std::atomic<uint32_t> video_outbound_bytes_ = 0;
-  std::atomic<uint16_t> last_received_video_rtp_pkt_seq_ = 0;
-  uint16_t current_period_last_received_video_rtp_pkt_seq_ = 0;
-  uint16_t previous_period_last_received_video_rtp_pkt_seq_ = 0;
-  uint16_t expected_video_inbound_rtp_pkt_cnt_ = 0;
+  VideoPacketLoss video_loss_;
   std::atomic<uint32_t> audio_inbound_bytes_ = 0;
   std::atomic<uint32_t> audio_outbound_bytes_ = 0;
   std::atomic<uint16_t> last_received_audio_rtp_pkt_seq_ = 0;
@@ -120,7 +122,6 @@ class IOStatistics {
   std::atomic<uint32_t> video_outbound_rtp_pkt_cnt_ = 0;
   std::atomic<uint32_t> audio_outbound_rtp_pkt_cnt_ = 0;
 
-  std::atomic<uint32_t> video_rtp_pkt_loss_cnt_ = 0;
   std::atomic<uint32_t> audio_rtp_pkt_loss_cnt_ = 0;
   std::atomic<uint32_t> data_rtp_pkt_loss_cnt_ = 0;
 
@@ -133,7 +134,6 @@ class IOStatistics {
   uint32_t total_inbound_bitrate_ = 0;
   uint32_t total_outbound_bitrate_ = 0;
 
-  float video_rtp_pkt_loss_rate_ = 0;
   float audio_rtp_pkt_loss_rate_ = 0;
   float data_rtp_pkt_loss_rate_ = 0;
 };

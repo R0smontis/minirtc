@@ -1,5 +1,7 @@
 #include "rtp_audio_receiver.h"
 
+#include <utility>
+
 #define RTCP_RR_INTERVAL 1000
 
 // Frame-size bit signalling in-band FEC on the internal receiver->decoder
@@ -206,8 +208,12 @@ gboolean RtpAudioReceiver::PlayoutTimerTick(gpointer data) {
       std::pair<RtpAudioReceiver*, std::shared_ptr<PlayoutControl>>*>(data);
   std::shared_ptr<PlayoutControl> control = timer_context->second;
   std::lock_guard lock(control->mutex);
-  // The one-shot source is consumed by this dispatch regardless of outcome.
-  control->source = nullptr;
+  // GLib holds the dispatch reference until we return G_SOURCE_REMOVE.
+  // Drop our creation reference before PumpLocked arms the next one-shot.
+  // ShutdownPlayout may already have taken it under the same lock.
+  if (auto* fired = std::exchange(control->source, nullptr)) {
+    g_source_unref(fired);
+  }
   RtpAudioReceiver* self = control->receiver;
   if (self) {
     self->PumpLocked();

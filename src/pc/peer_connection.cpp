@@ -306,6 +306,8 @@ int PeerConnection::Init(PeerConnectionParams params) {
 
   legacy_turn_config_.reset();
   per_connection_ice_config_ = false;
+  connection_info_.bypass_tunnels = params.bypass_tunnels;
+  connection_info_.ice_ip_family = params.ice_ip_family;
   connection_info_.starting_bitrates = starting_bitrates;
   connection_info_.disable_receiver_padding_probing =
       disable_receiver_padding_probing;
@@ -435,7 +437,7 @@ int PeerConnection::Init(PeerConnectionParams params) {
     ws_transport_->SetCustomCaCertPath(signal_server_ca_cert_path_);
   }
   ws_transport_->SetProxy(params.signaling_proxy_mode, std::move(params.signaling_proxy_host),
-                          params.signaling_proxy_port);
+                          params.signaling_proxy_port, params.bypass_tunnels);
   signal_sender_ = std::make_shared<CallbackSignalSender>(
       [ws = ws_transport_](const std::string& message) {
         if (ws->GetStatus() != WsStatus::WsOpened) return -1;
@@ -1045,6 +1047,16 @@ int PeerConnection::RequestVideoKeyFrame(const char* stream_id) {
   }
 
   return ret;
+}
+
+int PeerConnection::RequestVideoKeyFrameForPeer(const char* stream_id,
+                                                const std::string& remote_id) {
+  std::shared_lock lock(peer_connection_map_mutex_);
+  const auto it = peer_connection_map_.find(remote_id);
+  if (it == peer_connection_map_.end() || !it->second ||
+      (host_admission_required_ &&
+       !it->second->host_admitted.load(std::memory_order_acquire))) return -1;
+  return it->second->RequestVideoKeyFrame(stream_id);
 }
 
 int PeerConnection::UpdateVideoBitrateLimit(const std::string& remote_id,

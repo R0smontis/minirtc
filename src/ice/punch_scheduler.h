@@ -8,6 +8,7 @@
 #define _PUNCH_SCHEDULER_H_
 
 #include <algorithm>
+#include <array>
 #include <set>
 
 #include "punch_config.h"
@@ -51,6 +52,36 @@ std::optional<punch::Json> PunchHello(const PunchMappingSnapshot&,
 std::optional<punch::Json> MakePunchPlan(const punch::Json& offer,
                                          const punch::Json& answer,
                                          bool early_renewal = false);
+// Offerer only, on the ICE context. The normal STUN checks and authenticated
+// HELLO continue on every renewal. Only the expensive extra socket waves can
+// cool down, and only on the same path after repeated silent attempts.
+class PunchPathBackoff {
+ public:
+  using Path = std::array<std::string, 5>;
+  bool Allow(const Path& path, int64_t now_ms) {
+    if (path != path_) {
+      *this = {};
+      path_ = path;
+    }
+    return now_ms >= retry_at_ms_;
+  }
+
+  void Complete(bool silent_timeout, int64_t now_ms) {
+    if (!silent_timeout) {
+      *this = {};
+      return;
+    }
+    failures_ = std::min(failures_ + 1, 5u);
+    if (failures_ >= 3)
+      retry_at_ms_ = now_ms + (30000LL << (failures_ - 3));
+  }
+
+ private:
+  Path path_{};
+  unsigned failures_ = 0;
+  int64_t retry_at_ms_ = 0;
+};
+
 using PunchRandom = std::function<bool(uint32_t&)>;
 // Sampling without replacement from unexcluded ports in 1024..65535 using:
 // 1) peer STUN stride/neighborhood hints first (sub-250 ms hit on sequential CGNAT),

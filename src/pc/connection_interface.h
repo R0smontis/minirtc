@@ -33,6 +33,8 @@ struct ConnectionInfo {
   bool disable_receiver_padding_probing = false;
   bool disable_video_jitter_buffer = false;
   bool desktop_realtime_rate_control = true;
+  bool bypass_tunnels = false;
+  int ice_ip_family = 0;
   DirectIcePolicy direct_policy;
   std::function<void(MiniRtcDirectError)> direct_error;
   std::optional<IceServerConfiguration> ice_config;

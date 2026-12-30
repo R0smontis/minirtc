@@ -235,6 +235,9 @@ target("ws")
     set_kind("object")
     add_deps("log")
     add_files("src/ws/*.cpp")
+    if is_os("windows") then
+        add_syslinks("iphlpapi", "ws2_32", {public = true})
+    end
     add_includedirs("src/api")
     add_includedirs("src/ws", {public = true})
 
@@ -430,6 +433,7 @@ target("minirtc")
     add_includedirs("src/rtc", "src/api")
 
     if is_os("windows") then
+        add_syslinks("iphlpapi", "ws2_32", {public = true})
         if is_config("USE_CUDA", true) then
             add_syslinks("d3d11", "dxgi", {public = true})
             add_linkdirs("thirdparty/nvcodec/lib/x64")
@@ -937,11 +941,21 @@ target("pacing_config_test")
     add_packages("spdlog")
 target_end()
 
+target("video_packet_loss_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/video_packet_loss_test.cpp")
+    add_includedirs("src/statistics")
+target_end()
+
 target("ice_address_policy_test")
     set_kind("binary")
     set_default(false)
-    add_files("tests/ice_address_policy_test.cpp")
-    add_includedirs("src/ice", "src/common")
+    add_files("tests/ice_address_policy_test.cpp", "src/ws/direct_route.cpp")
+    add_includedirs("src/ice", "src/common", "src/ws")
+    if is_os("windows") then
+        add_syslinks("iphlpapi", "ws2_32")
+    end
     add_packages("asio")
 target_end()
 

@@ -843,6 +843,12 @@ class IceTransportController
   // Shared field list for the teardown INFO and the one-shot stall WARN.
   static std::string FormatVideoSendStageFields(const StreamContext& context);
   std::atomic<NetworkPath> network_path_{NetworkPath::kUnknown};
+  // Caller holds stream_senders_mutex_. Manual public-IP sessions still
+  // use normal adaptation even if their UI calls the mode "direct".
+  bool IsLocalScreen() const {
+    return network_path_.load(std::memory_order_relaxed) == NetworkPath::kLan &&
+           media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent;
+  }
   std::atomic<int> pacing_max_frame_rate_{60};
   uint64_t cc_route_id_ = 0;      // Accessed only on task_queue_cc_.
   double cwnd_reduce_ratio_ = 0;  // Protected by stream_senders_mutex_.

@@ -483,6 +483,7 @@ int WsClient::Connect(const std::string& uri) {
   // its I/O service first so that a setup exception leaves teardown safe.
   auto endpoint = std::make_shared<client>();
   endpoint->proxy_mode = proxy_mode_;
+  endpoint->bypass_tunnels = bypass_tunnels_;
   endpoint->proxy_host = proxy_host_;
   endpoint->proxy_port = proxy_port_;
   endpoint->init_asio();

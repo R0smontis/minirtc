@@ -873,6 +873,15 @@ enum MiniRtcProxyMode {
 MINIRTC_API int MiniRtcSetSignalingProxy(MiniRtcPeerPtr* peer, MiniRtcProxyMode mode,
                                         const char* host, int port);
 
+// Set before MiniRtcInit for the desktop user's explicit no-proxy choice.
+// Independent from a system/PAC route resolving to DIRECT. Does not change
+// TURN requirements or the separately pinned MiniRtcInitDirectPeer path.
+MINIRTC_API int MiniRtcSetBypassTunnels(MiniRtcPeerPtr* peer, bool enable);
+
+/// Before MiniRtcInit: constrain this peer's ICE candidates to 4, 6, or 0
+/// (dual stack). Signaling and other sessions retain their own policy.
+MINIRTC_API int MiniRtcSetIceIpFamily(MiniRtcPeerPtr* peer, int family);
+
 /**
  * @brief Read configuration and start asynchronous signaling/login.
  * @return -1 for an invalid peer; otherwise 0 in the current wrapper, which
@@ -1143,6 +1152,12 @@ MINIRTC_API int MiniRtcSetVideoGapCompensation(
  */
 MINIRTC_API int MiniRtcRequestVideoKeyFrame(MiniRtcPeerPtr* peer_ptr, const char* stream_id);
 
+/// Request a local key frame for one named stream of one admitted peer.
+/// Missing peers and empty IDs fail without broadcasting to other viewers.
+MINIRTC_API int MiniRtcRequestVideoKeyFrameForPeer(
+    MiniRtcPeerPtr* peer_ptr, const char* stream_id,
+    const char* remote_id, size_t remote_id_size);
+
 /// Request local key frames for all outgoing video streams on current peers.
 /// Return values and asynchronous behavior follow MiniRtcRequestVideoKeyFrame.
 MINIRTC_API int MiniRtcRequestAllVideoKeyFrames(MiniRtcPeerPtr* peer_ptr);
@@ -1270,6 +1285,11 @@ MINIRTC_API int MiniRtcConfigureTlsContext(void* openssl_ssl_ctx,
 MINIRTC_API char* MiniRtcInspectServerCertificate(
     const char* host_or_url, int port, const char* custom_ca_cert_path,
     int timeout_ms);
+
+/// As above, using the interface policy of a desktop signaling connection.
+MINIRTC_API char* MiniRtcInspectServerCertificateWithRoute(
+    const char* host_or_url, int port, const char* custom_ca_cert_path,
+    int timeout_ms, bool bypass_tunnels);
 
 // -----------------------------------------------------------------------------
 // Address, rejection and timing helpers

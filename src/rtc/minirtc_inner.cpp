@@ -131,6 +131,19 @@ int MiniRtcSetSignalingProxy(MiniRtcPeerPtr* peer, MiniRtcProxyMode mode,
   return 0;
 }
 
+int MiniRtcSetIceIpFamily(MiniRtcPeerPtr* peer, int family) {
+  if (!peer || !peer->peer_connection || (family != 0 && family != 4 && family != 6))
+    return -1;
+  peer->pc_params.ice_ip_family = family;
+  return 0;
+}
+
+int MiniRtcSetBypassTunnels(MiniRtcPeerPtr* peer, bool enable) {
+  if (!peer || !peer->peer_connection) return -1;
+  peer->pc_params.bypass_tunnels = enable;
+  return 0;
+}
+
 int MiniRtcInit(MiniRtcPeerPtr* peer_ptr) {
   if (!peer_ptr || !peer_ptr->peer_connection) {
     LOG_ERROR("Peer connection not created");
@@ -322,6 +335,16 @@ int MiniRtcRequestVideoKeyFrame(MiniRtcPeerPtr* peer_ptr,
   }
 
   return peer_ptr->peer_connection->RequestVideoKeyFrame(stream_id);
+}
+
+int MiniRtcRequestVideoKeyFrameForPeer(MiniRtcPeerPtr* peer_ptr,
+                                       const char* stream_id,
+                                       const char* remote_id,
+                                       size_t remote_id_size) {
+  if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id ||
+      !remote_id || !remote_id_size) return -1;
+  return peer_ptr->peer_connection->RequestVideoKeyFrameForPeer(
+      stream_id, std::string(remote_id, remote_id_size));
 }
 
 int MiniRtcUpdateVideoSettings(MiniRtcPeerPtr* peer_ptr, const char* remote_id,

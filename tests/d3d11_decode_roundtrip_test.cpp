@@ -19,6 +19,7 @@
 #include <windows.h>
 #include <unknwn.h>
 #include <d3d11.h>
+#include <wrl/client.h>
 #include <gl/GL.h>
 #endif
 
@@ -220,6 +221,36 @@ bool RunRoundtrip(VideoCodecType codec, uint32_t width, uint32_t height,
                            idx);
               std::exit(1);
             }
+#if defined(_WIN32)
+            const auto& bgra = nat->payload.d3d11_bgra;
+            if (bgra.source_444_bits || bgra.hdr10_texture) {
+              std::fprintf(stderr, "FAIL: NV12 source reported as true color or HDR\n");
+              std::exit(1);
+            }
+            if (gpu_native_count == 0) {
+              using Microsoft::WRL::ComPtr;
+              auto* texture = static_cast<ID3D11Texture2D*>(bgra.texture);
+              auto* device = static_cast<ID3D11Device*>(bgra.device);
+              D3D11_TEXTURE2D_DESC desc{};
+              texture->GetDesc(&desc);
+              // Sharing may be disabled by the adapter. Probe the same
+              // allocation before accepting a missing direct-output handle.
+              ComPtr<ID3D11Texture2D> probe;
+              if (!bgra.shared_handle) {
+                desc.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
+                if (SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &probe)))
+                  texture = probe.Get();
+              }
+              ComPtr<IDXGIResource> resource;
+              HANDLE shared = nullptr;
+              if (SUCCEEDED(texture->QueryInterface(IID_PPV_ARGS(&resource))))
+                resource->GetSharedHandle(&shared);
+              if (shared != bgra.shared_handle) {
+                std::fprintf(stderr, "FAIL: missing or stale 4:2:0 DXGI handle\n");
+                std::exit(1);
+              }
+            }
+#endif
             ++gpu_native_count;
           } else if (!expect_cpu_native) {
             std::fprintf(stderr,
@@ -923,15 +954,16 @@ int main() {
   ran += RunRoundtrip(VideoCodecType::H265, 1920, 1080, true) ? 1 : 0;
   ran += RunRoundtrip(VideoCodecType::H264, 2560, 1440, true) ? 1 : 0;
   ran += RunRoundtrip(VideoCodecType::H264, 3840, 2160, true) ? 1 : 0;
+  ran += RunRoundtrip(VideoCodecType::H265, 3840, 2160, true) ? 1 : 0;
 #if defined(_WIN32)
   TestWglDxInteropRoundtrip();
   TestDirectD3D11Nv12DecodeOutput();
   TestNativeD3D11HevcInlineAndSplitFrame();
 #endif
   if (ran == 0) {
-    std::printf("d3d11_decode_roundtrip_test: SKIP (0/5 roundtrips ran)\n");
+    std::printf("d3d11_decode_roundtrip_test: SKIP (0/6 roundtrips ran)\n");
     return 77;
   }
-  std::printf("d3d11_decode_roundtrip_test: PASS (%d/5 roundtrips)\n", ran);
+  std::printf("d3d11_decode_roundtrip_test: PASS (%d/6 roundtrips)\n", ran);
   return 0;
 }

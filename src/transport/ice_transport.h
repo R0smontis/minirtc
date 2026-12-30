@@ -65,8 +65,11 @@ class IceTransport {
                            MiniRtcVideoChromaFormat video_chroma_format =
                                MiniRtcVideoChromaFormat::Yuv420);
 
-  void SetDirectPolicy(const DirectIcePolicy& policy,
-                       std::function<void(MiniRtcDirectError)> error) {
+  void SetNetworkPolicy(const DirectIcePolicy& policy,
+                        std::function<void(MiniRtcDirectError)> error,
+                        bool bypass_tunnels, int ip_family = 0) {
+    ice_ip_family_ = ip_family;
+    bypass_tunnels_ = bypass_tunnels;
     direct_policy_ = policy;
     direct_error_ = std::move(error);
   }
@@ -324,6 +327,8 @@ class IceTransport {
   std::atomic<bool> is_closed_{false};
   std::shared_ptr<SignalSender> ice_ws_transport_ = nullptr;
   DirectIcePolicy direct_policy_;
+  bool bypass_tunnels_ = false;
+  int ice_ip_family_ = 0;
   std::function<void(MiniRtcDirectError)> direct_error_;
   std::atomic<bool> secure_ready_reported_{false};
 

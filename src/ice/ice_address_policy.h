@@ -15,6 +15,8 @@
 #include <string_view>
 #include <vector>
 
+#include "direct_route.h"
+
 namespace minirtc {
 
 struct IceLocalAddressSummary {
@@ -29,6 +31,7 @@ struct LocalAddressFilterResult {
   size_t excluded_link_local = 0;
   size_t excluded_duplicate_v6_prefix = 0;
   size_t excluded_benchmark_v4 = 0;
+  size_t excluded_interface = 0;
 };
 
 enum class IceIpv6Scope {
@@ -83,22 +86,31 @@ inline bool ParseIceIpAddress(std::string_view text,
 // Filter local host addresses for standard (non-direct-pinned) ICE:
 // 1. Exclude unscoped IPv6 link-local (fe80::/10) and RFC 2544 proxy TUN
 //    addresses (198.18.0.0/15) unless no other local addresses exist.
+//    In no-proxy mode benchmark addresses are never fallback candidates.
 // 2. Deduplicate IPv6 addresses to at most one address per /64 subnet prefix
 //    so RFC 4941 temporary privacy addresses on Windows/macOS do not multiply
 //    connectivity checks across the exact same interface and prefix.
 inline LocalAddressFilterResult FilterLocalIceAddresses(
-    const std::vector<std::string>& raw_addresses) {
+    const std::vector<std::string>& raw_addresses,
+    const route::Interfaces* direct = nullptr, int ip_family = 0) {
   LocalAddressFilterResult result;
   std::vector<std::string> fallback_addresses;
   std::set<std::array<uint8_t, 8>> seen_v6_subnets;
 
   for (const auto& text : raw_addresses) {
+    // Check ownership before /64 de-duplication and the fallback lists, so
+    // neither path can reintroduce a tunnel or hide a real LAN address.
+    if (direct && !direct->IndexFor(text)) {
+      ++result.excluded_interface;
+      continue;
+    }
     asio::ip::address addr;
     if (!ParseIceIpAddress(text, addr)) continue;
+    if (ip_family && ip_family != (addr.is_v4() ? 4 : 6)) continue;
     if (addr.is_v4()) {
       if (IsBenchmarkIpv4(addr.to_v4().to_bytes())) {
         ++result.excluded_benchmark_v4;
-        fallback_addresses.push_back(text);
+        if (!direct) fallback_addresses.push_back(text);
         continue;
       }
       result.summary.has_ipv4 = true;
@@ -131,7 +143,7 @@ inline LocalAddressFilterResult FilterLocalIceAddresses(
   if (result.retained.empty() && !fallback_addresses.empty()) {
     result.retained = std::move(fallback_addresses);
     result.excluded_link_local = 0;
-    result.excluded_benchmark_v4 = 0;
+    if (!direct) result.excluded_benchmark_v4 = 0;
   }
   return result;
 }
@@ -139,7 +151,8 @@ inline LocalAddressFilterResult FilterLocalIceAddresses(
 class RemoteIceCandidateFilter {
  public:
   void Reset(const IceLocalAddressSummary& local_summary,
-             bool gather_mapped_ipv6 = false) {
+             bool gather_mapped_ipv6 = false, int ip_family = 0) {
+    ip_family_ = ip_family;
     local_summary_ = local_summary;
     retain_global_udp_ =
         gather_mapped_ipv6 && !local_summary.ula_site_prefixes.empty();
@@ -151,9 +164,11 @@ class RemoteIceCandidateFilter {
                            bool is_host_candidate) {
     asio::ip::address addr;
     if (!ParseIceIpAddress(ip_text, addr)) {
-      // Let libnice handle non-IP (e.g. mDNS hostname) or invalid strings.
-      return true;
+      // In forced mode do not delegate an unresolved candidate to libnice:
+      // an mDNS result may have the other address family.
+      return ip_family_ == 0;
     }
+    if (ip_family_ && ip_family_ != (addr.is_v4() ? 4 : 6)) return false;
     if (addr.is_v4()) {
       if (IsBenchmarkIpv4(addr.to_v4().to_bytes()) &&
           (local_summary_.has_ipv4 || local_summary_.has_global_ipv6 ||
@@ -275,6 +290,7 @@ class RemoteIceCandidateFilter {
   };
 
   IceLocalAddressSummary local_summary_;
+  int ip_family_ = 0;
   bool retain_global_udp_ = false;
   std::set<RemoteHostV6Key> seen_remote_host_v6_;
 };

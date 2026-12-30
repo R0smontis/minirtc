@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "direct_route.h"
 #include "ice_server_resolver.h"
 #include "ice_utils.h"
 #include "log.h"
@@ -22,40 +23,61 @@ namespace minirtc {
 
 namespace {
 
-IceLocalAddressSummary PreferUnscopedLocalAddresses(NiceAgent* agent) {
-  // Signaled candidates do not identify the peer's local interface/zone.
-  // Link-local pairs can pass initial checks but lose the reverse data or
-  // consent path on multi-interface hosts, and RFC 4941 temporary IPv6 privacy
-  // addresses in the same /64 multiply ICE check pairs without adding routing
-  // diversity. Keep scoped IPv6 in direct_policy; ordinary signaling excludes
-  // link-local (with fallback) and retains at most one local IPv6 per /64.
+gboolean ConfigureIceInterface(GSocket* socket, const NiceAddress* local,
+                               gpointer data) {
+  if (!socket || !local || !data) return FALSE;
+  char address[NICE_ADDRESS_STRING_LEN]{};
+  nice_address_to_string(local, address);
+  const auto& interfaces = *static_cast<const route::Interfaces*>(data);
+  const auto index = interfaces.IndexFor(address);
+  const bool ipv6 = nice_address_ip_version(local) == 6;
+  // Never retry on the OS default interface when pinning failed.
+  return index && route::BindInterface(g_socket_get_fd(socket), ipv6, index);
+}
+
+std::optional<IceLocalAddressSummary> PreferUnscopedLocalAddresses(
+    NiceAgent* agent, bool bypass_tunnels, int ip_family) {
+  // Filter before /64 de-duplication. A tunnel may even advertise the same
+  // prefix as the LAN. Retain physical ULAs for verified NAT66 mappings.
+  std::unique_ptr<route::Interfaces> direct;
+  if (bypass_tunnels)
+    direct = std::make_unique<route::Interfaces>(route::Enumerate());
   GList* interfaces = nice_interfaces_get_local_ips(FALSE);
   std::vector<std::string> raw_addresses;
   for (GList* item = interfaces; item; item = item->next) {
-    if (const auto* ip = static_cast<const char*>(item->data)) {
-      raw_addresses.emplace_back(ip);
-    }
+    const auto* ip = static_cast<const char*>(item->data);
+    if (!ip) continue;
+    raw_addresses.emplace_back(ip);
   }
   g_list_free_full(interfaces, g_free);
 
-  const auto filtered = FilterLocalIceAddresses(raw_addresses);
-  if ((filtered.excluded_link_local > 0 ||
-       filtered.excluded_duplicate_v6_prefix > 0 ||
-       filtered.excluded_benchmark_v4 > 0) &&
-      !filtered.retained.empty()) {
+  const auto filtered = FilterLocalIceAddresses(raw_addresses, direct.get(), ip_family);
+  if (direct) {
+    if (filtered.retained.empty() ||
+        !nice_agent_set_socket_policy(agent, ConfigureIceInterface, direct.get(),
+            [](gpointer data) { delete static_cast<route::Interfaces*>(data); }))
+      return std::nullopt;
+    direct.release();  // Owned by this NiceAgent, including late TURN sockets.
+  }
+  if (bypass_tunnels || ip_family ||
+      (!filtered.retained.empty() && (filtered.excluded_link_local ||
+       filtered.excluded_duplicate_v6_prefix || filtered.excluded_benchmark_v4))) {
+    size_t added = 0;
     for (const auto& text : filtered.retained) {
       NiceAddress address{};
-      if (nice_address_set_from_string(&address, text.c_str())) {
-        nice_agent_add_local_address(agent, &address);
-      }
+      if (nice_address_set_from_string(&address, text.c_str()) &&
+          nice_agent_add_local_address(agent, &address))
+        ++added;
     }
+    // An empty list re-enables libnice's automatic enumeration.
+    if ((bypass_tunnels || ip_family) && !added) return std::nullopt;
     LOG_INFO(
-        "ICE local address policy: excluded {} IPv6 link-local, {} duplicate "
-        "/64 IPv6, and {} RFC2544 addresses; retained {} addresses (ipv4={}, "
-        "global_v6={}, ula_sites={})",
-        filtered.excluded_link_local, filtered.excluded_duplicate_v6_prefix,
-        filtered.excluded_benchmark_v4, filtered.retained.size(),
-        filtered.summary.has_ipv4, filtered.summary.has_global_ipv6,
+        "ICE local address policy: pin={}, excluded {} tunnel/unowned, {} "
+        "link-local, {} duplicate /64, {} RFC2544; retained {} addresses "
+        "(ipv4={}, global_v6={}, ula_sites={})",
+        bypass_tunnels, filtered.excluded_interface, filtered.excluded_link_local,
+        filtered.excluded_duplicate_v6_prefix, filtered.excluded_benchmark_v4,
+        added, filtered.summary.has_ipv4, filtered.summary.has_global_ipv6,
         filtered.summary.ula_site_prefixes.size());
   }
   return filtered.summary;
@@ -162,13 +184,16 @@ static int DtlsVerifyCallback(X509_STORE_CTX* ctx, void* arg) {
 IceAgent::IceAgent(bool offer_peer, bool use_trickle_ice, bool use_reliable_ice,
                    MiniRtcTurnMode turn_mode, bool enable_srtp,
                    const IceServerConfiguration& ice_config,
-                   const DirectIcePolicy& direct_policy)
+                   const DirectIcePolicy& direct_policy, bool bypass_tunnels,
+                   int ip_family)
     : use_trickle_ice_(use_trickle_ice),
       use_reliable_ice_(use_reliable_ice),
       turn_mode_(turn_mode),
       enable_srtp_(enable_srtp),
       ice_config_(ice_config),
       direct_policy_(direct_policy),
+      bypass_tunnels_(bypass_tunnels),
+      ip_family_(ip_family),
       controlling_(offer_peer),
       punch_offer_peer_(offer_peer) {}
 
@@ -237,6 +262,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
   early_renewal_ = false;
   first_renewal_ms_ = 0;
   renewal_round_ = 0;
+  punch_backoff_ = {};
   punch_only_relay_ = false;
   direct_pair_promoted_ = false;
   deferred_dtls_done_ = false;
@@ -352,6 +378,19 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
       return;
     }
 
+    auto fail_policy = [&] {
+      g_object_unref(agent);
+      agent_.store(nullptr);
+      g_main_loop_unref(loop);
+      gloop_.store(nullptr);
+      g_main_context_pop_thread_default(context);
+      g_main_context_unref(context);
+      gcontext_.store(nullptr);
+      init_failed_ = true;
+      notify_init(-1);
+      exit_nice_thread_ = true;
+    };
+
     if (direct_policy_.enabled()) {
       const bool supports_policy =
           g_object_class_find_property(G_OBJECT_GET_CLASS(agent),
@@ -365,35 +404,33 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
       if (!supports_policy || !valid ||
           !nice_agent_add_local_address(agent, &local)) {
         LOG_ERROR("Direct ICE requires the peer-address policy extension");
-        g_object_unref(agent);
-        agent_.store(nullptr);
-        g_main_loop_unref(loop);
-        gloop_.store(nullptr);
-        g_main_context_pop_thread_default(context);
-        g_main_context_unref(context);
-        gcontext_.store(nullptr);
-        init_failed_ = true;
-        notify_init(-1);
-        exit_nice_thread_ = true;
+        fail_policy();
         return;
       }
       g_object_set(agent, "ice-udp", TRUE, "ice-tcp", FALSE, "upnp", FALSE,
                    "direct-peer-address", direct_policy_.remote_address.c_str(),
                    nullptr);
     } else {
-      const auto local_summary = PreferUnscopedLocalAddresses(agent);
+      const auto local_summary =
+          PreferUnscopedLocalAddresses(agent, bypass_tunnels_, ip_family_);
+      if (!local_summary) {
+        LOG_ERROR("No eligible ICE interface: family={} bypass_tunnels={}",
+                  ip_family_, bypass_tunnels_);
+        fail_policy();
+        return;
+      }
       std::lock_guard<std::mutex> filter_lock(remote_candidate_filter_mutex_);
       remote_candidate_filter_.Reset(
-          local_summary, !use_reliable_ice_ && !IsTurnForced(turn_mode_) &&
+          *local_summary, !use_reliable_ice_ && !IsTurnForced(turn_mode_) &&
                              g_object_class_find_property(
-                                 G_OBJECT_GET_CLASS(agent), "stun-servers"));
+                                 G_OBJECT_GET_CLASS(agent), "stun-servers"), ip_family_);
       // Disable ICE-TCP host candidates in managed mode so connectivity checks
       // focus on UDP + TURN/UDP + TURN/TCP without wasting pairs on TCP host.
       g_object_set(agent, "ice-tcp", FALSE, nullptr);
     }
 
     const bool enable_punch_only_relay =
-        !direct_policy_.enabled() && !use_reliable_ice_ &&
+        ip_family_ != 6 && !direct_policy_.enabled() && !use_reliable_ice_ &&
         turn_mode_ == MiniRtcTurnMode::MiniRtcTurnDisabled &&
         ice_config_.Fresh() &&
         !ResolveTurnServerEndpoints(ice_config_, MiniRtcTurnAutoUdpTcp).empty() &&
@@ -509,6 +546,10 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
           enable_punch_only_relay ? MiniRtcTurnAutoUdpTcp : turn_mode_;
       for (const auto& server :
            ResolveTurnServerEndpoints(ice_config_, effective_turn)) {
+        NiceAddress address{};
+        if (ip_family_ && nice_address_set_from_string(&address, server.host.c_str()) &&
+            nice_address_ip_version(&address) != ip_family_)
+          continue;
         const auto type =
             server.tcp ? NICE_RELAY_TYPE_TURN_TCP : NICE_RELAY_TYPE_TURN_UDP;
         if (AddTurnRelay(agent, stream_id_, server.host, server.port,
@@ -786,7 +827,7 @@ std::string IceAgent::GenerateLocalSdp() {
 }
 
 bool IceAgent::CanAdvertiseUdpPunch() const {
-  if (direct_policy_.enabled()) return false;
+  if (ip_family_ == 6 || direct_policy_.enabled()) return false;
   auto* agent = agent_.load();
   const bool allow_punch =
       turn_mode_ == MiniRtcTurnMode::MiniRtcTurnAutoUdpTcp ||
@@ -893,7 +934,7 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
                        SupportsRelayUpgrade(remote_sdp) &&
                        (turn_mode_ == MiniRtcTurnAutoUdpTcp || use_punch_only_relay);
   p2p_enhancement_enabled_.store(
-      direct_checks && SupportsP2pEnhancement(remote_sdp) &&
+      ip_family_ != 6 && direct_checks && SupportsP2pEnhancement(remote_sdp) &&
       g_object_class_find_property(G_OBJECT_GET_CLASS(agent_.load()),
                                    "stun-servers"));
   const bool local_punch = CanAdvertiseUdpPunch();
@@ -946,7 +987,7 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
     if (filtered_inline > 0) {
       LOG_INFO(
           "ICE remote candidate policy: skipped {} unroutable or duplicate "
-          "inline IPv6 SDP candidate(s)",
+          "inline SDP candidate(s)",
           filtered_inline);
     }
   }
@@ -2191,7 +2232,9 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
             self->punch_epoch_, self->punch_config_, keys, generation,
             std::move(*chosen), deadline, self->punch_log_id_.load(),
             self->punch_attempt_limit_.load(),
-            self->punch_multi_anchor_.load(), self->early_renewal_.load());
+            self->punch_multi_anchor_.load(), self->early_renewal_.load(),
+            self->turn_mode_ == MiniRtcTurnAutoUdpTcp
+                ? &self->punch_backoff_ : nullptr);
         keep = self->punch_runtime_->Begin(now);
       } else {
         const char* reason = deadline <= now ? "upgrade-window-unavailable"

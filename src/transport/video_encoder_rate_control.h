@@ -75,7 +75,8 @@ class VideoEncoderRateControl {
     bitrate_adjuster_.OnEncoderInput(now_ms);
   }
 
-  bool DropFrame(int64_t now_us, int max_frame_rate, bool keyframe_pending) {
+  bool DropFrame(int64_t now_us, int max_frame_rate, bool keyframe_pending,
+                 bool allow_rate_sampling = true) {
     if (last_capture_us_ < 0 || now_us < last_capture_us_ ||
         now_us - last_capture_us_ > 1000000) {
       Reset();
@@ -96,7 +97,10 @@ class VideoEncoderRateControl {
     last_dropper_input_us_ = now_us;
     frame_dropper_.SetRates(target_bitrate_bps_ / 1000.0, input_fps);
     frame_dropper_.Leak(input_fps);
-    if (frame_dropper_.DropFrame() && !keyframe_pending) {
+    // A local desktop still obeys congestion-window pushback above and the
+    // bounded pacer queue. Do not sample frames to chase encoder overshoot:
+    // the bitrate adjuster can correct that without thinning local input.
+    if (frame_dropper_.DropFrame() && allow_rate_sampling && !keyframe_pending) {
       ++rate_dropped_frames_;
       bitrate_adjuster_.OnFrameOpportunity(now_us / 1000, true);
       return true;

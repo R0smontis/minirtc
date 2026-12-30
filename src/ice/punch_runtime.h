@@ -23,7 +23,8 @@ class PunchRuntime {
                const PunchConfig&, const punch::Keys&, punch::Id,
                PunchMappingSnapshot snapshot, int64_t deadline_ms,
                uint64_t log_id, uint32_t attempt_limit,
-               bool multi_anchor = false, bool early_renewal = false);
+               bool multi_anchor = false, bool early_renewal = false,
+               PunchPathBackoff* backoff = nullptr);
   ~PunchRuntime();
   bool Begin(int64_t now_ms);
   bool Tick(int64_t now_ms);
@@ -88,6 +89,7 @@ class PunchRuntime {
   size_t wave_probe_index_ = 0;
   uint32_t wave_pool_sweeps_ = 0;
 
+  PunchPathBackoff* const backoff_;
   const uint32_t attempt_limit_;
   uint32_t attempt_ = 0;
   uint64_t epoch_;

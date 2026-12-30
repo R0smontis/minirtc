@@ -30,6 +30,9 @@ package("libnice")
         "b87c086c2b5b92d69de68418aa6f24e6f1aaa777d692a6a5fd2a21898dca1f2e")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "nat66_0.1.24.patch"),
         "58e86d6b81c066c65b1bcaba2b559f2b92b4a4c0cbd8a4ed9f49be41213b3398")
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "socket_policy_0.1.24.patch"),
+        "83d529f4c2a9678eea920b4fc581028b88ddaa3fced456f6b9908142ec84083b")
+    add_configs("socket_policy_revision", {description = "Per-agent UDP and TURN TCP interface policy", default = "1", type = "string", readonly = true})
     add_configs("nat66_revision", {description = "Verified IPv6 mappings for ULA bases", default = "1", type = "string", readonly = true})
     add_configs("direct_ready_revision", {description = "Immediate regular nomination and READY for validated direct pairs", default = "1", type = "string", readonly = true})
     add_configs("relay_ready_revision", {description = "Direct preference, strict direct ICE and renewable relay upgrades", default = "4", type = "string", readonly = true})
@@ -93,7 +96,7 @@ package("libnice")
   /* A source-address bind alone can still follow a utun default route on
    * Apple platforms. Pin each ICE socket to the interface that owns its
    * candidate address, matching the Windows IP_UNICAST_IF behavior above. */
-  if (addr) {
+  if (addr && !(agent && agent->socket_policy)) {
     guint if_index = nice_interfaces_get_if_index_by_addr (addr);
     if (if_index) {
       guint level = nice_address_ip_version (addr) == 6 ? IPPROTO_IPV6 : IPPROTO_IP;

@@ -506,6 +506,40 @@ void TestUdpPunchExtendedWindowCapability() {
       renewable + "a=x-minirtc-relay-renewal:2\n", extracted)));
 }
 
+void TestSilentPathBackoff() {
+  PunchPathBackoff policy;
+  const PunchPathBackoff::Path path{
+      "192.0.2.1", "192.0.2.2", "offer", "198.51.100.1", "203.0.113.1"};
+  for (auto start : {0, 8800, 17600}) {
+    CHECK(policy.Allow(path, start));
+    policy.Complete(true, start + 7500);
+  }
+  CHECK(!policy.Allow(path, 30600));
+  CHECK(!policy.Allow(path, 55099));
+  CHECK(policy.Allow(path, 55100));
+  policy.Complete(true, 62600);
+  CHECK(!policy.Allow(path, 122599));
+  CHECK(policy.Allow(path, 122600));
+  policy.Complete(true, 130100);
+  CHECK(!policy.Allow(path, 250099));
+  CHECK(policy.Allow(path, 250100));
+  policy.Complete(true, 257600);
+  CHECK(policy.Allow(path, 377600));  // Capped at two minutes.
+  policy.Complete(false, 385100);     // A reply or interrupted wave resets it.
+  policy.Complete(true, 390000);
+  CHECK(policy.Allow(path, 390001));
+  for (size_t i = 0; i < path.size(); ++i) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      CHECK(policy.Allow(path, 400000));
+      policy.Complete(true, 400001);
+    }
+    CHECK(!policy.Allow(path, 400002));
+    auto changed = path;
+    changed[i] += "2";
+    CHECK(policy.Allow(changed, 400002));
+  }
+}
+
 void TestBoundedRelayRetryBudget() {
   const auto config = ReadPunchConfig([](const char*) { return std::string(); },
                                      true);
@@ -566,6 +600,16 @@ struct LoopbackPeer {
   guint stream;
   NiceAddress address{};
   bool received = false;
+  unsigned configured = 0;
+  bool reject_sockets = false;
+
+  static gboolean ScopeSocket(GSocket* socket, const NiceAddress* local, gpointer user) {
+    auto& peer = *static_cast<LoopbackPeer*>(user);
+    CHECK(socket && local && nice_address_ip_version(local) == 4);
+    CHECK(!g_socket_is_connected(socket));
+    ++peer.configured;
+    return !peer.reject_sockets;
+  }
 
   LoopbackPeer(GMainContext* context, bool controlling,
                const std::string& stun_servers = {}) {
@@ -573,6 +617,10 @@ struct LoopbackPeer {
         NICE_AGENT_OPTION_REGULAR_NOMINATION | NICE_AGENT_OPTION_ICE_TRICKLE |
         NICE_AGENT_OPTION_SUPPORT_RENOMINATION | NICE_AGENT_OPTION_CONSENT_FRESHNESS);
     agent = nice_agent_new_full(context, NICE_COMPATIBILITY_RFC5245, flags);
+    if (controlling) {
+      CHECK(nice_agent_set_socket_policy(agent, ScopeSocket, this, nullptr));
+      CHECK(!nice_agent_set_socket_policy(agent, ScopeSocket, nullptr, nullptr));
+    }
     g_object_set(agent, "controlling-mode", controlling, "upnp", FALSE,
                  "ice-tcp", FALSE, "stun-max-retransmissions", 5u,
                  "relay-upgrade-timeout", kPunchRelayUpgradeWindowMs, nullptr);
@@ -581,7 +629,9 @@ struct LoopbackPeer {
     if (!stun_servers.empty())
       g_object_set(agent, "stun-servers", stun_servers.c_str(), nullptr);
     stream = nice_agent_add_stream(agent, 1);
+    CHECK(!nice_agent_set_socket_policy(agent, ScopeSocket, nullptr, nullptr));
     CHECK(nice_agent_gather_candidates(agent, stream));
+    CHECK(configured == (controlling ? 1u : 0u));
     CHECK(nice_agent_attach_recv(agent, stream, 1, context,
         [](NiceAgent*, guint, guint, guint n, gchar* data, gpointer user) {
           static_cast<LoopbackPeer*>(user)->received = n == 1 && data[0] == 'm';
@@ -621,6 +671,60 @@ struct LoopbackPeer {
            (remote->type == NICE_CANDIDATE_TYPE_RELAYED) == relay;
   }
 };
+
+// A rejected TURN/TCP connection must never reach connect() or fall back to
+// an unscoped socket, even when a listening endpoint is available locally.
+void TestTurnTcpSocketPolicy() {
+  auto* context = g_main_context_new();
+  g_main_context_push_thread_default(context);
+  auto* listener = g_socket_new(G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_STREAM,
+                                G_SOCKET_PROTOCOL_TCP, nullptr);
+  auto* loopback = g_inet_socket_address_new_from_string("127.0.0.1", 0);
+  CHECK(listener && g_socket_bind(listener, loopback, FALSE, nullptr));
+  g_object_unref(loopback);
+  CHECK(g_socket_listen(listener, nullptr));
+  auto* local = g_socket_get_local_address(listener, nullptr);
+  CHECK(local);
+  const auto port = g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(local));
+  g_object_unref(local);
+  struct Counts {
+    unsigned udp = 0;
+    unsigned tcp = 0;
+    bool released = false;
+  } counts;
+  auto* agent = nice_agent_new(context, NICE_COMPATIBILITY_RFC5245);
+  g_object_set(agent, "ice-tcp", FALSE, "upnp", FALSE, nullptr);
+  auto policy = [](GSocket* sock, const NiceAddress* addr, gpointer data) -> gboolean {
+    auto& calls = *static_cast<Counts*>(data);
+    CHECK(!calls.released && addr && nice_address_ip_version(addr) == 4);
+    CHECK(!g_socket_is_connected(sock));
+    if (g_socket_get_socket_type(sock) == G_SOCKET_TYPE_STREAM) {
+      ++calls.tcp;
+      return FALSE;
+    }
+    CHECK(g_socket_get_socket_type(sock) == G_SOCKET_TYPE_DATAGRAM);
+    ++calls.udp;
+    return TRUE;
+  };
+  CHECK(nice_agent_set_socket_policy(agent, policy, &counts, [](gpointer data) {
+    static_cast<Counts*>(data)->released = true;
+  }));
+  NiceAddress address{};
+  CHECK(nice_address_set_from_string(&address, "127.0.0.1"));
+  CHECK(nice_agent_add_local_address(agent, &address));
+  const guint stream = nice_agent_add_stream(agent, 1);
+  CHECK(nice_agent_set_relay_info(agent, stream, 1, "127.0.0.1", port, "test",
+                                  "test", NICE_RELAY_TYPE_TURN_TCP));
+  CHECK(nice_agent_gather_candidates(agent, stream));
+  CHECK(counts.udp == 1 && counts.tcp == 1 && !counts.released);
+  CHECK(!(g_socket_condition_check(listener, G_IO_IN) & G_IO_IN));
+  nice_agent_remove_stream(agent, stream);
+  g_object_unref(agent);
+  CHECK(counts.released);
+  g_object_unref(listener);
+  g_main_context_pop_thread_default(context);
+  g_main_context_unref(context);
+}
 
 void TestDirectOnlyAgent() {
   auto* context = g_main_context_new();
@@ -856,8 +960,14 @@ void TestRelayThenDirect(Scenario scenario) {
         CHECK(a.ReadyOn(true));
         CHECK(nice_agent_punch_get_deadline(a.agent, a.stream, 1) == deadline);
         NiceAddress extra{};
+        a.reject_sockets = true;
+        CHECK(!nice_agent_punch_open_v1(a.agent, a.stream, 1, 7,
+                                        &a.address, TRUE, &extra));
+        CHECK(a.configured == 2 && b.configured == 0);
+        a.reject_sockets = false;
         const auto handle = nice_agent_punch_open_v1(a.agent, a.stream, 1, 7,
                                                      &a.address, TRUE, &extra);
+        CHECK(a.configured == 3 && b.configured == 0);
         CHECK(handle && nice_agent_punch_promote(a.agent, a.stream, 1, 7, handle,
                                                 &b.address));
       }
@@ -897,9 +1007,11 @@ int main() {
   TestMappingEligibilityAndPrediction();
   TestDelayedPeerHandshake(true);
   TestDelayedPeerHandshake(false);
+  TestSilentPathBackoff();
   TestBoundedRelayRetryBudget();
   TestLateAnchorOpening();
   TestUdpPunchExtendedWindowCapability();
+  TestTurnTcpSocketPolicy();
   TestDirectOnlyAgent();
   TestSameSocketStun();
   TestRelayThenDirect(Scenario::Immediate);

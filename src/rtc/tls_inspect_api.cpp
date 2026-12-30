@@ -1,6 +1,7 @@
 #include "minirtc.h"
 #include "signal_server_address.h"
 #include "tls_context.h"
+#include "direct_targets.h"
 
 #include <asio/connect.hpp>
 #include <asio/io_context.hpp>
@@ -133,8 +134,9 @@ asio::thread_pool& ResolverPool() {
 
 class CertificateProbe : public std::enable_shared_from_this<CertificateProbe> {
  public:
-  explicit CertificateProbe(const Endpoint& endpoint)
-      : context_(asio::ssl::context::tls_client),
+  CertificateProbe(const Endpoint& endpoint, bool bypass_tunnels)
+      : bypass_tunnels_(bypass_tunnels),
+        context_(asio::ssl::context::tls_client),
         stream_(io_, context_),
         resolver_(ResolverPool().get_executor()),
         deadline_(io_),
@@ -180,19 +182,31 @@ class CertificateProbe : public std::enable_shared_from_this<CertificateProbe> {
       Finish(error);
       return;
     }
-    asio::async_connect(stream_.next_layer(), results,
-        [this](const asio::error_code& connect_error, const Tcp::endpoint&) {
-          if (complete_) return;
-          if (connect_error) {
-            Finish(connect_error);
-            return;
-          }
-          failure_code_ = "tls_handshake_failed";
-          stream_.async_handshake(asio::ssl::stream_base::client,
-              [this](const asio::error_code& handshake_error) {
-                Finish(handshake_error);
-              });
-        });
+    if (bypass_tunnels_) {
+      direct_.emplace(results);
+      ConnectDirect({});
+    } else {
+      asio::async_connect(stream_.next_layer(), results,
+          [this](const asio::error_code& ec, const Tcp::endpoint&) { Connected(ec); });
+    }
+  }
+
+  void ConnectDirect(asio::error_code error) {
+    Tcp::endpoint endpoint;
+    if (!direct_->OpenNext(stream_.next_layer(), endpoint, error)) return Finish(error);
+    direct_->Connect(stream_.next_layer(), endpoint, [this](const asio::error_code& ec) {
+      if (complete_) return;
+      if (ec && direct_->HasNext()) return ConnectDirect(ec);
+      Connected(ec);
+    });
+  }
+
+  void Connected(const asio::error_code& error) {
+    if (complete_) return;
+    if (error) return Finish(error);
+    failure_code_ = "tls_handshake_failed";
+    stream_.async_handshake(asio::ssl::stream_base::client,
+        [this](const asio::error_code& ec) { Finish(ec); });
   }
 
   void Finish(const asio::error_code& error) {
@@ -207,6 +221,8 @@ class CertificateProbe : public std::enable_shared_from_this<CertificateProbe> {
     io_.stop();
   }
 
+  bool bypass_tunnels_;
+  std::optional<route::DirectTargets> direct_;
   asio::io_context io_;
   asio::ssl::context context_;
   asio::ssl::stream<Tcp::socket> stream_;
@@ -350,13 +366,13 @@ const char* VerificationErrorCode(int error, bool hostname_matched,
 }
 
 void InspectCertificate(Json& result, const char* host_or_url, int port,
-                        const char* custom_ca_path, int timeout_ms) {
+                        const char* custom_ca_path, int timeout_ms, bool bypass_tunnels) {
   const auto endpoint = ParseEndpoint(host_or_url, port);
   if (!endpoint) return;
   result["host"] = endpoint->host;
   result["port"] = endpoint->port;
   result["verify_error_code"] = "connection_failed";
-  auto probe = std::make_shared<CertificateProbe>(*endpoint);
+  auto probe = std::make_shared<CertificateProbe>(*endpoint, bypass_tunnels);
   const bool handshake_completed = probe->Run(timeout_ms);
   OpenSslPtr<X509, X509_free> leaf(SSL_get1_peer_certificate(probe->ssl()));
   if (!leaf) {
@@ -469,10 +485,17 @@ int MiniRtcConfigureTlsContext(void* openssl_ssl_ctx, const char* custom_ca_cert
 
 char* MiniRtcInspectServerCertificate(const char* host_or_url, int port,
                                       const char* custom_ca_cert_path, int timeout_ms) {
+  return MiniRtcInspectServerCertificateWithRoute(host_or_url, port,
+      custom_ca_cert_path, timeout_ms, false);
+}
+
+char* MiniRtcInspectServerCertificateWithRoute(const char* host_or_url, int port,
+    const char* custom_ca_cert_path, int timeout_ms, bool bypass_tunnels) {
   try {
     auto result = minirtc::EmptyInspection();
     try {
-      minirtc::InspectCertificate(result, host_or_url, port, custom_ca_cert_path, timeout_ms);
+      minirtc::InspectCertificate(result, host_or_url, port, custom_ca_cert_path,
+                                   timeout_ms, bypass_tunnels);
     } catch (const std::bad_alloc&) {
       throw;
     } catch (const std::exception&) {
