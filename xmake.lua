@@ -937,8 +937,8 @@ target("pacing_config_test")
     add_includedirs("src", "src/api", "src/common", "src/log", "src/qos",
         "src/transport", "src/transport/paced_sender", "src/fec", "src/ice",
         "src/rtcp", "src/rtcp/rtcp_packet", "src/rtcp/rtp_feedback", "src/rtp",
-        "src/rtp/rtp_packet")
-    add_packages("spdlog")
+        "src/rtp/rtp_packet", "src/ws")
+    add_packages("spdlog", "asio")
 target_end()
 
 target("video_packet_loss_test")

@@ -162,6 +162,8 @@ class MediaCodecConfig {
   MiniRtcVideoChromaFormat video_chroma_format = MiniRtcVideoChromaFormat::Yuv420;
   // Encode a PQ source as Main10 instead of the negotiated SDR 4:2:0 codec.
   bool hdr_main10 = false;
+  // Keep the desktop NVENC VBV small when the send path has limited burst room.
+  bool limit_desktop_hevc_bursts = false;
   int init_width;
   int init_height;
   int init_bitrate;
@@ -248,6 +250,9 @@ class MediaCodec {
   // treats this purely as a hint.
   virtual void RequestQualityRefresh() {}
 
+  // Applied on the encode queue. Codecs without seamless reconfiguration
+  // leave their existing rate control unchanged.
+  virtual void SetDesktopHevcBurstLimit(bool enabled) { (void)enabled; }
   virtual int SetTargetBitrate(int bitrate) { return 0; }
   virtual void SetMaxBitrate(int max_bitrate) { (void)max_bitrate; }
   // Keep encoder rate control aligned with admission when a transport adapts

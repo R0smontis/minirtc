@@ -34,6 +34,8 @@ class VideoSendDiagnostics {
   };
   struct FrameTimes {
     uint64_t encoded = 0;
+    uint64_t encoded_bytes = 0;
+    size_t max_frame_bytes = 0;
     Samples first_packet, last_packet, serialization;
   };
   struct Snapshot {
@@ -41,7 +43,11 @@ class VideoSendDiagnostics {
     std::array<FrameTimes, 2> frames;  // delta, key
     uint64_t discarded = 0, expired = 0, untracked = 0;
     size_t pending = 0;
-    uint64_t rejected = 0;
+    // Count gaps only while a newer completed frame was already waiting
+    // behind the preceding completion. This excludes idle capture gaps.
+    Samples queued_completion_gaps;
+    // Passed or failed the pacer admission gate, before encoding.
+    uint64_t admitted = 0, rejected = 0;
     // Observed span from first to last rejection, never extended through idle
     // capture time. An accepted admission or explicit suspension ends the run.
     int64_t reject_run_max_ms = 0, reject_ongoing_ms = 0;
@@ -56,11 +62,15 @@ class VideoSendDiagnostics {
     }
   };
 
-  void OnEncoded(int64_t capture_us, int64_t now_ms, bool keyframe) {
+  void OnEncoded(int64_t capture_us, int64_t now_ms, bool keyframe,
+                 size_t frame_bytes) {
     std::lock_guard lock(mutex_);
     BeginWindow(now_ms);
     Expire(now_ms);
-    ++window_.frames[keyframe ? 1 : 0].encoded;
+    auto& timing = window_.frames[keyframe ? 1 : 0];
+    ++timing.encoded;
+    timing.encoded_bytes += frame_bytes;
+    timing.max_frame_bytes = std::max(timing.max_frame_bytes, frame_bytes);
     if (capture_us <= 0) {
       ++window_.untracked;
       return;
@@ -90,6 +100,10 @@ class VideoSendDiagnostics {
       if (frame.first_ms && now_ms >= *frame.first_ms) {
         timing.last_packet.Add(now_ms - frame.encoded_ms);
         timing.serialization.Add(now_ms - *frame.first_ms);
+        if (last_completion_ms_ && frame.encoded_ms <= *last_completion_ms_) {
+          window_.queued_completion_gaps.Add(now_ms - *last_completion_ms_);
+        }
+        last_completion_ms_ = now_ms;
       } else {
         ++window_.untracked;
       }
@@ -118,7 +132,8 @@ class VideoSendDiagnostics {
           std::max(window_.expected_queue_max_ms, expected_ms);
       window_.oldest_wait_max_ms =
           std::max(window_.oldest_wait_max_ms, oldest_ms);
-    } else if (reject_started_ms_) {
+    } else {
+      ++window_.admitted;
       reject_started_ms_.reset();
     }
   }
@@ -126,6 +141,7 @@ class VideoSendDiagnostics {
   void EndAdmissionRun() {
     std::lock_guard lock(mutex_);
     reject_started_ms_.reset();
+    last_completion_ms_.reset();
   }
 
   Snapshot Take(int64_t now_ms) {
@@ -150,6 +166,7 @@ class VideoSendDiagnostics {
     std::lock_guard lock(mutex_);
     window_ = {};
     pending_.clear();
+    last_completion_ms_.reset();
     reject_started_ms_.reset();
     window_started_ms_.reset();
   }
@@ -179,7 +196,7 @@ class VideoSendDiagnostics {
 
   std::mutex mutex_;
   std::map<int64_t, Frame> pending_;
-  std::optional<int64_t> window_started_ms_, reject_started_ms_;
+  std::optional<int64_t> window_started_ms_, reject_started_ms_, last_completion_ms_;
   int64_t reject_last_ms_ = 0;
   Snapshot window_;
 };

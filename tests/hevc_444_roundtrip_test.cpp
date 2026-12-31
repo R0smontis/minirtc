@@ -130,6 +130,66 @@ void TestSoftware() {
   CheckCheckerboard(*pinned.Get(), false);
 }
 
+
+#if defined(_WIN32) && !USE_CUDA
+void TestNvencDesktopVbv() {
+  auto clock = std::make_shared<SystemClock>();
+  auto encoder = CreateDesktopHevcEncoder(clock, true);
+  auto config = Configuration();
+  config.init_width = 3840;
+  config.init_height = 2160;
+  config.max_frame_rate = 120;
+  config.average_bitrate = config.init_bitrate = config.max_bitrate = 60'000'000;
+  config.limit_desktop_hevc_bursts = true;
+  Check(encoder->Init(config) == 0, "open 4K HEVC encoder");
+  if (encoder->GetEncoderName().find("NVENC") == std::string::npos) {
+    std::puts("SKIP: compatible 4K NVENC RExt encoder unavailable");
+    return;
+  }
+  auto decoder = CreateDesktopHevcDecoder(clock, nullptr, false);
+  Check(decoder->Init() == 0, "open HEVC decoder for NVENC VBV test");
+  I444FramePool capture;
+  std::vector<uint8_t> bgra(static_cast<size_t>(config.init_width) * config.init_height * 4);
+  for (int n = 0; n < 12; ++n) {
+    // A whole-screen change with fine edges. Switch route profiles and the
+    // target rate in both directions without asking for a keyframe.
+    const bool limit = n < 4 || n >= 8;
+    encoder->SetDesktopHevcBurstLimit(limit);
+    Check(encoder->SetTargetBitrate(limit ? 60'000'000 : 40'000'000) == 0,
+          "update NVENC target bitrate");
+    for (int y = 0; y < config.init_height; ++y) {
+      for (int x = 0; x < config.init_width; ++x) {
+        const bool blue = ((x / 64 + y / 64 + n) & 1) != 0;
+        uint8_t* pixel = bgra.data() + (y * config.init_width + x) * 4;
+        pixel[0] = blue ? 220 : 32;
+        pixel[1] = ((x + n * 7) & 31) + 32;
+        pixel[2] = blue ? 32 : 220;
+        pixel[3] = 255;
+      }
+    }
+    const auto* image = capture.Convert(bgra.data(), config.init_width * 4,
+                                        config.init_width, config.init_height);
+    Check(image != nullptr, "convert 4K screen test pattern");
+    RawFrame input(*image);
+    input.SetCapturedTimestamp(100'000 + n * 8'333);
+    bool delivered = false;
+    const auto status = encoder->Encode(input, [&](const EncodedFrame& encoded) {
+      Check(encoded.FrameType() == (n == 0 ? kVideoFrameKey : kVideoFrameDelta),
+            "NVENC VBV and bitrate changes do not request additional keyframes");
+      return decoder->Decode(Receive(encoded), [&](const DecodedFrame* decoded) {
+        const auto* frame = decoded->NativeFrame();
+        delivered = frame && ValidI444(*frame) && frame->width == config.init_width &&
+                    frame->height == config.init_height && frame->payload.cpu_i444.bit_depth == 8 &&
+                    decoded->CapturedTimestamp() == input.CapturedTimestamp();
+      });
+    });
+    Check(status == 0 && delivered && encoder->GetEncoderName().find("NVENC") != std::string::npos,
+          "NVENC keeps producing valid 4K 4:4:4 frames across VBV changes");
+  }
+  std::puts("NVENC desktop VBV round trip passed");
+}
+#endif
+
 void TestChromaSwitch() {
   auto clock = std::make_shared<SystemClock>();
   auto encoder = CreateDesktopHevcEncoder(clock, false);
@@ -327,6 +387,9 @@ int main() {
   Check(MiniRtcCanEncodeHevc444() && MiniRtcCanDecodeHevc444(), "desktop HEVC capability");
   TestSoftware();
   TestChromaSwitch();
+#if defined(_WIN32) && !USE_CUDA
+  TestNvencDesktopVbv();
+#endif
 #if defined(__APPLE__)
   TestAppleCapture(false);
   TestAppleCapture(true);

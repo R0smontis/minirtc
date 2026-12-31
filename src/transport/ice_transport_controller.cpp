@@ -46,6 +46,17 @@ constexpr int64_t kDesktopDirectFrameAdmissionQueueMs = 30;
 constexpr int64_t kDesktopRelayPacerQueueLimitMs = 80;
 constexpr int64_t kDesktopRelayFrameAdmissionQueueMs = 60;
 
+bool LimitDesktopHevcBursts(NetworkPath path, MiniRtcVideoContentType content) {
+#if defined(_WIN32) && defined(MINIRTC_DESKTOP_HEVC)
+  return path == NetworkPath::kPublicDirect &&
+         content == MiniRtcVideoContentType::ScreenContent;
+#else
+  (void)path;
+  (void)content;
+  return false;
+#endif
+}
+
 int64_t DesktopPacerQueueLimitMs(bool relay_path) {
   return relay_path ? kDesktopRelayPacerQueueLimitMs
                     : kDesktopDirectPacerQueueLimitMs;
@@ -549,8 +560,9 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
                     sender_it->second && sender_it->second->transceiver) {
                   if (packet->packet_type() ==
                           webrtc::RtpPacketMediaType::kVideo &&
-                      packet->capture_time().IsFinite()) {
-                    // Successful local socket submission, not remote receipt.
+                      packet->capture_time().IsFinite() &&
+                      (packet->is_first_packet_of_frame() || packet->Marker())) {
+                    // Track only the boundaries of successful local sends.
                     sender_it->second->video_send_diagnostics.OnPacketSent(
                         packet->capture_time().us(),
                         feedback_registration.send_time_ms,
@@ -1788,6 +1800,15 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
           LOG_DEBUG("Force I frame for stream [{}]", channel_name);
         }
       }
+#if defined(_WIN32) && defined(MINIRTC_DESKTOP_HEVC)
+      // A relay-to-direct upgrade can change the burst budget even when the
+      // bitrate is unchanged. Apply on the encode queue, without a new codec.
+      if (self->video_codec_type_ == VideoCodecType::H265) {
+        context->codec->SetDesktopHevcBurstLimit(LimitDesktopHevcBursts(
+            self->network_path_.load(std::memory_order_acquire),
+            self->media_config_.video_content_type));
+      }
+#endif
       self->ApplyVideoBitrateOnEncodeQueue(channel_name, context);
       std::optional<int> input_frame_rate;
       {
@@ -3587,7 +3608,8 @@ int IceTransportController::OnVideoEncoded(
   context->video_send_diagnostics.OnEncoded(
       encoded_frame.CapturedTimestamp(),
       encoded_ms > 0 && encoded_ms <= now_ms ? encoded_ms : now_ms,
-      encoded_frame.FrameType() == VideoFrameType::kVideoFrameKey);
+      encoded_frame.FrameType() == VideoFrameType::kVideoFrameKey,
+      encoded_frame.Size());
   const int result = context->transceiver->SendVideo(encoded_frame);
   if (submitted) *submitted = result >= 0;
   if (result < 0) {
@@ -4571,6 +4593,8 @@ int IceTransportController::UpdateVideoSettings(
     for (auto& [name, context] : self->stream_senders_) {
       if (!context || context->type != StreamType::kVideo) continue;
       auto config = current_config;
+      config.limit_desktop_hevc_bursts = LimitDesktopHevcBursts(
+          self->network_path_.load(std::memory_order_acquire), config.video_content_type);
 #if defined(MINIRTC_DESKTOP_HEVC)
       config.hdr_main10 = context->hdr_main10;
 #endif
@@ -4862,6 +4886,8 @@ std::shared_ptr<MediaCodec> IceTransportController::CreateVideoCodec(
         config.average_bitrate = config.init_bitrate;
       }
     }
+    config.limit_desktop_hevc_bursts = LimitDesktopHevcBursts(
+        network_path_.load(std::memory_order_acquire), config.video_content_type);
     initial_bitrate = config.init_bitrate;
     if (encode_width > 0 && encode_height > 0) {
       config.init_width = encode_width;
@@ -5930,6 +5956,28 @@ void IceTransportController::UpdateFecProtection() {
                     timing.first_packet.max_ms, timing.last_packet.total_ms,
                     timing.last_packet.max_ms, timing.serialization.total_ms,
                     timing.serialization.max_ms);
+        }
+        if (network_path_.load(std::memory_order_relaxed) == NetworkPath::kPublicDirect &&
+            (snapshot.rejected >= 5 || snapshot.queued_completion_gaps.max_ms >= 40 ||
+             snapshot.frames[0].serialization.max_ms >= 40 ||
+             snapshot.frames[1].serialization.max_ms >= 40)) {
+          const auto& delta = snapshot.frames[0];
+          const auto& key = snapshot.frames[1];
+          LOG_INFO("Public video send pressure: stream={} interval_ms={} "
+                   "admitted={} rejected={} rejection_span_max_ms={} "
+                   "queue_estimate_max_ms={} queue_age_max_ms={} "
+                   "delta_frames={} delta_bytes={} delta_frame_max_bytes={} "
+                   "key_frames={} key_bytes={} key_frame_max_bytes={} "
+                   "delta_send_span_max_ms={} key_send_span_max_ms={} "
+                   "queued_completion_samples={} queued_completion_gap_max_ms={}",
+                   item.first, snapshot.interval_ms, snapshot.admitted,
+                   snapshot.rejected, snapshot.reject_run_max_ms,
+                   snapshot.expected_queue_max_ms, snapshot.oldest_wait_max_ms,
+                   delta.encoded, delta.encoded_bytes, delta.max_frame_bytes,
+                   key.encoded, key.encoded_bytes, key.max_frame_bytes,
+                   delta.serialization.max_ms, key.serialization.max_ms,
+                   snapshot.queued_completion_gaps.count,
+                   snapshot.queued_completion_gaps.max_ms);
         }
         if (snapshot.HasActivity()) {
           LOG_DEBUG("Video admission pressure: stream={} interval_ms={} "

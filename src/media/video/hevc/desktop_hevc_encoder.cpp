@@ -15,6 +15,7 @@ extern "C" {
 #include <libavutil/hwcontext.h>
 }
 
+#include "desktop_hevc_rate_control.h"
 #include "hevc_sps_chroma.h"
 #include "i444_frame.h"
 #if defined(__APPLE__)
@@ -142,6 +143,20 @@ class DesktopHevcEncoder final : public MediaCodec {
     return 0;
   }
 
+  void SetDesktopHevcBurstLimit(bool enabled) override {
+#if defined(_WIN32)
+    if (config_.limit_desktop_hevc_bursts == enabled) return;
+    config_.limit_desktop_hevc_bursts = enabled;
+    if (gpu_ && backend_.load() == Backend::nvenc && nvenc_short_vbv_supported_) {
+      gpu_->rc_buffer_size = GpuVbvBits(true);
+      LOG_INFO("FFmpeg NVENC desktop VBV requested: public_direct={} fps={} vbv_bits={}",
+               enabled, config_.max_frame_rate, gpu_->rc_buffer_size);
+    }
+#else
+    (void)enabled;
+#endif
+  }
+
   int SetTargetBitrate(int bitrate) override {
     if (bitrate <= 0) return -1;
     config_.average_bitrate = ClampEncoderTargetBitrate(bitrate, config_.max_bitrate);
@@ -150,7 +165,7 @@ class DesktopHevcEncoder final : public MediaCodec {
       // Applied with the next frame, without a new IDR.
       gpu_->bit_rate = config_.average_bitrate;
       gpu_->rc_max_rate = config_.average_bitrate;
-      gpu_->rc_buffer_size = config_.average_bitrate / 2;
+      gpu_->rc_buffer_size = GpuVbvBits(backend_.load() == Backend::nvenc);
     }
     if (sw_ && params_->rc.bitrate != Kbps()) {
       ConfigureRate();
@@ -318,6 +333,18 @@ class DesktopHevcEncoder final : public MediaCodec {
     rc.vbvBufferSize = (std::max)(1, rc.bitrate / 2);
   }
 
+  int GpuVbvBits(bool nvenc) const {
+    // Retain the existing profile for other hardware, platforms and routes.
+#if defined(_WIN32)
+    const bool limit_bursts = nvenc && config_.limit_desktop_hevc_bursts &&
+                               nvenc_short_vbv_supported_;
+#else
+    (void)nvenc;
+    const bool limit_bursts = false;
+#endif
+    return DesktopHevcVbvBits(config_.average_bitrate, config_.max_frame_rate, limit_bursts);
+  }
+
   bool OpenGpu(const char* name, bool cuda_upload) {
     const auto* codec = avcodec_find_encoder_by_name(name);
     if (!codec) return false;
@@ -366,7 +393,7 @@ class DesktopHevcEncoder final : public MediaCodec {
     gpu_->gop_size = nvenc ? INT_MAX : config_.key_frame_interval;
     gpu_->flags |= AV_CODEC_FLAG_LOW_DELAY;
     gpu_->bit_rate = gpu_->rc_max_rate = config_.average_bitrate;
-    gpu_->rc_buffer_size = config_.average_bitrate / 2;
+    gpu_->rc_buffer_size = GpuVbvBits(nvenc);
     if (nvenc) {
       auto* options = gpu_->priv_data;
       if (av_opt_set(options, "profile", true_color_ ? "rext" : "main10", 0) < 0 ||
@@ -383,8 +410,26 @@ class DesktopHevcEncoder final : public MediaCodec {
         av_opt_set(options, "split_encode_mode", "auto", 0);
     }
     // Opening checks the actual driver and NV_ENC_CAPS_SUPPORT_YUV444_ENCODE.
-    return avcodec_open2(gpu_, codec, nullptr) == 0 &&
-           gpu_->pix_fmt == (cuda_upload ? AV_PIX_FMT_CUDA : format);
+    const int status = avcodec_open2(gpu_, codec, nullptr);
+#if defined(_WIN32)
+    // Some drivers reject a short VBV at initialization. Preserve the same
+    // hardware backend, input format and quality settings with its old VBV.
+    if ((status == AVERROR(EINVAL) || status == AVERROR(ENOSYS)) && nvenc &&
+        config_.limit_desktop_hevc_bursts && nvenc_short_vbv_supported_) {
+      nvenc_short_vbv_supported_ = false;
+      LOG_WARN("FFmpeg NVENC rejected the short desktop VBV, retrying the default budget");
+      Close();
+      return OpenGpu(name, cuda_upload);
+    }
+#endif
+    if (status != 0 || gpu_->pix_fmt != (cuda_upload ? AV_PIX_FMT_CUDA : format)) return false;
+#if defined(_WIN32)
+    if (nvenc && config_.limit_desktop_hevc_bursts && nvenc_short_vbv_supported_) {
+      LOG_INFO("FFmpeg NVENC desktop VBV configured: fps={} vbv_bits={}",
+               config_.max_frame_rate, gpu_->rc_buffer_size);
+    }
+#endif
+    return true;
   }
 
   // With no B frames the queue normally contains just the current input. A
@@ -573,6 +618,9 @@ class DesktopHevcEncoder final : public MediaCodec {
   AVPacket* packet_ = nullptr;
   std::vector<Pending> pending_;
   std::shared_ptr<MediaCodec> native_;
+#if defined(_WIN32)
+  bool nvenc_short_vbv_supported_ = true;
+#endif
 #if defined(__APPLE__)
   I444FramePool converted_;
 #elif defined(MINIRTC_HEVC_CUDA_INPUT)
