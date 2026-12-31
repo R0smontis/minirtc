@@ -30,6 +30,7 @@ namespace {
 
 struct IceSocketScope {
   std::unique_ptr<route::Interfaces> physical;
+  std::set<std::string> wired_hosts;
 #ifdef __ANDROID__
   AndroidIceNetwork android = AndroidIceNetworks::Snapshot();
 #endif
@@ -50,6 +51,10 @@ gboolean ConfigureIceInterface(GSocket* socket, const NiceAddress* local,
   if (!scope.physical) return TRUE;
   const auto index = scope.physical->IndexFor(address);
   const bool ipv6 = nice_address_ip_version(local) == 6;
+  // libnice ranks host IPs from its own interface enumeration, independently
+  // of our gather order. Mark only successfully owned physical LAN sockets.
+  if (index && scope.wired_hosts.count(address))
+    g_object_set_data(G_OBJECT(socket), "minirtc-wired-lan", GINT_TO_POINTER(1));
   // Never retry on the OS default interface when pinning failed.
   return index && route::BindInterface(g_socket_get_fd(socket), ipv6, index);
 }
@@ -57,7 +62,7 @@ gboolean ConfigureIceInterface(GSocket* socket, const NiceAddress* local,
 std::optional<IceLocalAddressSummary> PreferUnscopedLocalAddresses(
     NiceAgent* agent, bool bypass_tunnels, int ip_family,
     const std::string& history_peer, const std::string& servers, size_t& history_key) {
-  // Filter before /64 de-duplication. A tunnel may even advertise the same
+  // Filter before per-interface /64 de-duplication. A tunnel can advertise the same
   // prefix as the LAN. Retain physical ULAs for verified NAT66 mappings.
   auto policy = std::make_unique<IceSocketScope>();
   auto& direct = policy->physical;
@@ -73,6 +78,7 @@ std::optional<IceLocalAddressSummary> PreferUnscopedLocalAddresses(
   g_list_free_full(interfaces, g_free);
 
   auto filtered = FilterLocalIceAddresses(raw_addresses, direct.get(), ip_family);
+  policy->wired_hosts = filtered.wired_hosts;
   uint64_t network = 0;
 #ifdef __ANDROID__
   network = policy->android.handle;
@@ -93,11 +99,14 @@ std::optional<IceLocalAddressSummary> PreferUnscopedLocalAddresses(
       hint = IcePathHistory::Instance().Lookup(history_key, g_get_monotonic_time() / 1000);
     }
     g_object_set(agent, "direct-race-family", hint.family ? hint.family : 1u, nullptr);
-    if (!hint.local.empty()) {
+    if (!hint.local.empty() && filtered.wired_hosts.empty()) {
       std::stable_partition(filtered.retained.begin(), filtered.retained.end(),
                             [&](const auto& ip) { return ip == hint.local; });
     }
   }
+  if (!filtered.wired_hosts.empty())
+    LOG_INFO("ICE LAN: preferred {} wired host addresses, wireless fallback retained",
+             filtered.wired_hosts.size());
   if (bypass_tunnels || ip_family || !hint.local.empty() ||
       (!filtered.retained.empty() && (filtered.excluded_link_local ||
        filtered.excluded_duplicate_v6_prefix || filtered.excluded_benchmark_v4))) {
@@ -1102,7 +1111,7 @@ int IceAgent::AddRemoteCandidate(const std::string& candidate_sdp) {
     {
       std::lock_guard<std::mutex> filter_lock(remote_candidate_filter_mutex_);
       accept = remote_candidate_filter_.ShouldAcceptAddress(
-          address, transport_key ? transport_key : "", is_host);
+          address, transport_key ? transport_key : "", is_host, candidate->priority);
     }
     if (!accept) {
       LOG_DEBUG(

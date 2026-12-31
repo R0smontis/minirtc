@@ -703,6 +703,7 @@ void TestTurnTcpSocketPolicy() {
       return FALSE;
     }
     CHECK(g_socket_get_socket_type(sock) == G_SOCKET_TYPE_DATAGRAM);
+    g_object_set_data(G_OBJECT(sock), "minirtc-wired-lan", GINT_TO_POINTER(1));
     ++calls.udp;
     return TRUE;
   };
@@ -717,6 +718,11 @@ void TestTurnTcpSocketPolicy() {
                                   "test", NICE_RELAY_TYPE_TURN_TCP));
   CHECK(nice_agent_gather_candidates(agent, stream));
   CHECK(counts.udp == 1 && counts.tcp == 1 && !counts.released);
+  auto* candidates = nice_agent_get_local_candidates(agent, stream, 1);
+  CHECK(candidates && !candidates->next);
+  const auto* host = static_cast<const NiceCandidate*>(candidates->data);
+  CHECK(host->type == NICE_CANDIDATE_TYPE_HOST && ((host->priority >> 8) & 0xff00u) == 0x2200u);
+  g_slist_free_full(candidates, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
   CHECK(!(g_socket_condition_check(listener, G_IO_IN) & G_IO_IN));
   nice_agent_remove_stream(agent, stream);
   g_object_unref(agent);
@@ -916,6 +922,44 @@ struct TimedRoute {
            nice_address_equal(&link.address, &remote->addr);
   }
 };
+
+// Exercise actual nomination with the wireless address signalled first.
+// The second socket stays bound but silent for the fallback case.
+void TestSameLanNomination(bool cable_up) {
+  auto* context = g_main_context_new();
+  g_main_context_push_thread_default(context);
+  {
+    LoopbackPeer a(context, true), b(context, false);
+    a.SetCredentials(b);
+    b.SetCredentials(a);
+    TimedRoute wireless(a, b, 1), cable(a, b, 1);
+    for (auto* p : {&a, &b}) {
+      g_object_set(p->agent, "path-quality", TRUE, "direct-race-family", 1u, nullptr);
+      p->Add(wireless.link.address, NICE_CANDIDATE_TYPE_HOST, 0x78203fff);
+      p->Add(cable.link.address, NICE_CANDIDATE_TYPE_HOST, 0x78223eff);
+    }
+    auto& wanted = cable_up ? cable : wireless;
+    const auto start = g_get_monotonic_time();
+    gint64 sent = 0;
+    while (!a.received || !b.received) {
+      const auto now = g_get_monotonic_time();
+      CHECK(now - start < 6000000);
+      wireless.Pump(now);
+      if (cable_up) cable.Pump(now);
+      for (int n = 0; n < 32 && g_main_context_iteration(context, FALSE); ++n) {}
+      if (a.ReadyOn(false) && b.ReadyOn(false) && now - sent >= 50000) {
+        CHECK(wanted.Selected(a) && wanted.Selected(b));
+        for (auto* p : {&a, &b})
+          CHECK(nice_agent_send(p->agent, p->stream, 1, 1, "m") == 1);
+        sent = now;
+      }
+      g_usleep(500);
+    }
+    CHECK(wanted.media >= 2);
+  }
+  g_main_context_pop_thread_default(context);
+  g_main_context_unref(context);
+}
 
 void TestMeasuredMigration(bool relay, unsigned before, unsigned after,
                            bool drop, bool expect_switch, bool baseline_drop = false,
@@ -1147,6 +1191,8 @@ int main() {
   TestUdpPunchExtendedWindowCapability();
   TestTurnTcpSocketPolicy();
   TestDirectOnlyAgent();
+  TestSameLanNomination(true);
+  TestSameLanNomination(false);
   TestSameSocketStun();
   TestRelayThenDirect(Scenario::Immediate);
   TestRelayThenDirect(Scenario::PreferDirect);

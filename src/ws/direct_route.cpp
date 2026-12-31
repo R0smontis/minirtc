@@ -14,6 +14,13 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <sys/socket.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && TARGET_OS_OSX
+#include <net/if_media.h>
+#include <sys/ioctl.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -36,6 +43,38 @@ std::string AdapterLabel(const wchar_t* label) {
       result.push_back(*label < 128 ? static_cast<char>(*label) : ' ');
   }
   return result;
+}
+#endif
+
+#if defined(__APPLE__) && TARGET_OS_OSX
+Medium HardwareMedium(int fd, const char* name) {
+  // Both USB Ethernet and Wi-Fi are named enN. Exclude software bridges
+  // (which also report IFM_ETHER), down links and media we cannot verify.
+  if (fd < 0 || std::strncmp(name, "en", 2) != 0) return Medium::unknown;
+  ifmediareq media{};
+  if (strlcpy(media.ifm_name, name, sizeof(media.ifm_name)) >= sizeof(media.ifm_name) ||
+      ioctl(fd, SIOCGIFMEDIA, &media) != 0 ||
+      !(media.ifm_status & IFM_ACTIVE)) return Medium::unknown;
+  switch (IFM_TYPE(media.ifm_active)) {
+    case IFM_ETHER: return Medium::ethernet;
+    case IFM_IEEE80211: return Medium::wifi;
+    default: return Medium::unknown;
+  }
+}
+
+uint8_t NetworkPrefix(const sockaddr* mask) {
+  if (!mask || (mask->sa_family != AF_INET && mask->sa_family != AF_INET6)) return 0;
+  bool v6 = mask->sa_family == AF_INET6;
+  const auto offset = v6 ? offsetof(sockaddr_in6, sin6_addr) : offsetof(sockaddr_in, sin_addr);
+  const auto bytes = reinterpret_cast<const unsigned char*>(mask);
+  uint8_t prefix = 0;
+  for (size_t i = 0; i < (v6 ? 16u : 4u) && offset + i < mask->sa_len; ++i) {
+    for (unsigned bit = 0x80; bit; bit >>= 1) {
+      if (!(bytes[offset + i] & bit)) return prefix;
+      ++prefix;
+    }
+  }
+  return prefix;
 }
 #endif
 
@@ -150,12 +189,18 @@ Interfaces Enumerate() {
       if (ip.empty()) continue;
       const bool v6 = local->sa_family == AF_INET6;
       result.addresses.push_back({std::move(ip), v6 ? a->Ipv6IfIndex : a->IfIndex,
-                                  tunnel, v6 ? a->Ipv6Metric : a->Ipv4Metric});
+                                  tunnel, v6 ? a->Ipv6Metric : a->Ipv4Metric,
+                                  a->IfType == IF_TYPE_ETHERNET_CSMACD ? Medium::ethernet :
+                                  a->IfType == IF_TYPE_IEEE80211 ? Medium::wifi : Medium::unknown,
+                                  u->OnLinkPrefixLength});
     }
   }
 #else
   ifaddrs* list = nullptr;
   if (getifaddrs(&list) != 0) return result;
+#if defined(__APPLE__) && TARGET_OS_OSX
+  const int media_fd = socket(AF_INET, SOCK_DGRAM, 0);
+#endif
   for (auto* a = list; a; a = a->ifa_next) {
     if (!a->ifa_name || !(a->ifa_flags & IFF_UP) || (a->ifa_flags & IFF_LOOPBACK))
       continue;
@@ -171,8 +216,16 @@ Interfaces Enumerate() {
     auto ip = Address(a->ifa_addr);
     if (!ip.empty()) {
       result.addresses.push_back({std::move(ip), if_nametoindex(a->ifa_name), tunnel});
+#if defined(__APPLE__) && TARGET_OS_OSX
+      auto& item = result.addresses.back();
+      item.medium = HardwareMedium(media_fd, a->ifa_name);
+      item.prefix = NetworkPrefix(a->ifa_netmask);
+#endif
     }
   }
+#if defined(__APPLE__) && TARGET_OS_OSX
+  if (media_fd >= 0) close(media_fd);
+#endif
   freeifaddrs(list);
 #endif
   return result;

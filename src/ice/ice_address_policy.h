@@ -6,8 +6,10 @@
 #ifndef _ICE_ADDRESS_POLICY_H_
 #define _ICE_ADDRESS_POLICY_H_
 
+#include <algorithm>
 #include <array>
 #include <asio/ip/address.hpp>
+#include <charconv>
 #include <cstdint>
 #include <set>
 #include <sstream>
@@ -28,6 +30,7 @@ struct IceLocalAddressSummary {
 struct LocalAddressFilterResult {
   std::vector<std::string> retained;
   IceLocalAddressSummary summary;
+  std::set<std::string> wired_hosts;
   size_t excluded_link_local = 0;
   size_t excluded_duplicate_v6_prefix = 0;
   size_t excluded_benchmark_v4 = 0;
@@ -84,10 +87,42 @@ inline bool ParseIceIpAddress(std::string_view text,
 }
 
 // Filter local host addresses for standard (non-direct-pinned) ICE:
+// A second local address is not necessarily a redundant path. In particular
+// macOS can list Wi-Fi ahead of USB Ethernet on the same LAN. Only prefer
+// wired peers of a matching live subnet. Keep Wi-Fi for failed wired checks.
+inline std::set<std::string> WiredLanHosts(const route::Interfaces& links,
+                                           const std::vector<std::string>& hosts) {
+  std::set<std::string> wired;
+  for (const auto& a : links.addresses) {
+    if (a.tunnel || !a.index || a.medium != route::Medium::ethernet || !a.prefix ||
+        std::find(hosts.begin(), hosts.end(), a.address) == hosts.end()) continue;
+    asio::ip::address left;
+    if (!ParseIceIpAddress(a.address, left) || a.prefix > (left.is_v4() ? 32 : 128)) continue;
+    const auto match = [&](auto x, auto y) {
+      for (unsigned i = 0; i < a.prefix; ++i)
+        if ((x[i / 8] ^ y[i / 8]) & (0x80u >> (i % 8))) return false;
+      return true;
+    };
+    for (const auto& b : links.addresses) {
+      if (b.tunnel || !b.index || b.index == a.index || b.medium != route::Medium::wifi ||
+          b.prefix != a.prefix ||
+          std::find(hosts.begin(), hosts.end(), b.address) == hosts.end()) continue;
+      asio::ip::address right;
+      if (!ParseIceIpAddress(b.address, right) || left.is_v4() != right.is_v4()) continue;
+      if (left.is_v4() ? match(left.to_v4().to_bytes(), right.to_v4().to_bytes())
+                       : match(left.to_v6().to_bytes(), right.to_v6().to_bytes())) {
+        wired.insert(a.address);
+        break;
+      }
+    }
+  }
+  return wired;
+}
+
 // 1. Exclude unscoped IPv6 link-local (fe80::/10) and RFC 2544 proxy TUN
 //    addresses (198.18.0.0/15) unless no other local addresses exist.
 //    In no-proxy mode benchmark addresses are never fallback candidates.
-// 2. Deduplicate IPv6 addresses to at most one address per /64 subnet prefix
+// 2. Deduplicate privacy addresses per interface and /64 subnet prefix
 //    so RFC 4941 temporary privacy addresses on Windows/macOS do not multiply
 //    connectivity checks across the exact same interface and prefix.
 inline LocalAddressFilterResult FilterLocalIceAddresses(
@@ -95,12 +130,13 @@ inline LocalAddressFilterResult FilterLocalIceAddresses(
     const route::Interfaces* direct = nullptr, int ip_family = 0) {
   LocalAddressFilterResult result;
   std::vector<std::string> fallback_addresses;
-  std::set<std::array<uint8_t, 8>> seen_v6_subnets;
+  std::set<std::pair<uint32_t, std::array<uint8_t, 8>>> seen_v6_subnets;
 
   for (const auto& text : raw_addresses) {
     // Check ownership before /64 de-duplication and the fallback lists, so
     // neither path can reintroduce a tunnel or hide a real LAN address.
-    if (direct && !direct->IndexFor(text)) {
+    const auto index = direct ? direct->IndexFor(text) : 0;
+    if (direct && !index) {
       ++result.excluded_interface;
       continue;
     }
@@ -127,7 +163,7 @@ inline LocalAddressFilterResult FilterLocalIceAddresses(
     }
 
     const auto subnet = Ipv6SubnetPrefix64(bytes);
-    if (!seen_v6_subnets.insert(subnet).second) {
+    if (!seen_v6_subnets.emplace(index, subnet).second) {
       ++result.excluded_duplicate_v6_prefix;
       continue;
     }
@@ -137,13 +173,21 @@ inline LocalAddressFilterResult FilterLocalIceAddresses(
     } else if (scope == IceIpv6Scope::kUla) {
       result.summary.ula_site_prefixes.insert(Ipv6SitePrefix48(bytes));
     }
-    result.retained.push_back(text);
+    // Match the canonical address from the physical interface inventory
+    // even when a resolver emits an expanded or upper-case IPv6 literal.
+    result.retained.push_back(direct ? addr.to_string() : text);
   }
 
   if (result.retained.empty() && !fallback_addresses.empty()) {
     result.retained = std::move(fallback_addresses);
     result.excluded_link_local = 0;
     if (!direct) result.excluded_benchmark_v4 = 0;
+  }
+  if (direct) {
+    result.wired_hosts = WiredLanHosts(*direct, result.retained);
+    if (!result.wired_hosts.empty())
+      std::stable_partition(result.retained.begin(), result.retained.end(),
+                            [&](const auto& ip) { return result.wired_hosts.count(ip); });
   }
   return result;
 }
@@ -161,7 +205,7 @@ class RemoteIceCandidateFilter {
 
   bool ShouldAcceptAddress(std::string_view ip_text,
                            std::string_view transport_key,
-                           bool is_host_candidate) {
+                           bool is_host_candidate, uint32_t priority = 0) {
     asio::ip::address addr;
     if (!ParseIceIpAddress(ip_text, addr)) {
       // In forced mode do not delegate an unresolved candidate to libnice:
@@ -209,7 +253,15 @@ class RemoteIceCandidateFilter {
 
     if (is_host_candidate) {
       const auto subnet = Ipv6SubnetPrefix64(bytes);
-      const RemoteHostV6Key key{std::string(transport_key), subnet};
+      // libnice marks same-subnet wired UDP host candidates with local
+      // preference bit 9. Keep one backup per /64, even if Wi-Fi arrived
+      // first via trickle. This hint never changes address eligibility.
+      const bool udp = transport_key == "udp" || transport_key == "UDP";
+      // Check the entire high byte of local preference. Other ICE stacks
+      // commonly set all the otherwise unused bits (e.g. 0x7e7f1eff).
+      constexpr uint32_t wired_udp = (1u << 13) | (1u << 9);
+      const bool wired = udp && ((priority >> 8) & 0xff00u) == wired_udp;
+      const RemoteHostV6Key key{udp ? "udp" : std::string(transport_key), subnet, wired};
       if (!seen_remote_host_v6_.insert(key).second) {
         return false;
       }
@@ -244,7 +296,11 @@ class RemoteIceCandidateFilter {
       }
     }
     const bool is_host = (typ == "typ" && kind == "host");
-    return ShouldAcceptAddress(ip, transport_key, is_host);
+    uint32_t value = 0;
+    const auto end = priority.data() + priority.size();
+    const auto parsed = std::from_chars(priority.data(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) value = 0;
+    return ShouldAcceptAddress(ip, transport_key, is_host, value);
   }
 
   // Filter inline a=candidate: lines inside a full remote SDP while keeping
@@ -280,12 +336,14 @@ class RemoteIceCandidateFilter {
   struct RemoteHostV6Key {
     std::string transport_key;
     std::array<uint8_t, 8> subnet64;
+    bool wired;
 
     bool operator<(const RemoteHostV6Key& other) const {
       if (transport_key != other.transport_key) {
         return transport_key < other.transport_key;
       }
-      return subnet64 < other.subnet64;
+      if (subnet64 != other.subnet64) return subnet64 < other.subnet64;
+      return wired < other.wired;
     }
   };
 

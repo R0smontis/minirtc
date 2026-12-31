@@ -40,6 +40,59 @@ void TestLocalDeduplicationAndLinkLocalExclusion() {
   assert(res.summary.ula_site_prefixes.size() == 1);
 }
 
+void TestRemoteWiredAndWifiOnOneLan() {
+  constexpr uint32_t wifi = 0x782000ff;
+  constexpr uint32_t ethernet = wifi | (1u << 17);
+  const auto sdp = [](uint32_t priority, const char* ip) {
+    return "a=candidate:1 1 UDP " + std::to_string(priority) +
+           " " + ip + " 50000 typ host\r\n";
+  };
+  for (bool wired_first : {false, true}) {
+    RemoteIceCandidateFilter filter;
+    filter.Reset(FilterLocalIceAddresses({"2001:db8::5"}).summary);
+    const auto first = wired_first ? ethernet : wifi;
+    const auto second = wired_first ? wifi : ethernet;
+    const auto first_line = sdp(first, "2001:db8::1");
+    assert(filter.FilterRemoteSdp(first_line) == first_line);
+    assert(filter.ShouldAcceptAddress("2001:db8::2", "UDP", true, second));
+    assert(!filter.ShouldAcceptAddress("2001:db8::3", "udp", true, first));
+    assert(!filter.ShouldAcceptCandidateLine(sdp(second, "2001:db8::4")));
+    filter.Reset(FilterLocalIceAddresses({"2001:db8::5"}).summary);
+    const auto both = first_line + sdp(second, "2001:db8::2");
+    assert(filter.FilterRemoteSdp(both) == both);
+    assert(filter.ShouldAcceptAddress("2001:db8::1", "tcp:active", true, first));
+    assert(!filter.ShouldAcceptAddress("2001:db8::2", "tcp:active", true, second));
+  }
+}
+
+void TestWiredAndWifiOnOneLan() {
+  using minirtc::route::Medium;
+  minirtc::route::Interfaces links;
+  links.addresses = {{"fd01:2::1", 15, false, 0, Medium::wifi, 64},
+                     {"192.168.1.31", 15, false, 0, Medium::wifi, 24},
+                     {"fd01:2::2", 13, false, 0, Medium::ethernet, 64},
+                     {"fd01:2::3", 13, false, 0, Medium::ethernet, 64},
+                     {"192.168.1.32", 13, false, 0, Medium::ethernet, 24},
+                     {"192.168.2.31", 21, false, 0, Medium::ethernet, 24},
+                     {"fd01:2::4", 42, true, 0, Medium::ethernet, 64}};
+  std::vector<std::string> raw;
+  for (const auto& item : links.addresses) raw.push_back(item.address);
+  const auto dual = FilterLocalIceAddresses(raw, &links);
+  raw[2] = "FD01:0002:0:0:0:0:0:2";
+  assert(FilterLocalIceAddresses(raw, &links).wired_hosts == dual.wired_hosts);
+  assert(dual.excluded_duplicate_v6_prefix == 1 && dual.excluded_interface == 1);
+  assert(dual.wired_hosts.size() == 2);
+  assert((dual.retained == std::vector<std::string>{"fd01:2::2", "192.168.1.32",
+                                                   "fd01:2::1", "192.168.1.31", "192.168.2.31"}));
+  const auto v6 = FilterLocalIceAddresses(raw, &links, 6);
+  assert(v6.wired_hosts.size() == 1 && v6.retained.size() == 2);
+  assert(v6.retained.front() == "fd01:2::2" && v6.retained.back() == "fd01:2::1");
+  assert(FilterLocalIceAddresses(raw, &links, 4).retained.front() == "192.168.1.32");
+  links.addresses.resize(2);
+  const auto wifi = FilterLocalIceAddresses(raw, &links);
+  assert(wifi.wired_hosts.empty() && wifi.retained.size() == 2);
+}
+
 void TestProxyOnlyFallback() {
   const std::vector<std::string> raw = {"198.18.0.2", "198.19.255.254"};
   assert(FilterLocalIceAddresses(raw).retained == raw);
@@ -282,6 +335,8 @@ int main() {
   TestRecentVerifiedPaths();
   TestExplicitFamily();
   TestLocalDeduplicationAndLinkLocalExclusion();
+  TestWiredAndWifiOnOneLan();
+  TestRemoteWiredAndWifiOnOneLan();
   TestNoProxyInterfaces();
   TestProxyOnlyFallback();
   TestLinkLocalOnlyFallbackPreserved();

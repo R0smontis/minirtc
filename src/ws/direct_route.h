@@ -12,11 +12,15 @@ namespace minirtc::route {
 
 // A snapshot belongs to one ICE generation or TCP connect attempt. No global
 // policy, system route changes, or assumptions about public vs private IPs.
+enum class Medium { unknown, ethernet, wifi };
+
 struct Interface {
   std::string address;
   uint32_t index;
   bool tunnel;
   uint32_t metric = 0;
+  Medium medium = Medium::unknown;
+  uint8_t prefix = 0;
 };
 
 struct Interfaces {

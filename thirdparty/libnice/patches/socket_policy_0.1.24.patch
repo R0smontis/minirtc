@@ -101,6 +101,19 @@
 +    return HOST_CANDIDATE_CANT_CREATE_SOCKET;
    } else if (transport == NICE_CANDIDATE_TRANSPORT_TCP_ACTIVE) {
      nicesock = nice_tcp_active_socket_new (agent->main_context, address);
+@@ -825,6 +828,12 @@
+     candidate->priority = nice_candidate_ice_priority (candidate,
+         agent->reliable, FALSE);
++    /* Local preference bits 9..12 are unused by libnice. Prefer wired
++     * UDP hosts on the same LAN without changing candidate type,
++     * component order, or eliminating the wireless fallback. */
++    if (transport == NICE_CANDIDATE_TRANSPORT_UDP && nicesock->fileno &&
++        g_object_get_data (G_OBJECT (nicesock->fileno), "minirtc-wired-lan"))
++      candidate->priority |= (1u << (8 + 9));
+   }
+ 
+   priv_generate_candidate_credentials (agent, candidate);
+   priv_assign_foundation (agent, candidate);
 --- a/agent/punch.c
 +++ b/agent/punch.c
 @@ -116,5 +116,5 @@

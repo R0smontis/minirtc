@@ -352,6 +352,7 @@ class IceTransportController
     FecAdaptationController fec_controller;
     FecProtectionConfig fec_protection;
     int64_t fec_last_active_ms = -1;
+    int64_t last_lan_budget_log_ms = -1;
     bool startup_resolution_attempted = false;
     bool startup_keyframe_pending = false;
     int startup_keyframe_retry_count = 0;

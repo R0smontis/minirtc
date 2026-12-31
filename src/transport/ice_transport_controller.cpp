@@ -5868,6 +5868,21 @@ void IceTransportController::UpdateFecProtection() {
       config.version = version;
       c->fec_protection = config;
       if (log && active(c)) {
+        // The preset caps the encoder, while a low-motion screen can emit
+        // far less. Sample both on the existing feedback tick, without
+        // addresses, device IDs or content in the diagnostic.
+        if (IsLocalScreen() && c->encoded_frame_rate_ready &&
+            (c->last_lan_budget_log_ms < 0 ||
+             now_ms - c->last_lan_budget_log_ms >= 30000)) {
+          c->last_lan_budget_log_ms = now_ms;
+          LOG_INFO("LAN video budget: ssrc={} active_streams={} limit_bps={} "
+                   "transport_bps={} media_bps={} applied_bps={} encoded_bps={} "
+                   "encoded_fps={} queue_ms={} rtt_ms={}",
+                   ssrc, videos, limit, target_bitrate_, config.media_bitrate_bps,
+                   c->applied_target_bitrate.value_or(0),
+                   c->video_rate_control.encoded_bitrate_bps(now_ms),
+                   c->measured_encoded_frame_rate, queue_ms, rtt_ms);
+        }
         const auto auxiliary = fec_feedback_snapshots_.find(rtx);
         const int64_t sent_repairs =
             auxiliary == fec_feedback_snapshots_.end()
