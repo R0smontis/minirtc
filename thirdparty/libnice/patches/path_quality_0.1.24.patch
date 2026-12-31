@@ -1,0 +1,564 @@
+diff --git a/agent/agent-priv.h b/agent/agent-priv.h
+index 233cb55..ccd9f9d 100644
+--- a/agent/agent-priv.h
++++ b/agent/agent-priv.h
+@@ -164,4 +164,6 @@ struct _NiceAgent
+   guint64 punch_next_id; /* handles never reused across stream restart */
+   guint relay_upgrade_timeout; /* negotiated MiniRTC extension, milliseconds */
++  guint direct_race_family;
++  gboolean path_quality;
+   guint relay_nomination_delay; /* direct preference from first check, ms */
+   gboolean relay_nomination_configured; /* zero explicitly requests immediate relay */
+diff --git a/agent/agent.c b/agent/agent.c
+index 5dee305..446a80b 100644
+--- a/agent/agent.c
++++ b/agent/agent.c
+@@ -134,4 +134,6 @@ enum
+   PROP_SUPPORT_RENOMINATION,
+   PROP_RELAY_UPGRADE_TIMEOUT,
++  PROP_DIRECT_RACE_FAMILY,
++  PROP_PATH_QUALITY,
+   PROP_RELAY_NOMINATION_DELAY,
+   PROP_DIRECT_ONLY,
+@@ -555,4 +557,12 @@ nice_agent_class_init (NiceAgentClass *klass)
+           "Background direct-check window after selecting a relay, in ms",
+           0, 60000, 0, G_PARAM_READWRITE));
++  g_object_class_install_property (gobject_class, PROP_DIRECT_RACE_FAMILY,
++      g_param_spec_uint ("direct-race-family", "Direct race family",
++          "Start promptly and check both available families (1 auto, 4/6 preferred)",
++          0, 6, 0, G_PARAM_READWRITE));
++  g_object_class_install_property (gobject_class, PROP_PATH_QUALITY,
++      g_param_spec_boolean ("path-quality", "Path quality",
++          "Negotiate measured UDP renomination with a compatible peer",
++          FALSE, G_PARAM_READWRITE));
+   g_object_class_install_property (gobject_class, PROP_RELAY_NOMINATION_DELAY,
+       g_param_spec_uint ("relay-nomination-delay", "Relay nomination delay",
+@@ -1548,4 +1558,10 @@ nice_agent_get_property (
+       break;
+ 
++    case PROP_DIRECT_RACE_FAMILY:
++      g_value_set_uint (value, agent->direct_race_family);
++      break;
++    case PROP_PATH_QUALITY:
++      g_value_set_boolean (value, agent->path_quality);
++      break;
+     case PROP_RELAY_NOMINATION_DELAY:
+       g_value_set_uint (value, agent->relay_nomination_delay);
+@@ -1820,4 +1836,10 @@ nice_agent_set_property (
+       break;
+ 
++    case PROP_DIRECT_RACE_FAMILY:
++      agent->direct_race_family = g_value_get_uint (value);
++      break;
++    case PROP_PATH_QUALITY:
++      agent->path_quality = g_value_get_boolean (value);
++      break;
+     case PROP_RELAY_NOMINATION_DELAY:
+       agent->relay_nomination_delay = g_value_get_uint (value);
+diff --git a/agent/component.c b/agent/component.c
+index 459ed33..2f4eb91 100644
+--- a/agent/component.c
++++ b/agent/component.c
+@@ -527,4 +527,7 @@ nice_component_restart (NiceComponent *cmp, NiceAgent *agent)
+   cmp->selected_pair.priority = 0;
+   cmp->relay_nomination_deadline = 0;
++  cmp->direct_race_started = 0;
++  cmp->quality_deadline = 0;
++  cmp->quality_trials = cmp->quality_replies = 0;
+   cmp->relay_upgrade_deadline = 0;
+   cmp->relay_upgrade_next_retry = 0;
+diff --git a/agent/component.h b/agent/component.h
+index ea763a7..c7da654 100644
+--- a/agent/component.h
++++ b/agent/component.h
+@@ -178,4 +178,7 @@ struct _NiceComponent {
+   guint n_stun_endpoints;
+   gint64 relay_nomination_deadline;
++  guint direct_race_started;
++  gint64 quality_deadline;
++  guint quality_trials, quality_replies;
+   gint64 relay_upgrade_deadline; /* zero until first relay selection */
+   gint64 relay_upgrade_next_retry;
+diff --git a/agent/conncheck.c b/agent/conncheck.c
+index e8ef08b..faba62a 100644
+--- a/agent/conncheck.c
++++ b/agent/conncheck.c
+@@ -739,4 +739,38 @@ timer_return_timeout:
+ }
+ 
++/* A short-lived success hint may reorder checks, never manufacture an
++ * endpoint, change ICE priority, displace a local-LAN check, or skip TURN.
++ * Spend at most one early slot per family on signalled candidates. */
++static CandidateCheckPair *
++priv_first_family (NiceAgent *agent, NiceStream *stream, CandidateCheckPair *first)
++{
++  CandidateCheckPair *choice = NULL;
++  NiceComponent *c = NULL;
++  GSList *i;
++  if (!agent->direct_race_family || !first || agent->force_relay ||
++      !agent_find_component (agent, stream->id, first->component_id, NULL, &c) ||
++      c->selected_pair.local || (c->direct_race_started & 3) == 3 ||
++      first->remote->type == NICE_CANDIDATE_TYPE_RELAYED ||
++      first->local->type == NICE_CANDIDATE_TYPE_RELAYED ||
++      (first->remote->type == NICE_CANDIDATE_TYPE_HOST &&
++       nice_address_is_private (&first->remote->addr)))
++    return first;
++  for (i = stream->conncheck_list; i; i = i->next) {
++    CandidateCheckPair *p = i->data;
++    guint family = nice_address_ip_version (&p->remote->addr);
++    if (p->component_id != c->id || p->state != NICE_CHECK_WAITING ||
++        (c->direct_race_started & (family == 6 ? 2 : 1)) ||
++        p->local->type == NICE_CANDIDATE_TYPE_RELAYED ||
++        p->remote->type == NICE_CANDIDATE_TYPE_RELAYED ||
++        p->local->transport != NICE_CANDIDATE_TRANSPORT_UDP ||
++        p->remote->transport != NICE_CANDIDATE_TRANSPORT_UDP ||
++        nice_address_is_private (&p->remote->addr))
++      continue;
++    if (!choice) choice = p;
++    if (family == agent->direct_race_family) return p;
++  }
++  return choice ? choice : first;
++}
++
+ static gboolean
+ priv_conn_check_ordinary_check (NiceAgent *agent, NiceStream *stream)
+@@ -761,4 +795,5 @@ priv_conn_check_ordinary_check (NiceAgent *agent, NiceStream *stream)
+ 
+   if (pair) {
++    pair = priv_first_family (agent, stream, pair);
+     stun_sent = priv_conn_check_initiate (agent, pair);
+     priv_print_conn_check_lists (agent, G_STRFUNC,
+@@ -813,4 +848,257 @@ priv_relay_upgrade_active (NiceAgent *agent, NiceComponent *component)
+ }
+ 
++/* Negotiated, authenticated path checks. These are Binding transactions with a
++ * comprehension-optional padded attribute, not application media. Keep the
++ * original nomination carrying traffic until the new pair is actually valid
++ * and has survived checks in both directions. */
++#define NICE_PATH_ATTRIBUTE ((StunAttribute) 0xc4e1)
++#define NICE_PATH_WINDOW (6 * G_USEC_PER_SEC)
++#define NICE_PATH_TIMEOUT (950 * 1000)
++#define NICE_PATH_MAX_TRIALS 8
++static const uint8_t path_padding[976] = { 'M', 'R', 'Q', 1 };
++
++static gboolean
++priv_quality_window (NiceAgent *agent, NiceComponent *c)
++{
++  return agent->path_quality && !agent->force_relay && !agent->reliable &&
++      agent->nomination_mode == NICE_NOMINATION_MODE_REGULAR &&
++      c->selected_pair.local && c->selected_pair.remote &&
++      c->have_local_consent && c->selected_pair.remote_consent.have &&
++      c->state != NICE_COMPONENT_STATE_FAILED &&
++      c->state != NICE_COMPONENT_STATE_DISCONNECTED &&
++      c->quality_deadline > g_get_monotonic_time ();
++}
++
++static gboolean
++priv_current_path (NiceComponent *c, CandidateCheckPair *p)
++{
++  return p->local == (NiceCandidate *) c->selected_pair.local &&
++      p->remote == (NiceCandidate *) c->selected_pair.remote;
++}
++
++static gboolean
++priv_direct_path (CandidateCheckPair *p)
++{
++  return p->local->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++      p->remote->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++      p->local->type != NICE_CANDIDATE_TYPE_RELAYED &&
++      p->remote->type != NICE_CANDIDATE_TYPE_RELAYED;
++}
++
++static void
++priv_quality_forget (NiceComponent *c, PathTrial *trial)
++{
++  guint i;
++  for (i = 0; i < trial->sent; ++i) {
++    if (trial->timestamp[i]) {
++      stun_agent_forget_transaction (&c->stun_agent, trial->id[i]);
++      trial->timestamp[i] = 0;
++    }
++  }
++}
++
++static void
++priv_quality_send (NiceAgent *agent, NiceStream *stream, NiceComponent *c,
++    CandidateCheckPair *p, gint64 now)
++{
++  PathTrial *trial = &p->trial;
++  guint slot = trial->sent++;
++  uint8_t buf[STUN_MAX_MESSAGE_SIZE_IPV6], name[NICE_STREAM_MAX_UNAME];
++  uint8_t *password = NULL;
++  size_t len, n = priv_create_username (agent, stream, c->id, p->remote,
++      p->local, name, sizeof (name), FALSE);
++  size_t plen = priv_get_password (agent, stream, p->remote, &password);
++  StunMessage msg;
++  if (!n || !plen || !password || !p->sockptr ||
++      !stun_agent_init_request (&c->stun_agent, &msg, buf, sizeof (buf), STUN_BINDING) ||
++      stun_message_append_bytes (&msg, STUN_ATTRIBUTE_USERNAME, name, n) !=
++          STUN_MESSAGE_RETURN_SUCCESS ||
++      stun_message_append_bytes (&msg, NICE_PATH_ATTRIBUTE, path_padding,
++          sizeof (path_padding)) != STUN_MESSAGE_RETURN_SUCCESS)
++    return;
++  len = stun_agent_finish_message (&c->stun_agent, &msg, password, plen);
++  if (!len) return;
++  stun_message_id (&msg, trial->id[slot]);
++  trial->timestamp[slot] = now;
++  if (agent_socket_send (p->sockptr, &p->remote->addr, len, (gchar *) buf) < 0) {
++    stun_agent_forget_transaction (&c->stun_agent, trial->id[slot]);
++    trial->timestamp[slot] = 0;
++  }
++}
++
++/* Called only AFTER the existing ICE STUN agent has validated integrity. No
++ * learning new addresses, changing consent or echoing arbitrary payloads. */
++static gboolean
++priv_quality_inbound (NiceAgent *agent, NiceStream *stream, NiceComponent *c,
++    NiceSocket *sock, const NiceAddress *from, StunMessage *msg, guint len)
++{
++  uint16_t size = 0;
++  const uint8_t *attr = stun_message_find (msg, NICE_PATH_ATTRIBUTE, &size);
++  GSList *i;
++  if (!attr || size != sizeof (path_padding) || memcmp (attr, path_padding, 4))
++    return FALSE;
++  if (!agent->path_quality || agent->force_relay || !c->have_local_consent ||
++      !stun_message_has_attribute (msg, STUN_ATTRIBUTE_MESSAGE_INTEGRITY) ||
++      stun_message_get_method (msg) != STUN_BINDING)
++    return TRUE;
++  for (i = stream->conncheck_list; i; i = i->next) {
++    CandidateCheckPair *p = i->data;
++    if (p->component_id != c->id || !p->valid || p->sockptr != sock ||
++        !nice_address_equal (&p->remote->addr, from))
++      continue;
++    if (stun_message_get_class (msg) == STUN_REQUEST && !agent->controlling_mode) {
++      uint8_t buf[STUN_MAX_MESSAGE_SIZE_IPV6];
++      StunMessage reply;
++      size_t n;
++      gint64 now = g_get_monotonic_time ();
++      if (p->trial.retired || c->quality_replies >= 64 ||
++          !stun_agent_init_response (&c->stun_agent, &reply, buf, sizeof (buf), msg) ||
++          stun_message_append_bytes (&reply, NICE_PATH_ATTRIBUTE, path_padding,
++              sizeof (path_padding)) != STUN_MESSAGE_RETURN_SUCCESS)
++        return TRUE;
++      n = stun_agent_finish_message (&c->stun_agent, &reply, NULL, 0);
++      if (n && n <= len) {
++        ++c->quality_replies;
++        p->trial.last_request = now;
++        agent_socket_send (sock, from, n, (gchar *) buf);
++      }
++      return TRUE;
++    }
++    if (stun_message_get_class (msg) == STUN_RESPONSE && agent->controlling_mode) {
++      PathTrial *trial = &p->trial;
++      StunTransactionId id;
++      guint k;
++      stun_message_id (msg, id);
++      for (k = 0; k < trial->sent; ++k) {
++        if (trial->timestamp[k] && !memcmp (id, trial->id[k], sizeof (id))) {
++          gint64 delta = g_get_monotonic_time () - trial->timestamp[k];
++          trial->timestamp[k] = 0;
++          if (delta >= 0 && delta <= NICE_PATH_TIMEOUT && trial->received < 4) {
++            guint j = trial->received++;
++            while (j > 0 && trial->rtt[j - 1] > delta) {
++              trial->rtt[j] = trial->rtt[j - 1];
++              --j;
++            }
++            trial->rtt[j] = delta;
++          }
++          return TRUE;
++        }
++      }
++    }
++  }
++  return TRUE;
++}
++
++/* Use the middle samples to resist scheduling spikes. Charge for spread and
++ * missing responses; direct-to-direct needs a clear win, not timer noise. */
++static gint64
++priv_quality_score (const PathTrial *t)
++{
++  guint n = t->received;
++  if (n < 3) return G_MAXINT64;
++  return (t->rtt[(n - 1) / 2] + t->rtt[n / 2]) / 2 +
++      (t->rtt[n - 1] - t->rtt[0]) / 4 + (4 - n) * 12000;
++}
++
++static gboolean
++priv_quality_done (const PathTrial *t, gint64 now)
++{
++  /* On high-delay paths the fourth packet may still be on its way when
++   * the third answer arrives. Don't score normal spacing as packet loss. */
++  return t->started && (t->received == 4 ||
++      (t->received == 3 && t->sent == 4 &&
++       now - t->started >= MAX (200000, t->rtt[2] + 120000)) ||
++      now - t->started >= NICE_PATH_TIMEOUT);
++}
++
++static void
++priv_quality_tick (NiceAgent *agent, NiceStream *stream, NiceComponent *c,
++    gboolean relay, gint64 now)
++{
++  CandidateCheckPair *selected = NULL, *best = NULL;
++  gint64 best_score = G_MAXINT64, baseline;
++  gboolean competing = FALSE, pending = FALSE;
++  guint active = 0;
++  GSList *i;
++  if (!agent->controlling_mode || c->state != NICE_COMPONENT_STATE_READY)
++    return;
++  for (i = stream->conncheck_list; i; i = i->next) {
++    CandidateCheckPair *p = i->data;
++    if (p->component_id != c->id) continue;
++    if (priv_current_path (c, p)) selected = p;
++    if (p->trial.started && now - p->trial.started >= NICE_PATH_TIMEOUT)
++      priv_quality_forget (c, &p->trial);
++    if (p->trial.approved && p->state != NICE_CHECK_FAILED &&
++        (!p->succeeded_pair || p->succeeded_pair->state != NICE_CHECK_FAILED))
++      pending = TRUE;
++    if ((c->quality_trials < NICE_PATH_MAX_TRIALS || p->trial.started) &&
++        p->valid && !p->nominated && !p->trial.retired && !p->trial.evaluated &&
++        priv_direct_path (p)) {
++      competing = TRUE;
++      if (p->trial.started && !priv_quality_done (&p->trial, now)) ++active;
++    }
++  }
++  if (pending || !selected || !competing) return;
++  if (!selected->trial.started || now - selected->trial.started > 2500000) {
++    priv_quality_forget (c, &selected->trial);
++    memset (&selected->trial, 0, sizeof (PathTrial));
++    selected->trial.started = now;
++  }
++  if (selected->trial.sent < 4)
++    priv_quality_send (agent, stream, c, selected, now);
++  baseline = priv_quality_score (&selected->trial);
++  for (i = stream->conncheck_list; i; i = i->next) {
++    CandidateCheckPair *p = i->data;
++    PathTrial *t = &p->trial;
++    gint64 score;
++    if (p->component_id != c->id || !p->valid || p->nominated ||
++        !priv_direct_path (p) || t->retired || t->evaluated ||
++        (p->state != NICE_CHECK_SUCCEEDED && p->state != NICE_CHECK_DISCOVERED))
++      continue;
++    if (!t->started) {
++      if (active >= 2 || c->quality_trials >= NICE_PATH_MAX_TRIALS) continue;
++      t->started = now;
++      ++c->quality_trials;
++      ++active;
++    }
++    if (t->sent < 4) priv_quality_send (agent, stream, c, p, now);
++    if (!priv_quality_done (t, now) || !priv_quality_done (&selected->trial, now))
++      continue;
++    score = priv_quality_score (t);
++    t->evaluated = TRUE;
++    if (agent->controlling_mode) {
++      gchar status[176];
++      g_snprintf (status, sizeof (status), "path-quality trial=%s old_us=%"
++          G_GINT64_FORMAT " new_us=%" G_GINT64_FORMAT " replies=%u",
++          relay ? "relay" : "direct", baseline == G_MAXINT64 ? -1 : baseline,
++          score == G_MAXINT64 ? -1 : score, t->received);
++      agent_signal_ice_check_status (agent, stream->id, c->id, status);
++    }
++    priv_quality_forget (c, t);
++    if (score == G_MAXINT64 || score >= best_score) continue;
++    /* This is an optimization while consent and media stay up. Without
++     * a comparable baseline, leave recovery to the normal ICE machinery. */
++    if (baseline == G_MAXINT64) continue;
++    if (relay && score > baseline + MIN (20000, MAX (13000, baseline / 5))) continue;
++    if (!relay && score + MAX (8000, baseline / 5) >= baseline) continue;
++    best = p;
++    best_score = score;
++  }
++  if (best) {
++    CandidateCheckPair *check = best->succeeded_pair ? best->succeeded_pair : best;
++    if (check->state == NICE_CHECK_SUCCEEDED && !check->use_candidate_on_next_check) {
++      gchar status[176];
++      best->trial.approved = TRUE;
++      check->use_candidate_on_next_check = TRUE;
++      priv_add_pair_to_triggered_check_queue (agent, check);
++      g_snprintf (status, sizeof (status), "path-quality from=%s old_us=%"
++          G_GINT64_FORMAT " new_us=%" G_GINT64_FORMAT " replies=%u",
++          relay ? "relay" : "direct", baseline == G_MAXINT64 ? -1 : baseline,
++          best_score, best->trial.received);
++      agent_signal_ice_check_status (agent, stream->id, c->id, status);
++    }
++  }
++}
++
+ /* A late trickle or triggered check is background work, including before
+  * the first punch socket opens. The punch backend requires READY. */
+@@ -819,5 +1107,5 @@ priv_relay_upgrade_keeps_ready (NiceAgent *agent, NiceComponent *component)
+ {
+   return component->state == NICE_COMPONENT_STATE_READY && !agent->reliable &&
+-      priv_relay_upgrade_active (agent, component);
++      (priv_relay_upgrade_active (agent, component) || priv_quality_window (agent, component));
+ }
+ 
+@@ -886,4 +1174,18 @@ nice_agent_renew_relay_upgrade (NiceAgent *agent, guint sid, guint cid,
+       component->relay_upgrade_deadline > 0 &&
+       component->relay_upgrade_deadline <= now) {
++    if (agent->path_quality) {
++      /* Re-test no sooner than a negotiated renewal. A short loss burst
++       * must not permanently close this path or exhaust the next round. */
++      GSList *item;
++      for (item = stream->conncheck_list; item; item = item->next) {
++        CandidateCheckPair *p = item->data;
++        if (p->component_id != component->id || p->trial.approved ||
++            p->trial.retired) continue;
++        priv_quality_forget (component, &p->trial);
++        memset (&p->trial, 0, sizeof (PathTrial));
++      }
++      component->quality_trials = 0;
++      component->quality_replies = 0;
++    }
+     component->relay_upgrade_deadline = now + (gint64) window_ms * 1000;
+     component->relay_upgrade_next_retry = now;
+@@ -909,5 +1211,10 @@ priv_conn_check_tick_relay_upgrade (NiceAgent *agent, NiceStream *stream)
+     gboolean nominate_pending = FALSE;
+     gboolean retry;
+-    if (!priv_relay_upgrade_active (agent, component)) {
++    gboolean relay = priv_relay_upgrade_active (agent, component);
++    if (agent->path_quality && (relay || priv_quality_window (agent, component))) {
++      priv_quality_tick (agent, stream, component, relay, now);
++      keep_timer_going = TRUE;
++    }
++    if (!relay) {
+       nice_punch_stop_unlocked (agent, component, 0, TRUE);
+       continue;
+@@ -936,5 +1243,5 @@ priv_conn_check_tick_relay_upgrade (NiceAgent *agent, NiceStream *stream)
+         if (p->state == NICE_CHECK_FAILED) ++failed_direct;
+       }
+-      if (agent->controlling_mode && !nominate_pending && p->valid &&
++      if (!agent->path_quality && agent->controlling_mode && !nominate_pending && p->valid &&
+           !p->nominated && (p->state == NICE_CHECK_SUCCEEDED ||
+                            p->state == NICE_CHECK_DISCOVERED)) {
+@@ -2289,5 +2596,22 @@ conn_check_update_selected_pair (NiceAgent *agent, NiceComponent *component,
+   /* pair is expected to have the nominated flag */
+   g_assert (pair->nominated);
+-  if (pair->priority > component->selected_pair.priority) {
++  if (agent->path_quality && component->selected_pair.priority) {
++    GSList *i;
++    NiceStream *s = agent_find_stream (agent, pair->stream_id);
++    if (priv_current_path (component, pair) || pair->trial.retired ||
++        !priv_direct_path (pair) || !s ||
++        !(agent->controlling_mode ? pair->trial.approved :
++          pair->trial.last_request && g_get_monotonic_time () - pair->trial.last_request < 5000000))
++      return;
++    for (i = s->conncheck_list; i; i = i->next) {
++      CandidateCheckPair *old = i->data;
++      if (old->component_id == component->id && priv_current_path (component, old)) {
++        priv_quality_forget (component, &old->trial);
++        old->trial.retired = TRUE;
++      }
++    }
++    pair->trial.approved = FALSE;
++  }
++  if (pair->priority > component->selected_pair.priority || agent->path_quality) {
+     gchar priority[NICE_CANDIDATE_PAIR_PRIORITY_MAX_SIZE];
+     nice_candidate_pair_priority_to_string (pair->priority, priority);
+@@ -2303,4 +2627,6 @@ conn_check_update_selected_pair (NiceAgent *agent, NiceComponent *component,
+ 
+     nice_component_update_selected_pair (agent, component, &cpair);
++    if (agent->path_quality && !component->quality_deadline && priv_direct_path (pair))
++      component->quality_deadline = g_get_monotonic_time () + NICE_PATH_WINDOW;
+     if (agent->relay_upgrade_timeout && !agent->force_relay &&
+         priv_selected_pair_is_relay (component) &&
+@@ -2717,5 +3043,8 @@ static CandidateCheckPair *priv_add_new_check_pair (NiceAgent *agent,
+ 
+   if (component->selected_pair.priority &&
+-      priority < component->selected_pair.priority) {
++      priority < component->selected_pair.priority &&
++      !(priv_quality_window (agent, component) &&
++        local->c.type != NICE_CANDIDATE_TYPE_RELAYED &&
++        remote->c.type != NICE_CANDIDATE_TYPE_RELAYED)) {
+     gchar prio1[NICE_CANDIDATE_PAIR_PRIORITY_MAX_SIZE];
+     gchar prio2[NICE_CANDIDATE_PAIR_PRIORITY_MAX_SIZE];
+@@ -2777,4 +3106,15 @@ static CandidateCheckPair *priv_add_new_check_pair (NiceAgent *agent,
+     priv_conn_check_unfreeze_maybe (agent, pair);
+ 
++  /* Only advance the very first timer. Let the normal Ta and authenticated
++   * triggered checks pace all further arrivals, including trickle bursts. */
++  if (agent->direct_race_family && !agent->force_relay &&
++      !component->direct_race_started && agent->conncheck_timer_source &&
++      stream->remote_ufrag[0] && stream->remote_password[0] &&
++      local->c.type != NICE_CANDIDATE_TYPE_RELAYED &&
++      remote->c.type != NICE_CANDIDATE_TYPE_RELAYED) {
++    component->direct_race_started |= 4;
++    g_source_set_ready_time (agent->conncheck_timer_source, 0);
++  }
++
+   /* implement the hard upper limit for number of
+      checks (see sect 5.7.3 ICE ID-19): */
+@@ -3048,4 +3388,8 @@ static void candidate_check_pair_free (NiceAgent *agent,
+     CandidateCheckPair *pair)
+ {
++  NiceComponent *component;
++  if (pair->trial.sent && agent_find_component (agent, pair->stream_id,
++          pair->component_id, NULL, &component))
++    priv_quality_forget (component, &pair->trial);
+   priv_remove_pair_from_triggered_check_queue (agent, pair);
+   priv_free_all_stun_transactions (pair, NULL);
+@@ -3408,4 +3752,9 @@ int conn_check_send (NiceAgent *agent, CandidateCheckPair *pair)
+         (gint64) agent->relay_nomination_delay * 1000;
+ 
++  if (agent->direct_race_family && pair->local->type != NICE_CANDIDATE_TYPE_RELAYED &&
++      pair->remote->type != NICE_CANDIDATE_TYPE_RELAYED &&
++      !nice_address_is_private (&pair->remote->addr))
++    component->direct_race_started |= nice_address_ip_version (&pair->remote->addr) == 6 ? 2 : 1;
++
+   stun = priv_add_stun_transaction (pair);
+ 
+@@ -3524,6 +3873,7 @@ static guint priv_prune_pending_checks (NiceAgent *agent, NiceStream *stream, Ni
+     /* Keep higher-priority direct checks during the negotiated background
+      * window. They do not delay READY for the working relay. */
+-    if (priv_relay_upgrade_active (agent, component) &&
+-        priv_is_direct_upgrade (component, p)) {
++    if ((priv_relay_upgrade_active (agent, component) &&
++        priv_is_direct_upgrade (component, p)) ||
++        (priv_quality_window (agent, component) && priv_direct_path (p))) {
+       i = next;
+       continue;
+@@ -3640,5 +3990,6 @@ static gboolean priv_schedule_triggered_check (NiceAgent *agent, NiceStream *str
+              * since it can in no way replace the nominated one.
+              */
+-            if (p->priority > component->selected_pair.priority) {
++            if (p->priority > component->selected_pair.priority ||
++                (priv_quality_window (agent, component) && priv_direct_path (p))) {
+               nice_debug ("Agent %p : pair %p added for a triggered check.",
+                   agent, p);
+@@ -3647,5 +3998,6 @@ static gboolean priv_schedule_triggered_check (NiceAgent *agent, NiceStream *str
+             break;
+           case NICE_CHECK_FAILED:
+-            if (p->priority > component->selected_pair.priority) {
++            if (p->priority > component->selected_pair.priority ||
++                (priv_quality_window (agent, component) && priv_direct_path (p))) {
+                 nice_debug ("Agent %p : pair %p added for a triggered check.",
+                     agent, p);
+@@ -5313,4 +5665,8 @@ gboolean conn_check_handle_inbound_stun (NiceAgent *agent, NiceStream *stream,
+   }
+ 
++  if (agent->path_quality && !discovery_msg &&
++      priv_quality_inbound (agent, stream, component, nicesock, from, &req, len))
++    return TRUE;
++
+   agent->media_after_tick = TRUE;
+ 
+diff --git a/agent/conncheck.h b/agent/conncheck.h
+index fca25eb..48074ac 100644
+--- a/agent/conncheck.h
++++ b/agent/conncheck.h
+@@ -87,6 +87,15 @@ struct _StunTransaction
+ };
+ 
++typedef struct {
++  gint64 started, last_request;
++  guint sent, received;
++  gint64 timestamp[4], rtt[4];
++  StunTransactionId id[4];
++  gboolean evaluated, approved, retired;
++} PathTrial;
++
+ struct _CandidateCheckPair
+ {
++  PathTrial trial;
+   guint stream_id;
+   guint component_id;

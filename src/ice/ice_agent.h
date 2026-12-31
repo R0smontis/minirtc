@@ -83,7 +83,7 @@ class IceAgent {
            MiniRtcTurnMode turn_mode, bool enable_srtp,
            const IceServerConfiguration& ice_config,
            const DirectIcePolicy& direct_policy = {}, bool bypass_tunnels = false,
-           int ip_family = 0);
+           int ip_family = 0, std::string history_peer = {});
   ~IceAgent();
 
   int CreateIceAgent(nice_cb_state_changed_t on_state_changed,
@@ -132,6 +132,8 @@ class IceAgent {
   DirectIcePolicy direct_policy_;
   const bool bypass_tunnels_;
   const int ip_family_;
+  const std::string history_peer_;
+  size_t history_key_ = 0;
   std::function<void(MiniRtcDirectError)> direct_error_;
 
   bool has_video_stream_ = true;
@@ -180,6 +182,7 @@ class IceAgent {
   FILE* file_out_ = nullptr;
 
  private:
+  void RememberVerifiedPath();
   void DispatchIceCallback(std::function<void()> callback);
   static void OnIceCheckStatusStatic(NiceAgent*, guint stream_id,
                                      guint component_id, const gchar* status,

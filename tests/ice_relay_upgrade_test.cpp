@@ -859,6 +859,139 @@ void TestSameSocketStun() {
   g_main_context_unref(context);
 }
 
+// Two real UDP forwarders simulate different egresses. Packet delay is
+// implemented in the fixture, never by sleeping on the ICE callback thread.
+struct TimedRoute {
+  struct Datagram {
+    gint64 due;
+    guint16 target;
+    std::string payload;
+  };
+  LoopbackSocket link;
+  std::deque<Datagram> pending;
+  guint16 a, b;
+  unsigned delay_ms;
+  unsigned dropped = 0, large = 0, media = 0;
+  bool block_large;
+  unsigned drop_first = 0;
+
+  TimedRoute(LoopbackPeer& left, LoopbackPeer& right, unsigned delay, bool drop = false)
+      : a(nice_address_get_port(&left.address)), b(nice_address_get_port(&right.address)),
+        delay_ms(delay), block_large(drop) {
+    g_socket_set_blocking(link.socket, FALSE);
+  }
+  void Pump(gint64 now) {
+    char data[2048];
+    for (;;) {
+      GSocketAddress* from = nullptr;
+      auto n = g_socket_receive_from(link.socket, &from, data, sizeof(data), nullptr, nullptr);
+      if (n <= 0) break;
+      auto port = g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(from));
+      g_object_unref(from);
+      CHECK(port == a || port == b);
+      if (n >= 1000) {
+        ++large;
+        if (block_large || large <= drop_first) {
+          ++dropped;
+          continue;
+        }
+      }
+      if (n == 1 && data[0] == 'm') ++media;
+      pending.push_back({now + delay_ms * 1000, port == a ? b : a,
+                         std::string(data, static_cast<size_t>(n))});
+    }
+    while (!pending.empty() && pending.front().due <= now) {
+      const auto& d = pending.front();
+      auto* dest = g_inet_socket_address_new_from_string("127.0.0.1", d.target);
+      auto n = g_socket_send_to(link.socket, dest, d.payload.data(), d.payload.size(),
+                                nullptr, nullptr);
+      g_object_unref(dest);
+      CHECK(n == static_cast<gssize>(d.payload.size()));
+      pending.pop_front();
+    }
+  }
+  bool Selected(LoopbackPeer& p) {
+    NiceCandidate *local = nullptr, *remote = nullptr;
+    return nice_agent_get_selected_pair(p.agent, p.stream, 1, &local, &remote) &&
+           nice_address_equal(&link.address, &remote->addr);
+  }
+};
+
+void TestMeasuredMigration(bool relay, unsigned before, unsigned after,
+                           bool drop, bool expect_switch, bool baseline_drop = false,
+                           unsigned drop_first = 0) {
+  auto* context = g_main_context_new();
+  g_main_context_push_thread_default(context);
+  {
+    LoopbackPeer a(context, true), b(context, false);
+    a.SetCredentials(b);
+    b.SetCredentials(a);
+    TimedRoute first(a, b, before, baseline_drop), late(a, b, after, drop);
+    late.drop_first = drop_first;
+    for (auto* p : {&a, &b}) {
+      g_object_set(p->agent, "path-quality", TRUE, "direct-race-family", 1u,
+                   "relay-nomination-delay",
+                   kDirectPreferenceMs, nullptr);
+      p->Add(first.link.address, relay ? NICE_CANDIDATE_TYPE_RELAYED
+                                       : NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE,
+             relay ? 400000000 : 1680000000);
+    }
+    bool added = false;
+    auto start = g_get_monotonic_time();
+    gint64 sent = 0, joined = 0;
+    for (;;) {
+      auto now = g_get_monotonic_time();
+      CHECK(now - start < 6000000);
+      first.Pump(now);
+      late.Pump(now);
+      for (int n = 0; n < 32 && g_main_context_iteration(context, FALSE); ++n) {}
+      if (added) {
+        CHECK(nice_agent_get_component_state(a.agent, a.stream, 1) == NICE_COMPONENT_STATE_READY);
+        CHECK(nice_agent_get_component_state(b.agent, b.stream, 1) == NICE_COMPONENT_STATE_READY);
+        if (now - joined > 1600000) break;
+      } else if (a.ReadyOn(relay) && b.ReadyOn(relay)) {
+        CHECK(first.Selected(a) && first.Selected(b));
+        // The fast direct route intentionally has LOWER static priority.
+        a.Add(late.link.address, NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE, 1600000000);
+        b.Add(late.link.address, NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE, 1600000000);
+        joined = now;
+        added = true;
+      }
+      if (added && now - sent >= 50000) {
+        for (auto* p : {&a, &b})
+          CHECK(nice_agent_send(p->agent, p->stream, 1, 1, "m") == 1);
+        sent = now;
+      }
+      g_usleep(500);
+    }
+    std::printf("quality relay=%d before=%u after=%u mtu=%u/%u sent=%u/%u selected=%d/%d\n",
+                relay, before, after, first.large, late.large, first.media, late.media,
+                late.Selected(a), late.Selected(b));
+    CHECK(first.large >= 4 && late.large >= 4 && first.media > 0);
+    CHECK(late.dropped == (drop ? late.large : drop_first));
+    CHECK(a.received && b.received);
+    CHECK(late.Selected(a) == expect_switch && late.Selected(b) == expect_switch);
+    CHECK(expect_switch ? late.media > 0 : late.media == 0);
+  }
+  g_main_context_pop_thread_default(context);
+  g_main_context_unref(context);
+}
+
+void TestPathQuality() {
+  std::string good = std::string(kPathQualityAttribute) + "\r\n";
+  CHECK(SupportsPathQuality(PreserveUdpPunchCapability(good, "")));
+  CHECK(!SupportsPathQuality(PreserveUdpPunchCapability(good + good, good)));
+  CHECK(!SupportsPathQuality(PreserveUdpPunchCapability("", good)));
+  TestMeasuredMigration(false, 175, 13, false, true);
+  TestMeasuredMigration(true, 15, 175, false, false);
+  TestMeasuredMigration(true, 38, 12, false, true);
+  TestMeasuredMigration(false, 90, 7, true, false);
+  TestMeasuredMigration(false, 12, 11, false, false);
+  TestMeasuredMigration(true, 7, 110, false, false, true); // Insufficient incumbent evidence.
+  TestMeasuredMigration(false, 90, 8, false, true, false, 1); // 3/4 replies suffice.
+  TestMeasuredMigration(false, 90, 8, false, false, false, 2); // 2/4 are inconclusive.
+}
+
 enum class Scenario { Immediate, PreferDirect, Renew, ForcedPeer };
 
 void TestRelayThenDirect(Scenario scenario) {
@@ -999,6 +1132,7 @@ void TestRelayThenDirect(Scenario scenario) {
 int main() {
   // This fixture bypasses IceAgent, which normally initializes Winsock.
   g_networking_init();
+  TestPathQuality();
   TestDirectOnlyCandidatesAndUfrag();
   TestSignaledIceConfig();
   TestMultiAnchorDyadicWavesAndHandshake(true);

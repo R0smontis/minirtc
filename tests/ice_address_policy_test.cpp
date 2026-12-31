@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "ice_address_policy.h"
+#include "../src/api/android_ice_network.h"
+#include "ice_path_history.h"
 
 namespace {
 
@@ -251,7 +253,33 @@ void TestExplicitFamily() {
   }
 }
 
+static void TestRecentVerifiedPaths() {
+  using minirtc::IcePathHistory;
+  const std::vector<std::string> dual{"10.0.0.2", "2001:db8::3"};
+  IcePathHistory history;
+  auto key = IcePathHistory::Key("peer", "server", dual, true, 12);
+  assert(key == IcePathHistory::Key("peer", "server", {dual[1], dual[0]}, true, 12));
+  history.Remember(key, dual[1], 6, 10);
+  assert(history.Lookup(key, 11).family == 6);
+  assert(history.Lookup(key, 11).local == dual[1]);
+  for (const auto other : {
+       IcePathHistory::Key("other", "server", dual, true, 12),
+       IcePathHistory::Key("peer", "new", dual, true, 12),
+       IcePathHistory::Key("peer", "server", dual, false, 12),
+       IcePathHistory::Key("peer", "server", dual, true, 15),
+       IcePathHistory::Key("peer", "server", {dual[0]}, true, 12)})
+    assert(!history.Lookup(other, 12).family);
+  assert(!history.Lookup(key, 180010).family);
+  minirtc::AndroidIceNetworks::Publish({12, dual});
+  auto old = minirtc::AndroidIceNetworks::Snapshot();
+  minirtc::AndroidIceNetworks::Publish({15, {dual[0]}});
+  assert(old.Owns(dual[1]));
+  assert(!minirtc::AndroidIceNetworks::Snapshot().Owns(dual[1]));
+  minirtc::AndroidIceNetworks::Publish({});
+}
+
 int main() {
+  TestRecentVerifiedPaths();
   TestExplicitFamily();
   TestLocalDeduplicationAndLinkLocalExclusion();
   TestNoProxyInterfaces();

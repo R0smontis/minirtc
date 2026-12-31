@@ -8,6 +8,11 @@
 #include <vector>
 
 #include "direct_route.h"
+#include "ice_path_history.h"
+#ifdef __ANDROID__
+#include <android/multinetwork.h>
+#include "android_ice_network.h"
+#endif
 #include "ice_server_resolver.h"
 #include "ice_utils.h"
 #include "log.h"
@@ -23,23 +28,39 @@ namespace minirtc {
 
 namespace {
 
+struct IceSocketScope {
+  std::unique_ptr<route::Interfaces> physical;
+#ifdef __ANDROID__
+  AndroidIceNetwork android = AndroidIceNetworks::Snapshot();
+#endif
+};
+
 gboolean ConfigureIceInterface(GSocket* socket, const NiceAddress* local,
                                gpointer data) {
   if (!socket || !local || !data) return FALSE;
   char address[NICE_ADDRESS_STRING_LEN]{};
   nice_address_to_string(local, address);
-  const auto& interfaces = *static_cast<const route::Interfaces*>(data);
-  const auto index = interfaces.IndexFor(address);
+  const auto& scope = *static_cast<const IceSocketScope*>(data);
+#ifdef __ANDROID__
+  // Snapshot the default Android network once per generation. Binding a
+  // matching socket does not alter process-wide routing or use a second SIM.
+  if (scope.android.Owns(address))
+    return android_setsocknetwork(scope.android.handle, g_socket_get_fd(socket)) == 0;
+#endif
+  if (!scope.physical) return TRUE;
+  const auto index = scope.physical->IndexFor(address);
   const bool ipv6 = nice_address_ip_version(local) == 6;
   // Never retry on the OS default interface when pinning failed.
   return index && route::BindInterface(g_socket_get_fd(socket), ipv6, index);
 }
 
 std::optional<IceLocalAddressSummary> PreferUnscopedLocalAddresses(
-    NiceAgent* agent, bool bypass_tunnels, int ip_family) {
+    NiceAgent* agent, bool bypass_tunnels, int ip_family,
+    const std::string& history_peer, const std::string& servers, size_t& history_key) {
   // Filter before /64 de-duplication. A tunnel may even advertise the same
   // prefix as the LAN. Retain physical ULAs for verified NAT66 mappings.
-  std::unique_ptr<route::Interfaces> direct;
+  auto policy = std::make_unique<IceSocketScope>();
+  auto& direct = policy->physical;
   if (bypass_tunnels)
     direct = std::make_unique<route::Interfaces>(route::Enumerate());
   GList* interfaces = nice_interfaces_get_local_ips(FALSE);
@@ -51,15 +72,33 @@ std::optional<IceLocalAddressSummary> PreferUnscopedLocalAddresses(
   }
   g_list_free_full(interfaces, g_free);
 
-  const auto filtered = FilterLocalIceAddresses(raw_addresses, direct.get(), ip_family);
-  if (direct) {
-    if (filtered.retained.empty() ||
-        !nice_agent_set_socket_policy(agent, ConfigureIceInterface, direct.get(),
-            [](gpointer data) { delete static_cast<route::Interfaces*>(data); }))
+  auto filtered = FilterLocalIceAddresses(raw_addresses, direct.get(), ip_family);
+  uint64_t network = 0;
+#ifdef __ANDROID__
+  network = policy->android.handle;
+#endif
+  if (direct || network) {
+    if ((direct && filtered.retained.empty()) ||
+        !nice_agent_set_socket_policy(agent, ConfigureIceInterface, policy.get(),
+            [](gpointer data) { delete static_cast<IceSocketScope*>(data); }))
       return std::nullopt;
-    direct.release();  // Owned by this NiceAgent, including late TURN sockets.
+    policy.release();  // Owned by this NiceAgent, including late TURN sockets.
   }
-  if (bypass_tunnels || ip_family ||
+  IcePathHistory::Hint hint;
+  if (!history_peer.empty() && g_object_class_find_property(
+          G_OBJECT_GET_CLASS(agent), "direct-race-family")) {
+    if (!ip_family) {
+      history_key = IcePathHistory::Key(history_peer, servers, filtered.retained,
+                                        bypass_tunnels, network);
+      hint = IcePathHistory::Instance().Lookup(history_key, g_get_monotonic_time() / 1000);
+    }
+    g_object_set(agent, "direct-race-family", hint.family ? hint.family : 1u, nullptr);
+    if (!hint.local.empty()) {
+      std::stable_partition(filtered.retained.begin(), filtered.retained.end(),
+                            [&](const auto& ip) { return ip == hint.local; });
+    }
+  }
+  if (bypass_tunnels || ip_family || !hint.local.empty() ||
       (!filtered.retained.empty() && (filtered.excluded_link_local ||
        filtered.excluded_duplicate_v6_prefix || filtered.excluded_benchmark_v4))) {
     size_t added = 0;
@@ -185,7 +224,7 @@ IceAgent::IceAgent(bool offer_peer, bool use_trickle_ice, bool use_reliable_ice,
                    MiniRtcTurnMode turn_mode, bool enable_srtp,
                    const IceServerConfiguration& ice_config,
                    const DirectIcePolicy& direct_policy, bool bypass_tunnels,
-                   int ip_family)
+                   int ip_family, std::string history_peer)
     : use_trickle_ice_(use_trickle_ice),
       use_reliable_ice_(use_reliable_ice),
       turn_mode_(turn_mode),
@@ -194,6 +233,7 @@ IceAgent::IceAgent(bool offer_peer, bool use_trickle_ice, bool use_reliable_ice,
       direct_policy_(direct_policy),
       bypass_tunnels_(bypass_tunnels),
       ip_family_(ip_family),
+      history_peer_(std::move(history_peer)),
       controlling_(offer_peer),
       punch_offer_peer_(offer_peer) {}
 
@@ -412,7 +452,9 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
                    nullptr);
     } else {
       const auto local_summary =
-          PreferUnscopedLocalAddresses(agent, bypass_tunnels_, ip_family_);
+          PreferUnscopedLocalAddresses(agent, bypass_tunnels_, ip_family_,
+              IsTurnForced(turn_mode_) || use_reliable_ice_ ? std::string{} : history_peer_,
+              ice_config_.StunServerList(), history_key_);
       if (!local_summary) {
         LOG_ERROR("No eligible ICE interface: family={} bypass_tunnels={}",
                   ip_family_, bypass_tunnels_);
@@ -803,6 +845,11 @@ std::string IceAgent::GenerateLocalSdp() {
                                           "relay-upgrade-timeout") != nullptr) {
     if (turn_mode_ == MiniRtcTurnAutoUdpTcp ||
         punch_only_relay_.load(std::memory_order_acquire)) {
+      // Never hold a direct-only session behind a relay used solely for
+      // signalling. The two sides opt in independently via the full SDP.
+      if (turn_mode_ == MiniRtcTurnAutoUdpTcp &&
+          g_object_class_find_property(G_OBJECT_GET_CLASS(agent_.load()), "path-quality"))
+        local_sdp_ += std::string(kPathQualityAttribute) + "\r\n";
       local_sdp_ += std::string(kRelayUpgradeAttribute) + "\r\n";
       local_sdp_ += std::string(kRelayRenewalAttribute) + "\r\n";
       local_sdp_ += std::string(kFastRenewalAttribute) + "\r\n";
@@ -933,6 +980,11 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
   const bool upgrade = direct_checks && has_upgrade_extension &&
                        SupportsRelayUpgrade(remote_sdp) &&
                        (turn_mode_ == MiniRtcTurnAutoUdpTcp || use_punch_only_relay);
+  if (g_object_class_find_property(G_OBJECT_GET_CLASS(agent_.load()), "path-quality")) {
+    const bool measure = upgrade && turn_mode_ == MiniRtcTurnAutoUdpTcp &&
+                         SupportsPathQuality(remote_sdp);
+    g_object_set(agent_.load(), "path-quality", measure ? TRUE : FALSE, nullptr);
+  }
   p2p_enhancement_enabled_.store(
       ip_family_ != 6 && direct_checks && SupportsP2pEnhancement(remote_sdp) &&
       g_object_class_find_property(G_OBJECT_GET_CLASS(agent_.load()),
@@ -1909,6 +1961,19 @@ void IceAgent::OnNiceStateChanged(guint stream_id, guint component_id,
   }
 }
 
+void IceAgent::RememberVerifiedPath() {
+  if (!history_key_ || !dtls_peer_verified_ || destroyed_ || !agent_) return;
+  NiceCandidate *local = nullptr, *remote = nullptr;
+  if (!nice_agent_get_selected_pair(agent_, stream_id_, 1, &local, &remote) ||
+      !local || !remote || local->type == NICE_CANDIDATE_TYPE_RELAYED ||
+      remote->type == NICE_CANDIDATE_TYPE_RELAYED ||
+      nice_address_is_private(&remote->addr)) return;
+  char base[NICE_ADDRESS_STRING_LEN]{};
+  nice_address_to_string(&local->base_addr, base);
+  IcePathHistory::Instance().Remember(history_key_, base, nice_address_ip_version(&remote->addr),
+                                      g_get_monotonic_time() / 1000);
+}
+
 bool IceAgent::CompleteDtlsHandshake() {
   if (dtls_handshake_done_) return dtls_peer_verified_;
   if (dtls_failed_ || send_disabled_ || destroyed_) return false;
@@ -1927,6 +1992,7 @@ bool IceAgent::CompleteDtlsHandshake() {
   }
   dtls_peer_verified_ = true;
   dtls_handshake_done_ = true;
+  RememberVerifiedPath();
   dtls_timer_.Stop();
   MaybeStartPunch();
   LOG_INFO("DTLS peer fingerprint verified");
@@ -2006,6 +2072,7 @@ void IceAgent::OnNiceSelectedPairStatic(NiceAgent* agent, guint stream,
                 self->StopPunch();
                 self->relay_selected_ms_ = 0;
               }
+              self->RememberVerifiedPath();
               if (!self->direct_pair_promoted_.exchange(true, std::memory_order_acq_rel)) {
                 just_promoted_direct = self->punch_only_relay_.load(std::memory_order_acquire);
                 self->CancelPunchOnlyTimeout();

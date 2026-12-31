@@ -32,6 +32,9 @@ package("libnice")
         "58e86d6b81c066c65b1bcaba2b559f2b92b4a4c0cbd8a4ed9f49be41213b3398")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "socket_policy_0.1.24.patch"),
         "83d529f4c2a9678eea920b4fc581028b88ddaa3fced456f6b9908142ec84083b")
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "path_quality_0.1.24.patch"),
+        "5c1a138624ba1128e3d671ba5bbc47e378866ef57517533094189048313cb900")
+    add_configs("path_quality_revision", {description = "Negotiated authenticated ICE path measurements", default = "5c1a138624", type = "string", readonly = true})
     add_configs("socket_policy_revision", {description = "Per-agent UDP and TURN TCP interface policy", default = "1", type = "string", readonly = true})
     add_configs("nat66_revision", {description = "Verified IPv6 mappings for ULA bases", default = "1", type = "string", readonly = true})
     add_configs("direct_ready_revision", {description = "Immediate regular nomination and READY for validated direct pairs", default = "1", type = "string", readonly = true})

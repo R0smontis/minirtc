@@ -20,6 +20,7 @@
 
 namespace minirtc {
 
+inline constexpr char kPathQualityAttribute[] = "a=x-minirtc-path-quality:1";
 inline constexpr char kRelayUpgradeAttribute[] = "a=x-minirtc-relay-upgrade:1";
 inline constexpr char kRelayRenewalAttribute[] = "a=x-minirtc-relay-renewal:1";
 inline constexpr char kForcedRelayAttribute[] = "a=x-minirtc-force-relay:1";
@@ -147,6 +148,11 @@ inline bool SupportsUdpPunchMultiAnchor(const std::string& sdp) {
                                    kUdpPunchMultiAnchorAttribute);
 }
 
+inline bool SupportsPathQuality(const std::string& sdp) {
+  return SupportsUniqueIceAttribute(sdp, "a=x-minirtc-path-quality:",
+                                    kPathQualityAttribute);
+}
+
 inline bool SupportsRelayRenewal(const std::string& sdp) {
   return SupportsUniqueIceAttribute(sdp, "a=x-minirtc-relay-renewal:",
                                     kRelayRenewalAttribute);
@@ -218,7 +224,9 @@ inline RelayUpgradeLimits NegotiateRelayUpgrade(bool upgrade, bool punch,
 
 inline std::string PreserveUdpPunchCapability(const std::string& full,
                                               const std::string& extracted) {
-  if (full.find("a=x-minirtc-relay-renewal:") == std::string::npos &&
+  if (full.find("a=x-minirtc-path-quality:") == std::string::npos &&
+      extracted.find("a=x-minirtc-path-quality:") == std::string::npos &&
+      full.find("a=x-minirtc-relay-renewal:") == std::string::npos &&
       full.find("a=x-minirtc-fast-renewal:") == std::string::npos &&
       extracted.find("a=x-minirtc-fast-renewal:") == std::string::npos &&
       extracted.find("a=x-minirtc-relay-renewal:") == std::string::npos &&
@@ -237,7 +245,8 @@ inline std::string PreserveUdpPunchCapability(const std::string& full,
   std::string line, result;
   while (std::getline(lines, line)) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    if (line.rfind("a=x-minirtc-relay-renewal:", 0) != 0 &&
+    if (line.rfind("a=x-minirtc-path-quality:", 0) != 0 &&
+        line.rfind("a=x-minirtc-relay-renewal:", 0) != 0 &&
         line.rfind("a=x-minirtc-fast-renewal:", 0) != 0 &&
         line.rfind("a=x-minirtc-udp-punch:", 0) != 0 &&
         line.rfind("a=x-minirtc-udp-punch-retry:", 0) != 0 &&
@@ -246,6 +255,7 @@ inline std::string PreserveUdpPunchCapability(const std::string& full,
         line.rfind("a=x-minirtc-udp-punch-multi-anchor:", 0) != 0)
       result += line + "\n";
   }
+  if (SupportsPathQuality(full)) result += std::string(kPathQualityAttribute) + "\n";
   if (SupportsRelayRenewal(full)) result += std::string(kRelayRenewalAttribute) + "\n";
   if (SupportsFastRenewal(full)) result += std::string(kFastRenewalAttribute) + "\n";
   if (SupportsUdpPunch(full)) result += std::string(kUdpPunchAttribute) + "\n";
